@@ -72,6 +72,7 @@ jobs:
           pnpm exec vitest run -c vitest.config.ts
           server/e2eStagingAuthSession.test.ts
           server/e2eSafeArtifacts.test.ts
+          server/e2eSessionHandoff.test.ts
           server/productionStagingReleaseGate.static.test.ts
           server/previewDeployRegressionGate.static.test.ts
 
@@ -232,6 +233,7 @@ jobs:
           pnpm exec vitest run -c vitest.config.ts
           server/e2eStagingAuthSession.test.ts
           server/e2eSafeArtifacts.test.ts
+          server/e2eSessionHandoff.test.ts
           server/productionStagingReleaseGate.static.test.ts
           server/previewDeployRegressionGate.static.test.ts
 

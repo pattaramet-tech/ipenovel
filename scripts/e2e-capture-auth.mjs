@@ -1,6 +1,6 @@
 /**
  * Captures a Playwright storageState for the E2E gates, one session kind
- * per run (IPE-STAGING-AUTH-01).
+ * per run (IPE-STAGING-AUTH-01, IPE-140-R03).
  *
  *   pnpm test:e2e:auth:capture   Preview, reader account (unchanged default)
  *   node scripts/e2e-capture-auth.mjs --role=user  --base-url=https://production-staging.ipenovel.com
@@ -8,20 +8,33 @@
  *
  * (package.json is under the repository's dependency-freeze policy, so the
  * staging commands are plain node invocations rather than pnpm scripts.)
- * The Owner signs in inside an opened browser; no credential ever passes
- * through this terminal. Before anything is written the captured session is
- * verified against the target itself: auth.me must answer with a signed-in
- * user whose role matches the requested kind, and the session cookie must
- * have enough life left for a gate run. The state is then written with mode
- * 0600 to a path git ignores.
+ *
+ * The sign-in happens in the Owner's OWN browser. Google refuses to sign in
+ * inside a browser that automation controls ("Browser or app may not be
+ * secure"), and this tool does not try to get around that: no stealth plugin,
+ * no altered fingerprint, no debugging port. The unpacked extension in
+ * scripts/capture/ipenovel-session-handoff - which can reach no site but the
+ * staging host and loopback - hands exactly one cookie, the IpeNovel session
+ * of the target, to this tool over 127.0.0.1. No credential passes through
+ * this terminal and no cookie value is ever shown.
+ *
+ * Before anything is written the handed-over session is verified against the
+ * target itself: auth.me must answer with a signed-in user whose role matches
+ * the requested kind, the session cookie must have enough life left for a
+ * gate run, and a page of the site must render signed in. The state is then
+ * written with mode 0600 to a path git ignores.
  *
  * Targets are default-deny (scripts/lib/storageStateSession.mjs): the
  * Production domain is always refused, remote targets require HTTPS, and the
  * staging host must report environment "production-staging" on /readyz.
  *
  * Modes:
- *   (default)            interactive capture
- *   --verify-only        verify an existing state file; exit 0 valid, 1 not
+ *   (default)            sign in in the system browser, hand the session over
+ *                        with the extension
+ *   --playwright-window  legacy: sign in inside a Playwright-controlled
+ *                        window (Google refuses this; kept for other targets)
+ *   --verify-only        verify the state file instead of capturing; exit 0 valid, 1 invalid
+ *   --preflight          check everything without opening a browser
  *   --set-github-secret  after a successful capture (or --verify-only), pipe
  *                        the base64 state to `gh secret set` over stdin - it
  *                        is never printed
@@ -29,12 +42,20 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { stdin as input, stdout as output } from "node:process";
 import process from "node:process";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "@playwright/test";
+import {
+  captureFromHandoff,
+  createLatch,
+  DEFAULT_HANDOFF_PORT,
+  openSystemBrowser,
+  startHandoffServer,
+} from "./lib/sessionHandoff.mjs";
 import {
   captureVerifiedStorageState,
   defaultStatePathFor,
@@ -49,10 +70,12 @@ import {
 } from "./lib/storageStateSession.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const extensionDir = path.join(repoRoot, "scripts", "capture", "ipenovel-session-handoff");
 const DEFAULT_BASE_URL = "https://r2-preview.ipenovel.com";
 // Same floor as the staging gate: a state that cannot survive one gate run
 // (E2E_GATE_SESSION_MIN_REMAINING_MINUTES) is not worth capturing.
 const MIN_REMAINING_MS = 30 * 60_000;
+const MAX_HANDOFFS = 3;
 const ACCOUNT_LABEL = {
   staging: "dedicated Production staging",
   preview: "dedicated Preview",
@@ -66,10 +89,16 @@ const USAGE = `Usage: node scripts/e2e-capture-auth.mjs [options]
                             | http(s)://localhost | http(s)://127.0.0.1 (default: Preview)
   --state=<path>            where to write the state (default: .playwright/.auth/<kind>.json,
                             or .playwright/.auth/staging-<kind>.json on the staging host)
+  --handoff-port=<n>        loopback port the handoff extension posts to (default ${DEFAULT_HANDOFF_PORT})
+  --no-open                 do not open the sign-in page in the system browser
+  --browser-path=<exe>      open the sign-in page in this browser instead of the default one
+  --handoff-timeout=<s>     how long to wait for the handoff (default 900 seconds)
+  --playwright-window       legacy: sign in inside a Playwright-controlled window
+                            (Google refuses automated browsers; for other targets only)
   --verify-only             verify the state file instead of capturing; exit 0 valid, 1 invalid
   --preflight               check everything the capture needs (target and environment,
-                            Chromium, state path, existing state, GitHub CLI) without
-                            opening a browser; exit 0 ready, 1 not
+                            Chromium, state path, existing state, handoff port and extension,
+                            GitHub CLI) without opening a browser; exit 0 ready, 1 not
   --set-github-secret       pipe the base64 state to \`gh secret set\` (never printed);
                             needs --repo=<owner/repo>, GITHUB_REPOSITORY or a git remote
   --help                    show this text
@@ -84,6 +113,11 @@ function parseArgs(argv) {
     baseUrl: "",
     statePath: "",
     repo: "",
+    handoffPort: "",
+    handoffTimeout: "",
+    browserPath: "",
+    noOpen: false,
+    playwrightWindow: false,
     verifyOnly: false,
     preflight: false,
     setGithubSecret: false,
@@ -102,32 +136,36 @@ function parseArgs(argv) {
     }
     return { value: argv[index].slice(name.length + 1).trim(), width: 1 };
   };
+  const valued = {
+    "--role": "role",
+    "--base-url": "baseUrl",
+    "--state": "statePath",
+    "--repo": "repo",
+    "--handoff-port": "handoffPort",
+    "--handoff-timeout": "handoffTimeout",
+    "--browser-path": "browserPath",
+  };
+  const flags = {
+    "--verify-only": "verifyOnly",
+    "--preflight": "preflight",
+    "--set-github-secret": "setGithubSecret",
+    "--no-open": "noOpen",
+    "--playwright-window": "playwrightWindow",
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
-    const is = name => arg === name || arg.startsWith(`${name}=`);
     if (arg === "--help" || arg === "-h") options.help = true;
-    else if (arg === "--verify-only") options.verifyOnly = true;
-    else if (arg === "--preflight") options.preflight = true;
-    else if (arg === "--set-github-secret") options.setGithubSecret = true;
-    else if (is("--role")) {
-      const { value, width } = valueAt(index, "--role");
-      options.role = value.toLowerCase();
+    else if (Object.hasOwn(flags, arg)) options[flags[arg]] = true;
+    else {
+      const name = Object.keys(valued).find(key => arg === key || arg.startsWith(`${key}=`));
+      if (!name) {
+        console.error(`Unknown argument: ${arg}\n\n${USAGE}`);
+        process.exit(2);
+      }
+      const { value, width } = valueAt(index, name);
+      if (name === "--role") options.role = value.toLowerCase();
+      else options[valued[name]] = value;
       index += width - 1;
-    } else if (is("--base-url")) {
-      const { value, width } = valueAt(index, "--base-url");
-      options.baseUrl = value;
-      index += width - 1;
-    } else if (is("--state")) {
-      const { value, width } = valueAt(index, "--state");
-      options.statePath = value;
-      index += width - 1;
-    } else if (is("--repo")) {
-      const { value, width } = valueAt(index, "--repo");
-      options.repo = value;
-      index += width - 1;
-    } else {
-      console.error(`Unknown argument: ${arg}\n\n${USAGE}`);
-      process.exit(2);
     }
   }
   return options;
@@ -143,10 +181,33 @@ function fail(message) {
   return 1;
 }
 
+function usageError(message) {
+  console.error(`${message}\n\n${USAGE}`);
+  return 2;
+}
+
 function formatExpiry(expiresAtMs) {
   return expiresAtMs === null
     ? "the end of the browser session (no recorded expiry)"
     : new Date(expiresAtMs).toISOString();
+}
+
+function humanDuration(ms) {
+  return ms < 60_000
+    ? `${Math.round(ms / 1_000)} seconds`
+    : `${Math.ceil(ms / 60_000)} minutes`;
+}
+
+function handoffPortOf(options) {
+  return options.handoffPort.trim() === "" ? DEFAULT_HANDOFF_PORT : Number(options.handoffPort);
+}
+
+function portIsFree(port) {
+  return new Promise(resolve => {
+    const probe = net.createServer();
+    probe.once("error", () => resolve(false));
+    probe.listen(port, "127.0.0.1", () => probe.close(() => resolve(true)));
+  });
 }
 
 /** owner/repo from GITHUB_REPOSITORY or the origin remote; never prints the remote URL. */
@@ -216,9 +277,10 @@ function ghJson(args) {
 /**
  * IPE-140-R02 Task 4 - everything the real capture needs, checked before a
  * browser is opened: target and environment, the managed browser, where the
- * state will go and whether a usable one is already there, and - for
- * --set-github-secret - the GitHub CLI. No credential is read or printed;
- * the secret listing shows names and update times only.
+ * state will go and whether a usable one is already there, the loopback port
+ * and the handoff extension, and - for --set-github-secret - the GitHub CLI.
+ * No credential is read or printed; the secret listing shows names and
+ * update times only.
  */
 async function runPreflight({ baseURL, kind, statePath, secretName, options, environment }) {
   const problems = [];
@@ -286,6 +348,20 @@ async function runPreflight({ baseURL, kind, statePath, secretName, options, env
     }
   }
 
+  const port = handoffPortOf(options);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    fix(`handoff port: '${options.handoffPort}' is not a port number.`);
+  } else if (await portIsFree(port)) {
+    ok(`handoff port: ${port} on 127.0.0.1 is free`);
+  } else {
+    fix(`handoff port: ${port} is already in use - close the other capture, or pass --handoff-port.`);
+  }
+  if (fsSync.existsSync(path.join(extensionDir, "manifest.json"))) {
+    ok(`handoff extension: ${extensionDir} (load it unpacked in Edge or Chrome)`);
+  } else {
+    fix(`handoff extension: ${extensionDir} is missing its manifest.`);
+  }
+
   const repo = options.repo || resolveDefaultRepo();
   const ghInstalled = !spawnSync("gh", ["--version"], { stdio: "ignore" }).error;
   if (!ghInstalled) {
@@ -345,8 +421,7 @@ async function main() {
     return 0;
   }
   if (!STORAGE_KINDS.includes(options.role)) {
-    console.error(`--role must be one of: ${STORAGE_KINDS.join(", ")}.\n\n${USAGE}`);
-    return 2;
+    return usageError(`--role must be one of: ${STORAGE_KINDS.join(", ")}.`);
   }
   const kind = options.role;
   const baseURL =
@@ -366,6 +441,7 @@ async function main() {
   );
   const label = `${target} ${kind} storage state`;
   const secretName = githubSecretNameFor(target, kind);
+  const capture = { baseURL, kind, statePath, label, target, options, secretName };
 
   console.log(
     `[auth-capture] target=${baseURL} role=${kind} state=${statePath}`
@@ -432,6 +508,151 @@ async function main() {
   }
   await fs.mkdir(path.dirname(statePath), { recursive: true });
 
+  if (options.playwrightWindow) {
+    return captureInPlaywrightWindow(capture);
+  }
+  return captureViaSystemBrowser(capture);
+}
+
+/** What both capture modes print and do once a verified state has been written. */
+function finishCapture(capture, outcome) {
+  const { baseURL, label, statePath, options, secretName } = capture;
+  const status = sessionStatus(outcome.storageState, new URL(baseURL));
+  console.log(
+    `[auth-capture] PASS: ${label} is signed in as role=${outcome.user.role} id=${outcome.user.id}; session cookie valid until ${formatExpiry(status.expiresAtMs)}.`
+  );
+  console.log(`[auth-capture] Saved ${label} to ${statePath} (mode 0600).`);
+  if (!secretName) {
+    // A local target has no GitHub secret to refresh.
+    console.log("\n[auth-capture] A local target has no GitHub secret; the state file is the result.");
+    return Promise.resolve(0);
+  }
+  if (options.setGithubSecret) {
+    const repo = options.repo || resolveDefaultRepo();
+    return publishSecret(statePath, secretName, repo).then(error => {
+      if (error) {
+        printSecretCommands(statePath, secretName, repo);
+        return fail(error);
+      }
+      console.log(`[auth-capture] GitHub secret ${secretName} updated in ${repo}.`);
+      return 0;
+    });
+  }
+  printSecretCommands(statePath, secretName, resolveDefaultRepo());
+  return Promise.resolve(0);
+}
+
+/**
+ * IPE-140-R03 - the default. The Owner signs in in their own browser; the
+ * handoff extension posts the one IpeNovel session cookie to the loopback
+ * receiver; the tool verifies it and writes the state. A handoff that does
+ * not verify (no session yet, wrong account) is reported and the receiver
+ * keeps listening, up to MAX_HANDOFFS times or until the timeout.
+ */
+async function captureViaSystemBrowser(capture) {
+  const { baseURL, kind, statePath, label, target, options } = capture;
+  const port = handoffPortOf(options);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return usageError("--handoff-port must be a port number between 1 and 65535.");
+  }
+  const timeoutMs = Number(options.handoffTimeout || 900) * 1000;
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 1_000) {
+    return usageError("--handoff-timeout must be a number of seconds (at least 1).");
+  }
+
+  const latch = createLatch();
+  let handoffs = 0;
+  let outcome = null;
+  let server;
+  try {
+    server = await startHandoffServer({
+      port,
+      origin: baseURL,
+      kind,
+      onHandoff: async payload => {
+        handoffs += 1;
+        try {
+          outcome = await captureFromHandoff({
+            payload,
+            baseURL,
+            kind,
+            statePath,
+            label,
+            minRemainingMs: MIN_REMAINING_MS,
+          });
+        } catch (error) {
+          outcome = { ok: false, message: error?.message || String(error) };
+        }
+        if (outcome.ok) {
+          latch.resolve();
+          return {
+            ok: true,
+            role: outcome.user.role,
+            id: outcome.user.id,
+            expiresAt:
+              outcome.expiresAtMs === null ? null : new Date(outcome.expiresAtMs).toISOString(),
+          };
+        }
+        console.error(`[auth-capture] Handoff ${handoffs} not accepted: ${outcome.message}`);
+        if (handoffs >= MAX_HANDOFFS) {
+          latch.reject(new Error(`${MAX_HANDOFFS} handoffs were not accepted.`));
+        }
+        return { ok: false, message: outcome.message };
+      },
+    });
+  } catch (error) {
+    return fail(`${error?.message || String(error)} Nothing was saved.`);
+  }
+
+  const loginUrl = new URL("/login", baseURL).toString();
+  try {
+    if (!options.noOpen) {
+      openSystemBrowser(loginUrl, { browserPath: options.browserPath || undefined });
+    }
+    console.log("");
+    console.log(
+      "[auth-capture] The sign-in happens in YOUR OWN browser: Google refuses automated browsers, and this tool does not get around that."
+    );
+    console.log(
+      `[auth-capture] 1. Sign in on ${loginUrl} with the ${ACCOUNT_LABEL[target]} ${kind} test account` +
+        (options.noOpen ? "." : " (the page was just opened; if it was not, open it yourself).")
+    );
+    console.log(
+      `[auth-capture] 2. In that same browser profile, click the "IpeNovel Session Handoff" extension and press Send (port ${server.port}).`
+    );
+    console.log(
+      "[auth-capture]    Extension not loaded yet? In Edge or Chrome open edge://extensions (chrome://extensions),"
+    );
+    console.log(
+      '    switch on "Developer mode", choose "Load unpacked" and select this folder:'
+    );
+    console.log(`      ${extensionDir}`);
+    console.log(
+      "[auth-capture] Do not paste credentials or cookie values into this terminal or into any chat."
+    );
+    console.log(
+      `[auth-capture] Waiting for the handoff - up to ${humanDuration(timeoutMs)}, Ctrl+C to stop...`
+    );
+    await latch.wait(timeoutMs, `no session was handed over within ${humanDuration(timeoutMs)}.`);
+  } catch (error) {
+    return fail(`${error?.message || String(error)} Nothing was saved.`);
+  } finally {
+    await server.close();
+  }
+  return finishCapture(capture, outcome);
+}
+
+/**
+ * The original mode: a Playwright-controlled window opens the login page and
+ * the tool reads the browser context after the Owner confirms. Google does
+ * not accept signing in there, so this is kept only for targets whose login
+ * does not depend on it.
+ */
+async function captureInPlaywrightWindow(capture) {
+  const { baseURL, kind, statePath, label, target, options } = capture;
+  console.error(
+    "[auth-capture] NOTE: Google refuses to sign in inside a Playwright-controlled browser; use the default mode (your own browser) for Google."
+  );
   const browser = await chromium.launch({ headless: false });
   const context = await browser.newContext();
   const page = await context.newPage();
@@ -491,24 +712,7 @@ async function main() {
     if (!outcome.ok) {
       return fail(`${outcome.message} Nothing was saved.`);
     }
-    const status = sessionStatus(outcome.storageState, new URL(baseURL));
-    console.log(
-      `[auth-capture] PASS: ${label} is signed in as role=${outcome.user.role} id=${outcome.user.id}; session cookie valid until ${formatExpiry(status.expiresAtMs)}.`
-    );
-    console.log(`[auth-capture] Saved ${label} to ${statePath} (mode 0600).`);
-
-    if (options.setGithubSecret) {
-      const repo = options.repo || resolveDefaultRepo();
-      const error = await publishSecret(statePath, secretName, repo);
-      if (error) {
-        printSecretCommands(statePath, secretName, repo);
-        return fail(error);
-      }
-      console.log(`[auth-capture] GitHub secret ${secretName} updated in ${repo}.`);
-    } else {
-      printSecretCommands(statePath, secretName, resolveDefaultRepo());
-    }
-    return 0;
+    return await finishCapture(capture, outcome);
   } catch (error) {
     return fail(`${error?.message || String(error)} Nothing was saved.`);
   } finally {

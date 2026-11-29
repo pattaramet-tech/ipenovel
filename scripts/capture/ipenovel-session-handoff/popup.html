@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>IpeNovel Session Handoff</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <h1>IpeNovel Session Handoff</h1>
+    <p class="intro">
+      Sends one cookie - the IpeNovel session of the capture target - from this browser to the
+      capture tool on this computer. Nothing else: this extension has no access to any other
+      site's cookies.
+    </p>
+    <label for="port">Capture tool port</label>
+    <input id="port" type="number" min="1" max="65535" step="1" />
+    <p id="target" class="target">Looking for the capture tool&hellip;</p>
+    <button id="send" type="button" disabled>Send staging session to the capture tool</button>
+    <p id="status" class="status" aria-live="polite"></p>
+    <p class="hint">
+      Start the capture tool first (<code>node scripts/e2e-capture-auth.mjs --role=&lt;user|admin&gt;
+      --base-url=https://production-staging.ipenovel.com</code>), sign in on the staging site in
+      this browser profile, then press Send.
+    </p>
+    <script src="popup.js"></script>
+  </body>
+</html>

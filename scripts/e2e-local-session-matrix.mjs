@@ -36,6 +36,8 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { chromium } from "@playwright/test";
 import { captureVerifiedStorageState } from "./lib/storageStateSession.mjs";
+import { captureFromHandoff, startHandoffServer } from "./lib/sessionHandoff.mjs";
+import { handOffWithExtension } from "./lib/extensionHandoff.mjs";
 import {
   findRecordingArtifacts,
   parseDisposableDatabaseUrl,
@@ -313,6 +315,141 @@ async function main() {
     } finally {
       await browser.close();
     }
+
+    // --- the system-browser handoff, with the real extension -----------------
+    // Google refuses to sign in inside an automated browser, so the sign-in
+    // happens in the Owner's own browser and the extension hands exactly one
+    // cookie to the tool's loopback receiver. A throwaway Chromium with the
+    // extension loaded stands in for the Owner's browser.
+    const extensionDir = path.join(repoRoot, "scripts", "capture", "ipenovel-session-handoff");
+    const in24h = Math.floor(Date.now() / 1000) + 86400;
+    const handoffState = path.join(workDir, "handoff-user.json");
+    let handoffOutcome = null;
+    const receiver = await startHandoffServer({
+      port: 0,
+      origin,
+      kind: "user",
+      onHandoff: async payload => {
+        try {
+          handoffOutcome = await captureFromHandoff({
+            payload,
+            baseURL: origin,
+            kind: "user",
+            statePath: handoffState,
+            label: "matrix handoff",
+          });
+        } catch (error) {
+          handoffOutcome = { ok: false, message: error?.message || String(error) };
+        }
+        return handoffOutcome.ok
+          ? { ok: true, role: handoffOutcome.user.role, id: handoffOutcome.user.id, expiresAt: String(handoffOutcome.expiresAtMs) }
+          : { ok: false, message: handoffOutcome.message };
+      },
+    });
+    const popupText = [];
+    try {
+      const withExtension = cookie =>
+        handOffWithExtension({ extensionDir, origin, port: receiver.port, cookie }).then(result => {
+          popupText.push(`${result.target} ${result.status}`);
+          return result;
+        });
+      const noSession = await withExtension(null);
+      record(
+        "handoff extension: no session on the site",
+        "the popup says so and the tool is not asked",
+        /No IpeNovel session was found/.test(noSession.status) && handoffOutcome === null,
+        noSession.status
+      );
+      const wrongRole = await withExtension({ name: fixtureCookies.cookieName, value: fixtureCookies.adminToken, expiresAt: in24h });
+      record(
+        "handoff extension: wrong role",
+        "the popup says Not accepted and nothing is written",
+        /Not accepted: .*signed in as 'admin'/.test(wrongRole.status) && handoffOutcome?.ok === false && !fs.existsSync(handoffState),
+        wrongRole.status
+      );
+      const valid = await withExtension({ name: fixtureCookies.cookieName, value: fixtureCookies.userToken, expiresAt: in24h });
+      const handedOver = fs.existsSync(handoffState) ? JSON.parse(fs.readFileSync(handoffState, "utf8")) : null;
+      record(
+        "handoff extension: valid reader session",
+        "the popup says Sent and exactly the session cookie is written",
+        /Sent\. The capture tool verified the session: role user/.test(valid.status) &&
+          handoffOutcome?.ok === true &&
+          handedOver?.cookies?.length === 1 &&
+          handedOver.cookies[0].name === fixtureCookies.cookieName,
+        valid.status
+      );
+      record(
+        "handoff extension: nothing it showed contains the session token",
+        "no token in the popup",
+        !popupText.join("\n").includes(fixtureCookies.userToken.split(".")[1])
+      );
+    } finally {
+      await receiver.close();
+    }
+
+    // The command the Owner runs, end to end with the real extension.
+    const cliPort = await new Promise((resolve, reject) => {
+      const probe = net.createServer();
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => {
+        const { port } = probe.address();
+        probe.close(() => resolve(port));
+      });
+    });
+    const cliState = path.join(workDir, "cli-handoff-admin.json");
+    const cliOutput = [];
+    const cli = spawn(
+      process.execPath,
+      [
+        path.join(repoRoot, "scripts", "e2e-capture-auth.mjs"),
+        "--role",
+        "admin",
+        `--base-url=${origin}`,
+        "--no-open",
+        "--state",
+        cliState,
+        "--handoff-port",
+        String(cliPort),
+      ],
+      { cwd: repoRoot, env: { ...process.env, E2E_BASE_URL: origin }, stdio: ["ignore", "pipe", "pipe"] }
+    );
+    cli.stdout.on("data", chunk => cliOutput.push(String(chunk)));
+    cli.stderr.on("data", chunk => cliOutput.push(String(chunk)));
+    const cliExit = new Promise(resolve => cli.once("close", resolve));
+    let cliListening = false;
+    for (let attempt = 0; attempt < 40 && !cliListening; attempt += 1) {
+      try {
+        cliListening = (await fetch(`http://127.0.0.1:${cliPort}/target`)).ok;
+      } catch {
+        await sleep(250);
+      }
+    }
+    const cliPopup = cliListening
+      ? await handOffWithExtension({
+          extensionDir,
+          origin,
+          port: cliPort,
+          cookie: { name: fixtureCookies.cookieName, value: fixtureCookies.adminToken, expiresAt: in24h },
+        })
+      : { status: "the tool never started listening" };
+    const cliStatus = await cliExit;
+    const cliText = cliOutput.join("");
+    const cliWritten = fs.existsSync(cliState) ? JSON.parse(fs.readFileSync(cliState, "utf8")) : null;
+    record(
+      "capture command (system browser): admin session handed over by the real extension",
+      "exit 0, PASS role=admin, exactly the session cookie written",
+      cliStatus === 0 &&
+        /PASS: .* role=admin/.test(cliText) &&
+        /Saved .* \(mode 0600\)\./.test(cliText) &&
+        cliWritten?.cookies?.length === 1 &&
+        /Sent\. The capture tool verified the session: role admin/.test(cliPopup.status),
+      cliStatus === 0 ? "" : cliText.slice(-500)
+    );
+    record(
+      "capture command (system browser): nothing it printed contains the session token",
+      "no token in its output",
+      !cliText.includes(fixtureCookies.adminToken.split(".")[1])
+    );
     const production = capture(["--role", "user", "--base-url=https://ipenovel.com"]);
     const productionRefused = production.status === 1 && /Production domain/.test(production.output);
     record("capture refuses the Production domain", "exit 1, refused", productionRefused, productionRefused ? "" : `exit=${production.status}`);
