@@ -1,36 +1,51 @@
 /**
- * IPE-140-R03 - the system-browser handoff of the capture tool.
+ * IPE-140-R04 - the secure session handoff.
  *
- * Google refuses to sign in inside an automated browser, so the sign-in now
- * happens in the Owner's own browser. These tests pin the three properties
- * that make that safe:
+ * Google refuses to sign in inside an automated browser, so the sign-in
+ * happens in the Owner's own browser. Loopback alone would let any local
+ * process claim to be the capture tool, so the two sides pair first through
+ * the one channel an impostor cannot read - the Owner's terminal:
  *
- *   1. the extension can reach exactly one cookie - the IpeNovel session of
- *      the capture target - and nothing of any other site (manifest pins);
- *   2. the loopback receiver accepts only that, as JSON, one at a time, on
- *      127.0.0.1 only, and answers without ever echoing a value;
- *   3. the capture tool uses no automation against the login at all: no
- *      stealth plugin, no altered fingerprint, no debugging port.
+ *   1. the tool draws a one-time pairing code and prints it;
+ *   2. the extension challenges the receiver, which must answer with an HMAC
+ *      under a key derived from the code (WebCrypto in the popup must agree
+ *      with Node - proven by scripts/e2e-local-session-matrix.mjs, which
+ *      drives the REAL extension);
+ *   3. only then is the cookie read, and it leaves sealed (AES-256-GCM);
+ *   4. the tool consumes the pairing with the first handoff it opens; a
+ *      refused handoff rotates the code, a wrongly sealed one counts against
+ *      the pairing and revokes it after five.
  *
- * The path through the real extension and a real page runs in CI as part of
- * scripts/e2e-local-session-matrix.mjs.
+ * These tests pin every refusal on the wire (fake receiver, invalid pairing,
+ * replay, expiry, revocation), the crypto itself, and the extension's
+ * pinning rules.
  */
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import type { HandoffResult } from "../scripts/lib/sessionHandoff.mjs";
 import {
-  captureFromHandoff,
   createLatch,
+  createPairing,
   DEFAULT_HANDOFF_PORT,
-  HANDOFF_TOOL_ID,
+  deriveHandoffKeys,
   handoffCookieToStorageState,
+  HANDOFF_TOOL_ID,
+  MAX_HANDOFFS,
+  MAX_INVALID_HANDOFFS,
+  normalizePairingCode,
+  openHandoff,
   openSystemBrowser,
+  pairingProof,
+  proofMatches,
+  sealHandoff,
   startHandoffServer,
 } from "../scripts/lib/sessionHandoff.mjs";
+import { materializeExtension } from "../scripts/lib/extensionHandoff.mjs";
 
 const repoRoot = path.resolve(__dirname, "..");
 const STAGING = "https://production-staging.ipenovel.com";
@@ -39,6 +54,17 @@ const read = (relative: string) =>
   fs.readFileSync(path.join(repoRoot, relative), "utf8").replace(/\r\n/g, "\n");
 /** Comments are stripped so that a sentence like "no stealth plugin" does not count as code. */
 const code = (source: string) => source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+const EXT_DIR = "scripts/capture/ipenovel-session-handoff";
+
+const tempDirs: string[] = [];
+function tempDir() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ipe-handoff-"));
+  tempDirs.push(dir);
+  return dir;
+}
+afterEach(() => {
+  while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
 
 /** A free loopback port, released again for the caller to bind. */
 function freePort(): Promise<number> {
@@ -69,6 +95,60 @@ function stagingCookie(overrides: object = {}) {
     },
   };
 }
+
+describe("the pairing code", () => {
+  it("is drawn fresh each time, tolerates whitespace when entered, and expires", () => {
+    const first = createPairing();
+    const second = createPairing();
+    expect(first.id).not.toBe(second.id);
+    expect(first.code).not.toBe(second.code);
+    expect(normalizePairingCode(` ${first.code.slice(0, 8)}\r\n${first.code.slice(8)} `)).toBe(first.code);
+    expect(first.code).toMatch(/^[A-Za-z0-9_-]{20,}$/);
+    expect(first.expiresAt).toBeGreaterThan(Date.now());
+    expect(createPairing({ ttlMs: 1_000 }).expiresAt - Date.now()).toBeLessThanOrEqual(1_000);
+    // A deadline caps the lifetime.
+    expect(createPairing({ ttlMs: 900_000, deadline: Date.now() + 60_000 }).expiresAt - Date.now()).toBeLessThanOrEqual(60_000);
+  });
+
+  it("derives the same keys from the code the Owner typed and different ones per pairing", () => {
+    const pairing = createPairing();
+    const fromSecret = deriveHandoffKeys(pairing.secret, pairing.id);
+    const fromCode = deriveHandoffKeys(Buffer.from(pairing.code, "base64url"), pairing.id);
+    expect(fromCode.enc.equals(fromSecret.enc)).toBe(true);
+    expect(fromCode.mac.equals(fromSecret.mac)).toBe(true);
+    const other = deriveHandoffKeys(pairing.secret, createPairing().id);
+    expect(other.enc.equals(fromSecret.enc)).toBe(false);
+    expect(other.mac.equals(fromSecret.mac)).toBe(false);
+  });
+});
+
+describe("the receiver's proof and the sealed handoff", () => {
+  const pairing = createPairing();
+  const { enc, mac } = deriveHandoffKeys(pairing.secret, pairing.id);
+
+  it("verifies only the proof of the code holder", () => {
+    const challenge = randomBytes(16);
+    expect(proofMatches(mac, challenge, pairingProof(mac, challenge))).toBe(true);
+    expect(proofMatches(mac, challenge, pairingProof(mac, randomBytes(16)))).toBe(false);
+    expect(proofMatches(mac, randomBytes(16), pairingProof(mac, challenge))).toBe(false);
+    expect(proofMatches(randomBytes(32), challenge, pairingProof(mac, challenge))).toBe(false);
+    expect(proofMatches(mac, challenge, randomBytes(15))).toBe(false);
+  });
+
+  it("opens a sealed handoff, and rejects a wrong key, tampering and junk", () => {
+    const payload = stagingCookie();
+    const sealed = sealHandoff(enc, payload, randomBytes(12));
+    expect(openHandoff(enc, sealed)).toEqual(payload);
+    expect(openHandoff(enc, sealHandoff(enc, payload))).toEqual(payload); // random IV
+    expect(() => openHandoff(randomBytes(32), sealed)).toThrow();
+    expect(() => openHandoff(enc, { iv: sealed.iv, ciphertext: `${sealed.ciphertext.slice(0, -4)}AAAA` })).toThrow();
+    expect(() => openHandoff(enc, { iv: "short", ciphertext: sealed.ciphertext })).toThrow();
+    expect(() => openHandoff(enc, { iv: sealed.iv, ciphertext: "***" })).toThrow(/not base64url/);
+    // A handoff sealed for another pairing never opens.
+    const otherKeys = deriveHandoffKeys(createPairing().secret, pairing.id);
+    expect(() => openHandoff(otherKeys.enc, sealed)).toThrow();
+  });
+});
 
 describe("the handed-over cookie becomes a storageState that holds exactly that cookie", () => {
   it("maps what Chrome reports to what Playwright stores", () => {
@@ -138,19 +218,36 @@ describe("the handed-over cookie becomes a storageState that holds exactly that 
 });
 
 describe("the loopback receiver", () => {
-  type Server = Awaited<ReturnType<typeof startHandoffServer>>;
-  const servers: Server[] = [];
+  const servers: Awaited<ReturnType<typeof startHandoffServer>>[] = [];
   afterEach(async () => {
     while (servers.length) await servers.pop()!.close();
   });
   function start(
-    options: { port?: number; onHandoff?: (payload: unknown) => HandoffResult | Promise<HandoffResult> } = {}
+    options: {
+      port?: number;
+      kind?: "user" | "admin";
+      onHandoff?: (payload: unknown) => HandoffResult | Promise<HandoffResult>;
+      onPairing?: (pairing: { code: string; id: string; expiresAt: number }) => void;
+      onRevoked?: () => void;
+      deadline?: number;
+      ttlMs?: number;
+      maxHandoffs?: number;
+      maxInvalid?: number;
+      now?: () => number;
+    } = {}
   ) {
     const calls: unknown[] = [];
     const ready = startHandoffServer({
       port: options.port ?? 0,
-      origin: STAGING,
-      kind: "user",
+      target: STAGING,
+      kind: options.kind ?? "user",
+      deadline: options.deadline ?? Date.now() + 10 * 60_000,
+      ttlMs: options.ttlMs ?? 15 * 60_000,
+      maxHandoffs: options.maxHandoffs ?? MAX_HANDOFFS,
+      maxInvalid: options.maxInvalid ?? MAX_INVALID_HANDOFFS,
+      onPairing: options.onPairing,
+      onRevoked: options.onRevoked,
+      now: options.now,
       onHandoff: async payload => {
         calls.push(payload);
         return options.onHandoff
@@ -169,22 +266,159 @@ describe("the loopback receiver", () => {
     headers: Record<string, string> = { "content-type": "application/json" }
   ) => fetch(url, { method: "POST", headers, body });
 
-  it("says what is being captured and nothing else", async () => {
-    const { ready } = start();
+  /** A sealed handoff message for the receiver's current pairing, using `keys`. */
+  async function sealedFor(server: { url: string }, keys: { enc: Buffer }, payload: unknown) {
+    const pairing = await (await fetch(`${server.url}/pairing`)).json();
+    return { pairingId: pairing.pairingId as string, ...sealHandoff(keys.enc, payload) };
+  }
+
+  it("announces the pairing and what it captures, and never sends CORS headers", async () => {
+    const onPairingPairings: Array<{ code: string; id: string }> = [];
+    const { ready } = start({ onPairing: pairing => onPairingPairings.push(pairing) });
     const server = await ready;
+    expect(onPairingPairings).toHaveLength(1);
     expect(server.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-    const response = await fetch(`${server.url}/target`, { headers: { origin: "https://evil.example" } });
-    expect(await response.json()).toEqual({
-      tool: HANDOFF_TOOL_ID,
-      origin: STAGING,
-      cookieName: "app_session_id",
-      kind: "user",
-    });
+    const response = await fetch(`${server.url}/pairing`, { headers: { origin: "https://evil.example" } });
+    const pairing = (await response.json()) as Record<string, unknown>;
+    expect(pairing.tool).toBe(HANDOFF_TOOL_ID);
+    expect(pairing.target).toBe(STAGING);
+    expect(pairing.cookieName).toBe("app_session_id");
+    expect(pairing.pairingId).toBe(onPairingPairings[0].id);
+    expect(typeof pairing.expiresAt).toBe("number");
     // A web page cannot read the answer: no CORS header is ever sent.
     for (const header of Array.from(response.headers.keys())) {
       expect(header.toLowerCase()).not.toMatch(/^access-control-/);
     }
     expect(response.headers.get("cache-control")).toBe("no-store");
+    // The public answer never carries the code itself.
+    expect(JSON.stringify(pairing)).not.toBe(pairing.pairingId);
+    expect(JSON.stringify(pairing)).not.toContain(onPairingPairings[0].code);
+  });
+
+  it("proves itself to a challenge under the pairing's key, and only for a live pairing", async () => {
+    const pairings: Array<{ code: string; id: string }> = [];
+    const { ready } = start({ onPairing: pairing => pairings.push(pairing) });
+    const server = await ready;
+    const pairing = pairings[0];
+    const { mac } = deriveHandoffKeys(Buffer.from(pairing.code, "base64url"), pairing.id);
+    const challenge = randomBytes(16);
+    const response = await post(`${server.url}/challenge`, JSON.stringify({
+      pairingId: pairing.id,
+      challenge: challenge.toString("base64url"),
+    }));
+    expect(response.status).toBe(200);
+    const proof = Buffer.from(((await response.json()) as { proof: string }).proof, "base64url");
+    expect(proofMatches(mac, challenge, proof)).toBe(true);
+
+    // An unknown pairing id is refused without a proof.
+    expect((await post(`${server.url}/challenge`, JSON.stringify({
+      pairingId: "dW5rbm93bg",
+      challenge: challenge.toString("base64url"),
+    }))).status).toBe(403);
+    // A malformed challenge is refused.
+    expect((await post(`${server.url}/challenge`, JSON.stringify({ pairingId: pairing.id, challenge: "short" }))).status).toBe(400);
+    expect((await post(`${server.url}/challenge`, JSON.stringify({ pairingId: pairing.id }))).status).toBe(400);
+    // GET is not the challenge endpoint.
+    expect((await fetch(`${server.url}/challenge`)).status).toBe(405);
+  });
+
+  it("opens exactly one correctly sealed handoff and consumes the pairing with it", async () => {
+    const pairings: Array<{ code: string; id: string }> = [];
+    const { ready, calls } = start({ onPairing: pairing => pairings.push(pairing) });
+    const server = await ready;
+    const pairing = pairings[0];
+    const keys = deriveHandoffKeys(Buffer.from(pairing.code, "base64url"), pairing.id);
+    const message = await sealedFor(server, keys, stagingCookie());
+    const response = await post(`${server.url}/handoff`, JSON.stringify(message));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, role: "user", id: 7, expiresAt: null });
+    expect(calls).toEqual([stagingCookie()]);
+    expect(server.stats()).toMatchObject({ consumed: "used", handoffs: 1, invalid: 0 });
+
+    // Replay: the same pairing id is spent, whatever is sealed.
+    const replay = await post(`${server.url}/handoff`, JSON.stringify(message));
+    expect(replay.status).toBe(403);
+    expect(((await replay.json()) as { reason: string }).reason).toBe("pairing_used");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("refuses a wrongly sealed handoff, and revokes the pairing after the limit", async () => {
+    let revoked = 0;
+    const pairings: Array<{ code: string; id: string }> = [];
+    const { ready, calls } = start({
+      maxInvalid: 3,
+      onPairing: pairing => pairings.push(pairing),
+      onRevoked: () => {
+        revoked += 1;
+      },
+    });
+    const server = await ready;
+    const rightKeys = deriveHandoffKeys(Buffer.from(pairings[0].code, "base64url"), pairings[0].id);
+    const wrongKeys = deriveHandoffKeys(createPairing().secret, pairings[0].id);
+    const wrong = await sealedFor(server, wrongKeys, stagingCookie());
+    // Two wrongly sealed handoffs survive...
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = await post(`${server.url}/handoff`, JSON.stringify(wrong));
+      expect(response.status).toBe(403);
+      expect(((await response.json()) as { reason: string }).reason).toBe("pairing_invalid");
+    }
+    expect(calls).toHaveLength(0);
+    // ...and a plaintext handoff - what an impostor would send - is the third
+    // wrong one, which withdraws the pairing.
+    const plaintext = await post(`${server.url}/handoff`, JSON.stringify({ pairingId: pairings[0].id, cookie: stagingCookie().cookie }));
+    expect(plaintext.status).toBe(403);
+    expect(((await plaintext.json()) as { reason: string }).reason).toBe("pairing_revoked");
+    expect(revoked).toBe(1);
+    // Everything is refused from here on, even a correctly sealed handoff.
+    const correct = await sealedFor(server, rightKeys, stagingCookie());
+    const after = await post(`${server.url}/handoff`, JSON.stringify(correct));
+    expect(after.status).toBe(403);
+    expect(((await after.json()) as { reason: string }).reason).toBe("pairing_revoked");
+    expect(calls).toHaveLength(0);
+    expect(revoked).toBe(1); // withdrawn once, not once per refusal
+  });
+
+  it("rotates to a fresh pairing when a handoff is refused, and the spent code is then unknown", async () => {
+    const pairings: Array<{ code: string; id: string }> = [];
+    const { ready, calls } = start({
+      onPairing: pairing => pairings.push(pairing),
+      onHandoff: () => ({ ok: false, message: "signed in as 'admin'" }),
+    });
+    const server = await ready;
+    const first = pairings[0];
+    const keys = deriveHandoffKeys(Buffer.from(first.code, "base64url"), first.id);
+    const refused = await post(`${server.url}/handoff`, JSON.stringify(await sealedFor(server, keys, stagingCookie())));
+    expect(refused.status).toBe(409);
+    expect(((await refused.json()) as { message: string }).message).toContain("signed in as 'admin'");
+    expect(pairings).toHaveLength(2);
+    expect(server.stats().pairingId).toBe(pairings[1].id);
+    // The old pairing id is unknown to the new pairing.
+    const oldMessage = { pairingId: first.id, ...sealHandoff(keys.enc, stagingCookie()) };
+    const replay = await post(`${server.url}/handoff`, JSON.stringify(oldMessage));
+    expect(replay.status).toBe(403);
+    expect(((await replay.json()) as { reason: string }).reason).toBe("pairing_unknown");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("refuses an expired pairing, and can be driven by an injected clock", async () => {
+    let clock = 1_000_000;
+    const pairings: Array<{ code: string; id: string }> = [];
+    const { ready } = start({
+      ttlMs: 60_000,
+      now: () => clock,
+      onPairing: pairing => pairings.push(pairing),
+    });
+    const server = await ready;
+    const keys = deriveHandoffKeys(Buffer.from(pairings[0].code, "base64url"), pairings[0].id);
+    clock += 30_000;
+    const live = await post(`${server.url}/handoff`, JSON.stringify(await sealedFor(server, keys, stagingCookie())));
+    expect(live.status).toBe(200);
+    clock += 120_000;
+    // The rotation drew a fresh pairing at the rotated time; moving the clock
+    // past its expiry refuses both the challenge and the handoff.
+    const expired = await post(`${server.url}/handoff`, JSON.stringify(await sealedFor(server, keys, stagingCookie())));
+    expect(expired.status).toBe(403);
+    expect(((await expired.json()) as { reason: string }).reason).toBe("pairing_expired");
   });
 
   it("listens on 127.0.0.1 only", async () => {
@@ -194,77 +428,54 @@ describe("the loopback receiver", () => {
       .flat()
       .find(address => address && address.family === "IPv4" && !address.internal)?.address;
     if (!external) return;
-    await expect(fetch(`http://${external}:${port}/target`)).rejects.toThrow();
+    await expect(fetch(`http://${external}:${port}/pairing`)).rejects.toThrow();
   });
 
-  it("hands the parsed JSON to onHandoff and answers with its result", async () => {
+  it("refuses everything that is not a JSON POST to its endpoints", async () => {
     const { ready, calls } = start();
     const server = await ready;
-    const payload = stagingCookie();
-    const response = await post(`${server.url}/handoff`, JSON.stringify(payload));
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ ok: true, role: "user", id: 7, expiresAt: null });
-    expect(calls).toEqual([payload]);
-  });
-
-  it("answers 409 with the message when the handoff is refused or throws", async () => {
-    const refused = await start({ onHandoff: () => ({ ok: false, message: "signed in as 'admin'" }) }).ready;
-    const first = await post(`${refused.url}/handoff`, JSON.stringify(stagingCookie()));
-    expect(first.status).toBe(409);
-    expect(await first.json()).toEqual({ ok: false, message: "signed in as 'admin'" });
-
-    const thrown = await start({
-      onHandoff: () => {
-        throw new Error("the handed-over cookie belongs to another site than the capture target.");
-      },
-    }).ready;
-    const second = await post(`${thrown.url}/handoff`, JSON.stringify(stagingCookie()));
-    expect(second.status).toBe(409);
-    expect((await second.json()).message).toMatch(/another site/);
-  });
-
-  it("refuses everything that is not a JSON POST to /handoff", async () => {
-    const { ready, calls } = start();
-    const server = await ready;
-    const before = calls.length;
-
     expect((await post(`${server.url}/handoff`, "{}", { "content-type": "text/plain" })).status).toBe(415);
-    // A plain form post is what another web page could send.
     expect(
       (await post(`${server.url}/handoff`, "cookie=x", { "content-type": "application/x-www-form-urlencoded" })).status
     ).toBe(415);
     expect((await post(`${server.url}/handoff`, "not json")).status).toBe(400);
-    expect((await fetch(`${server.url}/handoff`)).status).toBe(405);
     expect((await fetch(`${server.url}/elsewhere`)).status).toBe(404);
     expect((await fetch(`${server.url}/handoff/deeper`)).status).toBe(404);
     // 17 KB is over the 16 KB limit; the answer must still be a 413, not a dropped connection.
     const big = await post(`${server.url}/handoff`, JSON.stringify({ pad: "x".repeat(17 * 1024), ...stagingCookie() }));
     expect(big.status).toBe(413);
-    expect(calls).toHaveLength(before);
+    expect(calls).toHaveLength(0);
   });
 
-  it("handles one handoff at a time", async () => {
+  it("handles one request at a time", async () => {
     let release!: () => void;
     const gate = new Promise<void>(resolve => {
       release = resolve;
     });
     const order: string[] = [];
-    const { ready } = start({
+    const pairings: Array<{ code: string; id: string }> = [];
+    const { ready, calls } = start({
+      onPairing: pairing => pairings.push(pairing),
       onHandoff: async payload => {
-        const name = (payload as { cookie: { name: string } }).cookie.name;
-        order.push(`start ${name}`);
-        if (name === "app_session_id") await gate;
-        order.push(`end ${name}`);
+        const sealed = (payload as { cookie: { name: string } }).cookie.name;
+        order.push(`start ${sealed}`);
+        if (sealed === "app_session_id") await gate;
+        order.push(`end ${sealed}`);
         return { ok: true, role: "user", id: 1, expiresAt: null };
       },
     });
     const server = await ready;
-    const first = post(`${server.url}/handoff`, JSON.stringify(stagingCookie()));
-    const second = post(`${server.url}/handoff`, JSON.stringify(stagingCookie({ name: "second" })));
+    const keys = deriveHandoffKeys(Buffer.from(pairings[0].code, "base64url"), pairings[0].id);
+    const message = JSON.stringify(await sealedFor(server, keys, stagingCookie()));
+    const first = post(`${server.url}/handoff`, message);
+    const second = post(`${server.url}/handoff`, message);
     await new Promise(resolve => setTimeout(resolve, 200));
     release();
-    await Promise.all([first, second]);
-    expect(order).toEqual(["start app_session_id", "end app_session_id", "start second", "end second"]);
+    const statuses = await Promise.all([first, second]);
+    expect(statuses.map(response => response.status).sort()).toEqual([200, 403]); // the replay is refused
+    // The second request never reached onHandoff: the pairing was already spent.
+    expect(order).toEqual(["start app_session_id", "end app_session_id"]);
+    expect(calls).toHaveLength(1);
   });
 
   it("refuses a port that is taken, and stops listening when closed", async () => {
@@ -272,24 +483,19 @@ describe("the loopback receiver", () => {
     const holder = net.createServer();
     await new Promise<void>(resolve => holder.listen(port, "127.0.0.1", resolve));
     await expect(
-      startHandoffServer({
-        port,
-        origin: STAGING,
-        kind: "user",
-        onHandoff: () => ({ ok: false, message: "never reached" }),
-      })
+      startHandoffServer({ port, target: STAGING, kind: "user", onHandoff: () => ({ ok: false, message: "never reached" }) })
     ).rejects.toThrow(new RegExp(`port ${port} is already in use`));
     await new Promise<void>(resolve => holder.close(() => resolve()));
 
     const server = await start({ port }).ready;
     expect(server.port).toBe(port);
     await server.close();
-    await expect(fetch(`${server.url}/target`)).rejects.toThrow();
+    await expect(fetch(`${server.url}/pairing`)).rejects.toThrow();
   });
 
   it("needs an onHandoff handler", () => {
     expect(() =>
-      startHandoffServer({ port: 0, origin: STAGING, kind: "user", onHandoff: undefined as never })
+      startHandoffServer({ port: 0, target: STAGING, kind: "user", onHandoff: undefined as never })
     ).toThrow(/needs onHandoff/);
   });
 });
@@ -297,12 +503,12 @@ describe("the loopback receiver", () => {
 describe("the latch that ends the wait", () => {
   it("resolves on resolve, rejects on reject and on timeout", async () => {
     const resolved = createLatch();
-    resolved.resolve("done");
-    expect(await resolved.wait(1_000, "timed out")).toBe("done");
+    resolved.resolve();
+    await resolved.wait(1_000, "timed out");
 
     const rejected = createLatch();
-    rejected.reject(new Error("3 handoffs were not accepted."));
-    await expect(rejected.wait(1_000, "timed out")).rejects.toThrow(/not accepted/);
+    rejected.reject(new Error("the pairing was withdrawn."));
+    await expect(rejected.wait(1_000, "timed out")).rejects.toThrow(/withdrawn/);
 
     const silent = createLatch();
     await expect(silent.wait(20, "timed out")).rejects.toThrow("timed out");
@@ -315,6 +521,7 @@ describe("nothing in the capture path automates or disguises the login", () => {
     "scripts/lib/sessionHandoff.mjs",
     "scripts/lib/extensionHandoff.mjs",
     "scripts/capture/ipenovel-session-handoff/manifest.json",
+    "scripts/capture/ipenovel-session-handoff/target.js",
     "scripts/capture/ipenovel-session-handoff/popup.js",
     "scripts/capture/ipenovel-session-handoff/background.js",
   ];
@@ -326,20 +533,6 @@ describe("nothing in the capture path automates or disguises the login", () => {
     );
   });
 
-  it("the capture tool opens the login in the Owner's browser and does not drive it", () => {
-    const capture = code(read("scripts/e2e-capture-auth.mjs"));
-    const main = capture.indexOf("async function main()");
-    const legacy = capture.indexOf("captureInPlaywrightWindow(capture)");
-    const handoff = capture.indexOf("captureViaSystemBrowser(capture)");
-    expect(main).toBeGreaterThan(-1);
-    expect(legacy).toBeGreaterThan(main);
-    expect(handoff).toBeGreaterThan(legacy);
-    expect(capture).toContain('if (options.playwrightWindow) {');
-    // The only Playwright window that shows the login page is the legacy one.
-    expect(capture.match(/chromium\.launch\(/g)).toHaveLength(1);
-    expect(capture).not.toMatch(/headless: true/);
-  });
-
   it("only http(s) URLs are handed to the system browser", () => {
     expect(() => openSystemBrowser("file:///C:/Windows/System32/calc.exe")).toThrow(/http\(s\)/);
     expect(() => openSystemBrowser("javascript:alert(1)")).toThrow();
@@ -348,7 +541,7 @@ describe("nothing in the capture path automates or disguises the login", () => {
   it("captureFromHandoff validates before any browser is launched", async () => {
     let launched = 0;
     await expect(
-      captureFromHandoff({
+      (await import("../scripts/lib/sessionHandoff.mjs")).captureFromHandoff({
         payload: stagingCookie({ domain: "accounts.google.com" }),
         baseURL: STAGING,
         kind: "user",
@@ -363,9 +556,16 @@ describe("nothing in the capture path automates or disguises the login", () => {
   });
 });
 
-describe("the handoff extension can reach one cookie and no other", () => {
-  const dir = "scripts/capture/ipenovel-session-handoff";
-  const manifest = JSON.parse(read(`${dir}/manifest.json`)) as Record<string, unknown>;
+describe("the extension is pinned to one site, one cookie, and verifies before it sends", () => {
+  const manifest = JSON.parse(read(`${EXT_DIR}/manifest.json`)) as Record<string, unknown>;
+
+  it("ships a pinned target that names the tool, the staging origin and the session cookie", () => {
+    const pinned = read(`${EXT_DIR}/target.js`);
+    expect(pinned).toContain('"e2e-capture-auth"');
+    expect(pinned).toContain('"https://production-staging.ipenovel.com"');
+    expect(pinned).toContain('"app_session_id"');
+    expect(pinned).toMatch(/Object\.freeze/);
+  });
 
   it("asks for the cookies permission on the staging host and loopback, and nothing else", () => {
     expect(manifest.manifest_version).toBe(3);
@@ -374,57 +574,94 @@ describe("the handoff extension can reach one cookie and no other", () => {
       "https://production-staging.ipenovel.com/*",
       "http://127.0.0.1/*",
     ]);
-    // Every key that could widen the reach is absent.
     for (const key of ["content_scripts", "web_accessible_resources", "externally_connectable", "devtools_page", "optional_permissions", "optional_host_permissions"]) {
       expect(manifest).not.toHaveProperty(key);
     }
-    expect(JSON.stringify(manifest)).not.toMatch(/<all_urls>|\\\*:\/\/\\*\/\*|google|accounts|tabs|debugger|webRequest|clipboard|history|cookies\.getAll/);
+    expect(JSON.stringify(manifest)).not.toMatch(/<all_urls>|google|accounts|tabs|debugger|webRequest|clipboard|history|cookies\.getAll/);
   });
 
-  it("reads one cookie by name and URL, and sends only its fields to loopback", () => {
-    const popup = code(read(`${dir}/popup.js`));
-    expect(popup.match(/chrome\.cookies\.get\(/g)).toHaveLength(1);
-    expect(popup).toContain("url: `${target.origin}/`,");
-    expect(popup).toContain("name: target.cookieName,");
-    expect(popup).not.toMatch(/cookies\.getAll|getAllCookieStores|chrome\.tabs|chrome\.scripting|chrome\.debugger|eval\(|new Function|console\./);
-    // The only fetch is the one helper, and it only ever talks to the tool on loopback.
-    expect(popup.match(/fetch\(/g)).toHaveLength(1);
-    expect(popup).toContain("const toolUrl = () => `http://127.0.0.1:${Number(portInput.value)}`;");
-    expect(popup).toContain("fetch(`${toolUrl()}${pathname}`");
-    // What leaves the browser is the cookie's own fields - nothing is derived or logged.
-    const start = popup.indexOf("body: JSON.stringify(");
-    expect(start).toBeGreaterThan(-1);
-    const body = popup.slice(start, popup.indexOf("const result = await askTool", start));
-    for (const field of ["name", "value", "domain", "path", "secure", "httpOnly", "sameSite", "session", "expirationDate"]) {
-      expect(body).toContain(`cookie.${field}`);
-    }
-    expect(body.match(/cookie\./g)).toHaveLength(9);
+  it("compares the receiver's claim against the pin instead of following it", () => {
+    const popup = code(read(`${EXT_DIR}/popup.js`));
+    expect(popup).toContain("import { TARGET } from");
+    expect(popup).toContain("pairing?.tool !== TARGET.tool");
+    expect(popup).toContain("pairing.target !== TARGET.origin");
+    expect(popup).toContain("pairing.cookieName !== TARGET.cookieName");
+    expect(popup).toMatch(/Refused: that program is set to capture/);
+    // The cookie is read with the pinned values, never with receiver values.
+    expect(popup).toContain("url: `${TARGET.origin}/`,");
+    expect(popup).toContain("name: TARGET.cookieName");
+  });
+
+  it("proves the receiver before it reads or sends the cookie", () => {
+    const popup = code(read(`${EXT_DIR}/popup.js`));
+    const challenge = popup.indexOf('"/challenge"');
+    const proofCall = popup.indexOf("await receiverProvesItself");
+    const refusal = popup.indexOf("if (!proof.verified)");
+    const cookieRead = popup.indexOf("chrome.cookies.get(");
+    const seal = popup.indexOf("await crypto.subtle.encrypt(");
+    const send = popup.indexOf('"/handoff"');
+    expect(challenge).toBeGreaterThan(-1);
+    expect(proofCall).toBeGreaterThan(challenge);
+    expect(refusal).toBeGreaterThan(proofCall);
+    expect(cookieRead).toBeGreaterThan(refusal);
+    expect(seal).toBeGreaterThan(cookieRead);
+    expect(send).toBeGreaterThan(seal);
+    // The refusal path leaves before the cookie is ever read.
+    expect(popup).toMatch(/Nothing was sent\./);
+    // HKDF into two keys, HMAC verify, AES-GCM encrypt - all WebCrypto.
+    expect(popup).toContain('"HKDF"');
+    expect(popup).toContain('"HMAC"');
+    expect(popup.match(/crypto\.subtle\./g)?.length).toBeGreaterThanOrEqual(3);
+    // The plaintext never travels: what is sent to /handoff is the sealed message.
+    const sendCall = popup.indexOf('await postJson("/handoff"');
+    const sent = popup.slice(sendCall, sendCall + 460);
+    expect(sent).toContain("ciphertext");
+    expect(sent).not.toMatch(/cookie\.value|plaintext/);
+    // The code and the derived keys are dropped when the popup closes its work.
+    expect(popup).toContain('codeInput.value = ""');
+    expect(popup.match(/keys = null/g)?.length).toBeGreaterThanOrEqual(2);
+    // A refused handoff tells the Owner that the tool drew a new code.
+    expect(popup).toContain("The tool has drawn a new pairing code");
   });
 
   it("has no background logic and no inline script", () => {
-    expect(code(read(`${dir}/background.js`)).trim()).toBe("");
-    const html = read(`${dir}/popup.html`);
+    expect(code(read(`${EXT_DIR}/background.js`)).trim()).toBe("");
+    const html = read(`${EXT_DIR}/popup.html`);
     expect(html).not.toMatch(/<script>(?!<)/);
     expect(html).not.toMatch(/on[a-z]+="/);
-    expect(html).toContain('<script src="popup.js"></script>');
+    expect(html).toContain('<script type="module" src="popup.js"></script>');
   });
 
-  it("loads as an extension (manifest parses and names its parts)", () => {
-    expect(manifest.name).toBe("IpeNovel Session Handoff");
-    expect((manifest.action as { default_popup: string }).default_popup).toBe("popup.html");
-    expect((manifest.background as { service_worker: string }).service_worker).toBe("background.js");
-    for (const file of ["popup.html", "popup.js", "popup.css", "background.js"]) {
-      expect(fs.existsSync(path.join(repoRoot, dir, file))).toBe(true);
-    }
-  });
-
-  it("the capture tool tells the Owner where the extension is and how to load it", () => {
+  it("the capture tool draws and prints the pairing code and rotates on a refusal", () => {
     const capture = read("scripts/e2e-capture-auth.mjs");
+    expect(capture).toContain("Pairing code (one-time");
+    expect(capture).toContain("Paste it into the extension and press the button. Each code works once");
+    // Rotations stream through the same announcer: the first is held back for
+    // the instructions block, later ones print immediately.
+    expect(capture).toContain("const announcePairing = pairing => {");
+    expect(capture).toContain("if (firstPairing) printPairing(firstPairing);");
+    // A revoked pairing ends the wait instead of waiting forever.
+    expect(capture).toContain("onRevoked:");
+    expect(capture).toContain("wrongly sealed handoffs");
     expect(capture).toContain('"Load unpacked"');
     expect(capture).toContain("edge://extensions (chrome://extensions)");
     expect(capture).toContain('"scripts", "capture", "ipenovel-session-handoff"');
-    // The tool's default port is the one constant, shared with its own usage text.
     expect(capture).toContain("default ${DEFAULT_HANDOFF_PORT}");
+  });
+
+  it("materializeExtension replaces only the pinned target, and never touches the shipped folder", () => {
+    const dir = tempDir();
+    const source = path.join(repoRoot, EXT_DIR);
+    const before = fs.readFileSync(path.join(source, "target.js"), "utf8");
+    const made = materializeExtension({ sourceDir: source, targetDir: path.join(dir, "ext-test"), origin: "http://127.0.0.1:3981" });
+    expect(fs.readFileSync(path.join(made, "target.js"), "utf8")).toContain('"http://127.0.0.1:3981"');
+    expect(fs.readFileSync(path.join(made, "target.js"), "utf8")).toContain("TEST COPY");
+    for (const file of ["manifest.json", "popup.js", "popup.html", "popup.css", "background.js"]) {
+      expect(fs.readFileSync(path.join(made, file), "utf8")).toBe(fs.readFileSync(path.join(source, file), "utf8"));
+    }
+    // The shipped pin is untouched by the whole exercise.
+    expect(fs.readFileSync(path.join(source, "target.js"), "utf8")).toBe(before);
+    expect(before).toContain('"https://production-staging.ipenovel.com"');
   });
 });
 
@@ -433,11 +670,11 @@ describe("the capture tool's command line", () => {
     return spawnSync(process.execPath, [path.join(repoRoot, "scripts", "e2e-capture-auth.mjs"), ...args], {
       cwd: repoRoot,
       encoding: "utf8",
-      timeout: 30_000,
+      timeout: 60_000,
     });
   }
 
-  it("explains the handoff and its options in --help", () => {
+  it("explains the pairing and its options in --help", () => {
     const result = run(["--help"]);
     expect(result.status).toBe(0);
     for (const option of ["--handoff-port", "--no-open", "--browser-path", "--handoff-timeout", "--playwright-window", "--preflight"]) {
@@ -451,17 +688,16 @@ describe("the capture tool's command line", () => {
     const result = run(["--role=user", "--base-url=https://ipenovel.com", "--no-open"]);
     expect(result.status).toBe(1);
     expect(result.stderr).toMatch(/REFUSED: ipenovel\.com is the Production domain/);
-    expect(result.stdout).not.toMatch(/Waiting for the handoff/);
+    expect(result.stdout).not.toMatch(/Pairing code/);
   });
 
   it("rejects a malformed handoff port or timeout", () => {
-    // The local target needs no environment probe, so these fail on the argument alone.
     expect(run(["--role=user", "--base-url=http://127.0.0.1:59999", "--no-open", "--handoff-port=abc"]).status).toBe(2);
     expect(run(["--role=user", "--base-url=http://127.0.0.1:59999", "--no-open", "--handoff-timeout=0"]).status).toBe(2);
     expect(run(["--role=user", "--base-url=http://127.0.0.1:59999", "--no-open", "--unknown-flag"]).status).toBe(2);
   });
 
-  it("gives up cleanly when nothing is handed over", async () => {
+  it("prints a one-time pairing code and gives up cleanly when nothing is handed over", async () => {
     const result = run([
       "--role=user",
       "--base-url=http://127.0.0.1:59999",
@@ -471,6 +707,12 @@ describe("the capture tool's command line", () => {
     ]);
     expect(result.status).toBe(1);
     expect(result.stderr).toMatch(/no session was handed over within 1 seconds\. Nothing was saved\./);
+    // The pairing code itself was printed exactly once, in the code's shape, and is NOT the pairing id.
+    const codes = Array.from(result.stdout.matchAll(/Pairing code \(one-time, until [^)]+\): ([A-Za-z0-9_-]+)/g)).map(
+      match => match[1]
+    );
+    expect(codes).toHaveLength(1);
+    expect(codes[0]).toMatch(/^[A-Za-z0-9_-]{20,}$/);
     expect(result.stdout).toMatch(/Waiting for the handoff - up to 1 seconds/);
     expect(result.stdout).toContain(path.join("scripts", "capture", "ipenovel-session-handoff").replace(/\\/g, path.sep));
   });

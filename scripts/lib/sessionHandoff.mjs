@@ -1,5 +1,6 @@
 /**
- * IPE-140-R03 - the system-browser handoff of the capture tool.
+ * IPE-140-R03 / IPE-140-R04 - the system-browser handoff of the capture
+ * tool, paired once per handoff.
  *
  * Google refuses to sign in inside a browser that automation controls
  * ("Browser or app may not be secure"), and the capture tool does not try to
@@ -9,12 +10,36 @@
  * cookie of the capture target, handed over by the unpacked extension in
  * scripts/capture/ipenovel-session-handoff over loopback.
  *
- * This module is the receiving end. It validates the one handed-over cookie,
- * turns it into a storageState and runs it through the same verified capture
- * step as before: auth.me, role, expiry, the page, and only then the write.
- * Nothing here logs or returns a cookie value.
+ * Loopback alone does not make that safe: any local process can listen on
+ * the port and call itself the capture tool. So the two sides pair first,
+ * through the one channel a local impostor cannot read - the Owner's
+ * terminal (IPE-140-R04):
+ *
+ *   1. the tool draws a one-time pairing code and prints it in the terminal;
+ *   2. the Owner pastes it into the extension;
+ *   3. the extension challenges the receiver, which must answer with an HMAC
+ *      under a key derived from the code - an impostor cannot - and refuses
+ *      to send anything unless the answer verifies;
+ *   4. only then does the extension seal the cookie with AES-GCM under a key
+ *      derived from the same code and send the ciphertext.
+ *
+ * The tool accepts a pairing once: replayed, expired, unknown or wrongly
+ * sealed handoffs are refused, and a pairing is withdrawn after too many
+ * bad attempts. Nothing here logs or returns a code or a cookie value.
+ *
+ * This module is the receiving end. After opening a sealed handoff it runs
+ * the same verified capture step as before: auth.me, role, expiry, the page,
+ * and only then the write.
  */
 import { spawn } from "node:child_process";
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHmac,
+  hkdfSync,
+  randomBytes,
+  timingSafeEqual,
+} from "node:crypto";
 import http from "node:http";
 import process from "node:process";
 import { chromium } from "@playwright/test";
@@ -22,7 +47,18 @@ import { captureVerifiedStorageState, SESSION_COOKIE_NAME } from "./storageState
 
 export const DEFAULT_HANDOFF_PORT = 43127;
 export const HANDOFF_TOOL_ID = "e2e-capture-auth";
+/** Handoffs that are correctly sealed but not accepted (wrong account, ...) before the tool gives up. */
+export const MAX_HANDOFFS = 3;
+/** Wrongly sealed handoffs a pairing survives before it is withdrawn. */
+export const MAX_INVALID_HANDOFFS = 5;
 const MAX_BODY_BYTES = 16 * 1024;
+const MAX_CIPHERTEXT_BYTES = 8 * 1024;
+const MAX_CIPHERTEXT_CHARS = Math.ceil((MAX_CIPHERTEXT_BYTES * 4) / 3) + 4;
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
+const KDF_INFO = Object.freeze({
+  enc: "ipenovel-handoff-enc",
+  mac: "ipenovel-handoff-mac",
+});
 /** chrome.cookies sameSite naming -> Playwright storageState naming. */
 const CHROME_SAME_SITE = Object.freeze({
   no_restriction: "None",
@@ -32,6 +68,89 @@ const CHROME_SAME_SITE = Object.freeze({
 });
 /** Session tokens are opaque to this tool; this only rules out junk and control characters. */
 const COOKIE_VALUE = /^[A-Za-z0-9._~+/=-]{16,4096}$/;
+
+const toBase64url = bytes => Buffer.from(bytes).toString("base64url");
+function fromBase64url(text) {
+  if (typeof text !== "string" || !BASE64URL.test(text)) {
+    throw new Error("not base64url");
+  }
+  return Buffer.from(text, "base64url");
+}
+
+// --- pairing -----------------------------------------------------------------
+
+/** What the Owner pastes: whitespace is the only thing tolerated. */
+export function normalizePairingCode(text) {
+  return String(text ?? "").replace(/\s+/g, "");
+}
+
+/**
+ * A fresh one-time pairing: `id` and `expiresAt` are public, `secret` and
+ * `code` exist only in the tool's memory and the Owner's terminal.
+ * @returns {{ id: string, secret: Buffer, code: string, expiresAt: number }}
+ */
+export function createPairing({ ttlMs = 15 * 60_000, deadline = null, now = Date.now() } = {}) {
+  const secret = randomBytes(16);
+  return {
+    id: toBase64url(randomBytes(12)),
+    secret,
+    code: toBase64url(secret),
+    expiresAt: Math.min(deadline ?? Number.POSITIVE_INFINITY, now + ttlMs),
+  };
+}
+
+/**
+ * The two keys both sides derive from the pairing code: only a party holding
+ * the code can seal a handoff, verify the tool's proof, or open one.
+ * @returns {{ enc: Buffer, mac: Buffer }}
+ */
+export function deriveHandoffKeys(secret, pairingId) {
+  const salt = fromBase64url(pairingId);
+  return {
+    enc: Buffer.from(hkdfSync("sha256", secret, salt, Buffer.from(KDF_INFO.enc), 32)),
+    mac: Buffer.from(hkdfSync("sha256", secret, salt, Buffer.from(KDF_INFO.mac), 32)),
+  };
+}
+
+/** The receiver's answer to the extension's challenge. */
+export function pairingProof(macKey, challenge) {
+  return createHmac("sha256", macKey).update(challenge).digest();
+}
+
+/** True only for the proof the holder of the code expects. */
+export function proofMatches(macKey, challenge, proof) {
+  const expected = pairingProof(macKey, challenge);
+  return proof.length === expected.length && timingSafeEqual(expected, proof);
+}
+
+/** Seals a payload the way the extension does (AES-256-GCM, 12-byte IV). */
+export function sealHandoff(encKey, payload, iv = randomBytes(12)) {
+  const cipher = createCipheriv("aes-256-gcm", encKey, iv);
+  const plaintext = Buffer.concat([
+    cipher.update(Buffer.from(JSON.stringify(payload), "utf8")),
+    cipher.final(),
+  ]);
+  return {
+    iv: toBase64url(iv),
+    ciphertext: toBase64url(Buffer.concat([plaintext, cipher.getAuthTag()])),
+  };
+}
+
+/** Opens a sealed handoff; throws when it was not sealed under the pairing's key. */
+export function openHandoff(encKey, { iv, ciphertext }) {
+  const ivBytes = fromBase64url(iv);
+  const sealed = fromBase64url(ciphertext);
+  if (ivBytes.length !== 12 || sealed.length < 17) throw new Error("not a sealed handoff");
+  const decipher = createDecipheriv("aes-256-gcm", encKey, ivBytes);
+  decipher.setAuthTag(sealed.subarray(sealed.length - 16));
+  const plaintext = Buffer.concat([
+    decipher.update(sealed.subarray(0, sealed.length - 16)),
+    decipher.final(),
+  ]);
+  return JSON.parse(plaintext.toString("utf8"));
+}
+
+// --- the handed-over cookie ---------------------------------------------------
 
 /**
  * Turns the cookie the extension handed over into a storageState that holds
@@ -78,6 +197,8 @@ export function handoffCookieToStorageState(payload, { baseURL, cookieName = SES
   };
 }
 
+// --- the loopback receiver ----------------------------------------------------
+
 function readBody(request, maxBytes) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -104,24 +225,73 @@ function readBody(request, maxBytes) {
 }
 
 /**
- * Starts the loopback receiver: GET /target says what is being captured,
- * POST /handoff takes the extension's JSON and hands it to `onHandoff`,
- * whose result ({ ok: true, ... } or { ok: false, message }) is answered as
- * JSON. Bound to 127.0.0.1 only, JSON only, one handoff at a time, no CORS.
+ * Starts the loopback receiver. Bound to 127.0.0.1 only, JSON only, one
+ * request at a time, no CORS.
  *
- * @returns {Promise<{ url: string, port: number, close: () => Promise<void> }>}
+ *   GET  /pairing    what is being captured and which pairing is open (public)
+ *   POST /challenge  the extension's challenge -> the tool's proof
+ *   POST /handoff    the sealed cookie -> the capture result
+ *
+ * A pairing is consumed by the first handoff it opens. When that handoff is
+ * not accepted (wrong account, ...), a new pairing is drawn and reported
+ * through `onPairing`, up to `maxHandoffs` times; a pairing that survives
+ * `maxInvalid` wrongly sealed handoffs is withdrawn and `onRevoked` runs.
+ *
+ * @returns {Promise<{ url: string, port: number, close: () => Promise<void>, reissue: () => void, stats: () => object }>}
  */
 export function startHandoffServer({
   port = DEFAULT_HANDOFF_PORT,
-  origin,
+  target,
   kind,
   cookieName = SESSION_COOKIE_NAME,
   onHandoff,
+  onPairing = () => {},
+  onRevoked = () => {},
+  deadline = Date.now() + 15 * 60_000,
+  ttlMs = 15 * 60_000,
+  maxHandoffs = MAX_HANDOFFS,
+  maxInvalid = MAX_INVALID_HANDOFFS,
+  now = Date.now,
 }) {
   if (typeof onHandoff !== "function") throw new Error("startHandoffServer needs onHandoff");
-  const target = { tool: HANDOFF_TOOL_ID, origin, cookieName, kind };
-  let queue = Promise.resolve();
+  let pairing = null;
+  let consumed = null; // null | "used" | "revoked"
+  let invalid = 0;
+  let handoffs = 0;
+  let challenges = 0;
+  const stats = () => ({
+    pairingId: pairing.id,
+    consumed,
+    invalid,
+    handoffs,
+    challenges,
+  });
+  const publicPairing = () => ({
+    tool: HANDOFF_TOOL_ID,
+    pairingId: pairing.id,
+    target,
+    kind,
+    cookieName,
+    expiresAt: pairing.expiresAt,
+  });
+  const rotate = () => {
+    pairing = createPairing({ ttlMs, deadline, now: now() });
+    consumed = null;
+    invalid = 0;
+    onPairing(pairing);
+  };
+  rotate();
 
+  /** null when the pairing may be used, otherwise the refusal reason. */
+  const refusal = pairingId => {
+    if (typeof pairingId !== "string" || pairingId !== pairing.id) return "pairing_unknown";
+    if (now() >= pairing.expiresAt) return "pairing_expired";
+    if (consumed === "revoked") return "pairing_revoked";
+    if (consumed === "used") return "pairing_used";
+    return null;
+  };
+
+  let queue = Promise.resolve();
   const server = http.createServer((request, response) => {
     const respond = (status, body) => {
       if (response.destroyed || response.writableEnded) return;
@@ -133,42 +303,91 @@ export function startHandoffServer({
       response.end(JSON.stringify(body));
     };
     const pathname = (request.url ?? "/").split("?")[0];
-    if (request.method === "GET" && pathname === "/target") {
-      respond(200, target);
+    if (request.method === "GET" && pathname === "/pairing") {
+      respond(200, publicPairing());
       return;
     }
-    if (pathname !== "/handoff") {
-      respond(404, { ok: false, message: "not found" });
+    if (pathname !== "/challenge" && pathname !== "/handoff") {
+      respond(404, { ok: false, reason: "not_found" });
       return;
     }
     if (request.method !== "POST") {
-      respond(405, { ok: false, message: "POST only" });
+      respond(405, { ok: false, reason: "post_only" });
       return;
     }
     if (!/^application\/json\b/i.test(request.headers["content-type"] ?? "")) {
-      respond(415, { ok: false, message: "application/json only" });
+      respond(415, { ok: false, reason: "json_only" });
       return;
     }
     readBody(request, MAX_BODY_BYTES)
       .then(body => {
-        let payload;
+        let message;
         try {
-          payload = JSON.parse(body);
+          message = JSON.parse(body);
         } catch {
-          respond(400, { ok: false, message: "the body is not JSON" });
+          respond(400, { ok: false, reason: "not_json" });
           return;
         }
         queue = queue.then(async () => {
+          // From here on every step runs one request at a time, so a pairing
+          // cannot be used twice in a race.
+          const refused = refusal(message?.pairingId);
+          if (refused) {
+            respond(403, { ok: false, reason: refused });
+            return;
+          }
+          const { enc, mac } = deriveHandoffKeys(pairing.secret, pairing.id);
+          if (pathname === "/challenge") {
+            let challenge;
+            try {
+              challenge = fromBase64url(message.challenge);
+            } catch {
+              respond(400, { ok: false, reason: "bad_challenge" });
+              return;
+            }
+            if (challenge.length !== 16) {
+              respond(400, { ok: false, reason: "bad_challenge" });
+              return;
+            }
+            challenges += 1;
+            respond(200, { proof: toBase64url(pairingProof(mac, challenge)) });
+            return;
+          }
+          let payload;
+          try {
+            if (typeof message.ciphertext !== "string" || message.ciphertext.length > MAX_CIPHERTEXT_CHARS) {
+              throw new Error("too large");
+            }
+            payload = openHandoff(enc, message);
+          } catch {
+            // Not sealed under this pairing's key: a wrong code, or an impostor.
+            invalid += 1;
+            if (invalid >= maxInvalid) {
+              consumed = "revoked";
+              respond(403, { ok: false, reason: "pairing_revoked" });
+              onRevoked();
+            } else {
+              respond(403, { ok: false, reason: "pairing_invalid" });
+            }
+            return;
+          }
+          consumed = "used";
+          handoffs += 1;
           let result;
           try {
             result = await onHandoff(payload);
           } catch (error) {
             result = { ok: false, message: error?.message || String(error) };
           }
-          respond(result.ok ? 200 : 409, result.ok ? result : { ok: false, message: String(result.message) });
+          if (result.ok) {
+            respond(200, result);
+            return;
+          }
+          respond(409, { ok: false, message: String(result.message) });
+          if (handoffs < maxHandoffs) rotate();
         });
       })
-      .catch(error => respond(error.statusCode ?? 500, { ok: false, message: error.message }));
+      .catch(error => respond(error.statusCode ?? 500, { ok: false, reason: error.message }));
   });
 
   return new Promise((resolve, reject) => {
@@ -186,6 +405,8 @@ export function startHandoffServer({
       resolve({
         url: `http://127.0.0.1:${actualPort}`,
         port: actualPort,
+        reissue: rotate,
+        stats,
         close: () =>
           new Promise(done => {
             server.closeAllConnections?.();
@@ -203,15 +424,15 @@ export function createLatch() {
     settle = { resolve, reject };
   });
   return {
-    resolve: value => settle.resolve(value),
+    resolve: () => settle.resolve(undefined),
     reject: error => settle.reject(error),
     wait: (timeoutMs, message) =>
       new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
         promise.then(
-          value => {
+          () => {
             clearTimeout(timer);
-            resolve(value);
+            resolve(undefined);
           },
           error => {
             clearTimeout(timer);

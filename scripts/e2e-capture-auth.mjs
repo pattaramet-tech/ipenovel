@@ -53,6 +53,7 @@ import {
   captureFromHandoff,
   createLatch,
   DEFAULT_HANDOFF_PORT,
+  MAX_INVALID_HANDOFFS,
   openSystemBrowser,
   startHandoffServer,
 } from "./lib/sessionHandoff.mjs";
@@ -543,11 +544,13 @@ function finishCapture(capture, outcome) {
 }
 
 /**
- * IPE-140-R03 - the default. The Owner signs in in their own browser; the
- * handoff extension posts the one IpeNovel session cookie to the loopback
- * receiver; the tool verifies it and writes the state. A handoff that does
- * not verify (no session yet, wrong account) is reported and the receiver
- * keeps listening, up to MAX_HANDOFFS times or until the timeout.
+ * IPE-140-R03 / R04 - the default. The Owner signs in in their own browser.
+ * This tool draws a one-time pairing code and prints it; the extension only
+ * sends the session - sealed - after this tool has proved it holds that
+ * code, so a program merely sitting on the port never sees it. The tool then
+ * verifies the handed-over session and writes the state. A handoff that does
+ * not verify (wrong account, ...) is reported and a new code is drawn, up to
+ * MAX_HANDOFFS times or until the timeout.
  */
 async function captureViaSystemBrowser(capture) {
   const { baseURL, kind, statePath, label, target, options } = capture;
@@ -560,6 +563,23 @@ async function captureViaSystemBrowser(capture) {
     return usageError("--handoff-timeout must be a number of seconds (at least 1).");
   }
 
+  const printPairing = pairing => {
+    console.log("");
+    console.log(
+      `[auth-capture] Pairing code (one-time, until ${new Date(pairing.expiresAt).toLocaleTimeString()}): ${pairing.code}`
+    );
+    console.log(
+      "[auth-capture] Paste it into the extension and press the button. Each code works once; a refused handoff draws a new one."
+    );
+  };
+  // The receiver draws its first pairing while starting, before the
+  // instructions are printed; that one is announced right after them.
+  let firstPairing = null;
+  const announcePairing = pairing => {
+    if (firstPairing === null) firstPairing = pairing;
+    else printPairing(pairing);
+  };
+
   const latch = createLatch();
   let handoffs = 0;
   let outcome = null;
@@ -567,8 +587,14 @@ async function captureViaSystemBrowser(capture) {
   try {
     server = await startHandoffServer({
       port,
-      origin: baseURL,
+      target: new URL(baseURL).origin,
       kind,
+      deadline: Date.now() + timeoutMs,
+      onPairing: pairing => announcePairing(pairing),
+      onRevoked: () =>
+        latch.reject(
+          new Error(`the pairing was withdrawn after ${MAX_INVALID_HANDOFFS} wrongly sealed handoffs.`)
+        ),
       onHandoff: async payload => {
         handoffs += 1;
         try {
@@ -618,7 +644,10 @@ async function captureViaSystemBrowser(capture) {
         (options.noOpen ? "." : " (the page was just opened; if it was not, open it yourself).")
     );
     console.log(
-      `[auth-capture] 2. In that same browser profile, click the "IpeNovel Session Handoff" extension and press Send (port ${server.port}).`
+      `[auth-capture] 2. In that same browser profile, open the "IpeNovel Session Handoff" extension (port ${server.port}), paste the pairing code printed below and press the button.`
+    );
+    console.log(
+      "[auth-capture]    The extension first makes this tool prove it holds that code; only then is the session sent, sealed. Anything else on the port gets nothing."
     );
     console.log(
       "[auth-capture]    Extension not loaded yet? In Edge or Chrome open edge://extensions (chrome://extensions),"
@@ -628,11 +657,12 @@ async function captureViaSystemBrowser(capture) {
     );
     console.log(`      ${extensionDir}`);
     console.log(
-      "[auth-capture] Do not paste credentials or cookie values into this terminal or into any chat."
+      "[auth-capture] Do not paste credentials, cookie values or the pairing code into any chat."
     );
     console.log(
       `[auth-capture] Waiting for the handoff - up to ${humanDuration(timeoutMs)}, Ctrl+C to stop...`
     );
+    if (firstPairing) printPairing(firstPairing);
     await latch.wait(timeoutMs, `no session was handed over within ${humanDuration(timeoutMs)}.`);
   } catch (error) {
     return fail(`${error?.message || String(error)} Nothing was saved.`);

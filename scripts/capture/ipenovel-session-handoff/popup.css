@@ -41,6 +41,11 @@ input {
   font: inherit;
 }
 
+input.code {
+  font-family: Consolas, "Cascadia Mono", monospace;
+  letter-spacing: 0.4px;
+}
+
 .target {
   margin: 0 0 10px;
   padding: 6px 8px;

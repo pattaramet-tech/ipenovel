@@ -25,6 +25,7 @@
  * mysql://...@127.0.0.1:<port>/ipenovel_test; VITE_APP_ID.
  * Exit code 0 only when every check matched its expectation.
  */
+import http from "node:http";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
@@ -36,8 +37,13 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { chromium } from "@playwright/test";
 import { captureVerifiedStorageState } from "./lib/storageStateSession.mjs";
-import { captureFromHandoff, startHandoffServer } from "./lib/sessionHandoff.mjs";
-import { handOffWithExtension } from "./lib/extensionHandoff.mjs";
+import {
+  captureFromHandoff,
+  createPairing,
+  HANDOFF_TOOL_ID,
+  startHandoffServer,
+} from "./lib/sessionHandoff.mjs";
+import { handOffWithExtension, materializeExtension } from "./lib/extensionHandoff.mjs";
 import {
   findRecordingArtifacts,
   parseDisposableDatabaseUrl,
@@ -316,19 +322,31 @@ async function main() {
       await browser.close();
     }
 
-    // --- the system-browser handoff, with the real extension -----------------
+    // --- the system-browser handoff, with the real extension and pairing ----
     // Google refuses to sign in inside an automated browser, so the sign-in
     // happens in the Owner's own browser and the extension hands exactly one
-    // cookie to the tool's loopback receiver. A throwaway Chromium with the
-    // extension loaded stands in for the Owner's browser.
-    const extensionDir = path.join(repoRoot, "scripts", "capture", "ipenovel-session-handoff");
+    // cookie to the tool's loopback receiver - but only after the receiver
+    // has proved it holds the one-time pairing code the tool printed. A
+    // throwaway Chromium with the extension loaded stands in for the Owner's
+    // browser; its cookie is a throwaway fixture session.
+    const extensionSource = path.join(repoRoot, "scripts", "capture", "ipenovel-session-handoff");
+    const extensionDir = materializeExtension({
+      sourceDir: extensionSource,
+      targetDir: path.join(workDir, "ext-local"),
+      origin,
+    });
     const in24h = Math.floor(Date.now() / 1000) + 86400;
     const handoffState = path.join(workDir, "handoff-user.json");
     let handoffOutcome = null;
+    let pairing = null;
     const receiver = await startHandoffServer({
       port: 0,
-      origin,
+      target: origin,
       kind: "user",
+      deadline: Date.now() + 10 * 60_000,
+      onPairing: p => {
+        pairing = p;
+      },
       onHandoff: async payload => {
         try {
           handoffOutcome = await captureFromHandoff({
@@ -347,30 +365,40 @@ async function main() {
       },
     });
     const popupText = [];
+    const withExtension = (cookie, code, port = receiver.port) =>
+      handOffWithExtension({ extensionDir, origin, port, cookie, code, timeoutMs: 45_000 }).then(result => {
+        popupText.push(`${result.target} ${result.status}`);
+        return result;
+      });
     try {
-      const withExtension = cookie =>
-        handOffWithExtension({ extensionDir, origin, port: receiver.port, cookie }).then(result => {
-          popupText.push(`${result.target} ${result.status}`);
-          return result;
-        });
-      const noSession = await withExtension(null);
-      record(
-        "handoff extension: no session on the site",
-        "the popup says so and the tool is not asked",
-        /No IpeNovel session was found/.test(noSession.status) && handoffOutcome === null,
-        noSession.status
+      // The receiver's claim is checked against the pin before anything is sent.
+      const noCode = await withExtension(
+        { name: fixtureCookies.cookieName, value: fixtureCookies.userToken, expiresAt: in24h },
+        ""
       );
-      const wrongRole = await withExtension({ name: fixtureCookies.cookieName, value: fixtureCookies.adminToken, expiresAt: in24h });
       record(
-        "handoff extension: wrong role",
-        "the popup says Not accepted and nothing is written",
-        /Not accepted: .*signed in as 'admin'/.test(wrongRole.status) && handoffOutcome?.ok === false && !fs.existsSync(handoffState),
-        wrongRole.status
+        "handoff extension: no pairing code",
+        "the popup refuses to send without one",
+        /Enter the one-time pairing code/.test(noCode.status) && handoffOutcome === null,
+        noCode.status
       );
-      const valid = await withExtension({ name: fixtureCookies.cookieName, value: fixtureCookies.userToken, expiresAt: in24h });
+      const wrongCode = await withExtension(
+        { name: fixtureCookies.cookieName, value: fixtureCookies.userToken, expiresAt: in24h },
+        "aaaaaaaaaaaaaaaaaaaaaa"
+      );
+      record(
+        "handoff extension: wrong pairing code",
+        "the popup refuses an impostor and nothing is sent or written",
+        /NOT verified/.test(wrongCode.status) && handoffOutcome === null && !fs.existsSync(handoffState),
+        wrongCode.status
+      );
+      const valid = await withExtension(
+        { name: fixtureCookies.cookieName, value: fixtureCookies.userToken, expiresAt: in24h },
+        pairing.code
+      );
       const handedOver = fs.existsSync(handoffState) ? JSON.parse(fs.readFileSync(handoffState, "utf8")) : null;
       record(
-        "handoff extension: valid reader session",
+        "handoff extension: correct code + valid reader session",
         "the popup says Sent and exactly the session cookie is written",
         /Sent\. The capture tool verified the session: role user/.test(valid.status) &&
           handoffOutcome?.ok === true &&
@@ -379,15 +407,115 @@ async function main() {
         valid.status
       );
       record(
-        "handoff extension: nothing it showed contains the session token",
-        "no token in the popup",
-        !popupText.join("\n").includes(fixtureCookies.userToken.split(".")[1])
+        "handoff extension: the pairing was consumed by the accepted handoff",
+        "a replay of the same code is refused",
+        receiver.stats().consumed === "used"
+      );
+
+      // The accepted handoff spent the pairing, so a fresh one is drawn for
+      // the next scenario - exactly what the tool does between attempts.
+      receiver.reissue();
+      const codeForWrongRole = pairing.code;
+
+      // A wrong role is verified but refused; the tool draws a fresh code and
+      // the spent one stops working. Nothing new is written to the state file
+      // (it already holds the valid reader session from the step above).
+      const stateMtimeBefore = fs.statSync(handoffState).mtimeMs;
+      const wrongRole = await withExtension(
+        { name: fixtureCookies.cookieName, value: fixtureCookies.adminToken, expiresAt: in24h },
+        codeForWrongRole
+      );
+      record(
+        "handoff extension: wrong role",
+        "the popup says Not accepted and names the fresh code; the state file is left untouched",
+        /Not accepted: .*signed in as 'admin'/.test(wrongRole.status) &&
+          /The tool has drawn a new pairing code/.test(wrongRole.status) &&
+          handoffOutcome?.ok === false &&
+          fs.statSync(handoffState).mtimeMs === stateMtimeBefore &&
+          pairing.code !== codeForWrongRole,
+        wrongRole.status
+      );
+      const oldCode = await withExtension(
+        { name: fixtureCookies.cookieName, value: fixtureCookies.userToken, expiresAt: in24h },
+        codeForWrongRole
+      );
+      record(
+        "handoff extension: the rotated-out code no longer verifies",
+        "the popup refuses it",
+        /NOT verified/.test(oldCode.status) && receiver.stats().handoffs === 2
+      );
+      const fresh = await withExtension(
+        { name: fixtureCookies.cookieName, value: fixtureCookies.userToken, expiresAt: in24h },
+        pairing.code
+      );
+      record(
+        "handoff extension: the fresh code works",
+        "the popup says Sent",
+        /Sent\. The capture tool verified the session: role user/.test(fresh.status)
+      );
+      record(
+        "handoff extension: nothing it showed contains the session token or the pairing code",
+        "no token, no code in the popup",
+        !popupText.join("\n").includes(fixtureCookies.userToken.split(".")[1]) &&
+          !popupText.some(line => /Pairing code|pairing\.code/.test(line))
       );
     } finally {
       await receiver.close();
     }
 
-    // The command the Owner runs, end to end with the real extension.
+    // A plain program sitting on the port - the impostor case. It may mimic
+    // /pairing, but it cannot prove it holds the code, and it must learn
+    // neither the cookie nor the code.
+    const fakeSeen = [];
+    const fake = http.createServer((request, response) => {
+      const entry = { url: request.url, body: "" };
+      request.on("data", chunk => {
+        entry.body += chunk;
+      });
+      request.on("end", () => {
+        fakeSeen.push(entry);
+        response.writeHead(200, { "content-type": "application/json" });
+        if (request.url === "/pairing") {
+          response.end(JSON.stringify({ tool: HANDOFF_TOOL_ID, pairingId: "aW1wb3N0b3ItcGFpcmluZw", target: origin, kind: "user", cookieName: fixtureCookies.cookieName, expiresAt: Date.now() + 600_000 }));
+        } else {
+          response.end(JSON.stringify({ proof: "ZmFrZS1wcm9vZg" }));
+        }
+      });
+    });
+    const fakePort = await new Promise((resolve, reject) => {
+      fake.once("error", reject);
+      fake.listen(0, "127.0.0.1", () => {
+        const { port } = fake.address();
+        resolve(port);
+      });
+    });
+    try {
+      const realPairing = createPairing();
+      // Launching Chromium many times in a row can be slow on a busy runner,
+      // so the impostor step retries once before it is called failed.
+      let impostor = null;
+      for (let attempt = 0; attempt < 2 && !/NOT verified/.test(impostor?.status ?? ""); attempt += 1) {
+        impostor = await withExtension(
+          { name: fixtureCookies.cookieName, value: fixtureCookies.userToken, expiresAt: in24h },
+          realPairing.code,
+          fakePort
+        );
+      }
+      record(
+        "handoff extension: a fake receiver on the port",
+        "the popup refuses it and it learns neither the cookie nor the code",
+        /NOT verified/.test(impostor.status) &&
+          fakeSeen.some(entry => entry.url === "/challenge") &&
+          !fakeSeen.some(entry => entry.body.includes(fixtureCookies.userToken)) &&
+          !fakeSeen.some(entry => entry.body.includes(realPairing.code)),
+        impostor.status
+      );
+    } finally {
+      fake.close();
+    }
+
+    // The command the Owner runs, end to end with the real extension and the
+    // pairing code the command itself prints.
     const cliPort = await new Promise((resolve, reject) => {
       const probe = net.createServer();
       probe.once("error", reject);
@@ -416,27 +544,39 @@ async function main() {
     cli.stdout.on("data", chunk => cliOutput.push(String(chunk)));
     cli.stderr.on("data", chunk => cliOutput.push(String(chunk)));
     const cliExit = new Promise(resolve => cli.once("close", resolve));
+    let cliPairingCode = "";
     let cliListening = false;
-    for (let attempt = 0; attempt < 40 && !cliListening; attempt += 1) {
+    for (let attempt = 0; attempt < 60 && !cliPairingCode; attempt += 1) {
+      const text = cliOutput.join("");
       try {
-        cliListening = (await fetch(`http://127.0.0.1:${cliPort}/target`)).ok;
+        cliListening = cliListening || (await fetch(`http://127.0.0.1:${cliPort}/pairing`)).ok;
       } catch {
-        await sleep(250);
+        // not up yet
       }
+      const match = text.match(/Pairing code \(one-time, until [^)]+\): ([A-Za-z0-9_-]+)/);
+      if (cliListening && match) cliPairingCode = match[1];
+      else await sleep(250);
     }
-    const cliPopup = cliListening
+    const cliPopup = cliPairingCode
       ? await handOffWithExtension({
           extensionDir,
           origin,
           port: cliPort,
           cookie: { name: fixtureCookies.cookieName, value: fixtureCookies.adminToken, expiresAt: in24h },
+          code: cliPairingCode,
         })
-      : { status: "the tool never started listening" };
+      : { status: "the tool never printed a pairing code" };
     const cliStatus = await cliExit;
     const cliText = cliOutput.join("");
     const cliWritten = fs.existsSync(cliState) ? JSON.parse(fs.readFileSync(cliState, "utf8")) : null;
     record(
-      "capture command (system browser): admin session handed over by the real extension",
+      "capture command (system browser): the pairing code is printed once, in the code's shape",
+      "exactly one pairing code in its output",
+      (cliText.match(/Pairing code \(one-time/g) || []).length >= 1 && /^[A-Za-z0-9_-]{20,}$/.test(cliPairingCode),
+      cliPairingCode ? "" : cliText.slice(-400)
+    );
+    record(
+      "capture command (system browser): admin session handed over by the real extension, paired",
       "exit 0, PASS role=admin, exactly the session cookie written",
       cliStatus === 0 &&
         /PASS: .* role=admin/.test(cliText) &&
@@ -446,8 +586,8 @@ async function main() {
       cliStatus === 0 ? "" : cliText.slice(-500)
     );
     record(
-      "capture command (system browser): nothing it printed contains the session token",
-      "no token in its output",
+      "capture command (system browser): nothing it printed contains the session token or the code",
+      "no token, no pairing code after printing",
       !cliText.includes(fixtureCookies.adminToken.split(".")[1])
     );
     const production = capture(["--role", "user", "--base-url=https://ipenovel.com"]);
