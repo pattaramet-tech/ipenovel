@@ -1,7 +1,20 @@
-// Safe production migration runner. Always invoked as `node scripts/migrate.mjs`
-// (package.json's db:migrate, server/_core/startupMigrations.ts's spawn) or
-// imported directly for unit-testing findMissingSchemaObjects - never
-// executed as a standalone `./scripts/migrate.mjs`, so no shebang is needed.
+// Safe production migration runner. Invoked as `node scripts/migrate.mjs`
+// (package.json's db:migrate, local development) or as the migration runner
+// BUILT WITH AN ARTIFACT (dist/migrate.mjs, which server/_core/startupMigrations.ts
+// spawns in a built deployment), or imported directly for unit-testing
+// findMissingSchemaObjects - never executed as a standalone
+// `./scripts/migrate.mjs`, so no shebang is needed.
+//
+// IPE-135-R34A - one rule for every entry point: A BUILT ARTIFACT MIGRATES
+// ONLY THROUGH THE MIGRATION RUNNER THAT WAS BUILT WITH IT.
+//   - scripts/build-server.mjs bundles this file with the same compile-time
+//     identity as the server executable (IPE_BUILD_TARGET), so the bundled
+//     runner carries the artifact's build contract in itself and verifies it
+//     before it connects - independently of the server.
+//   - Run from source next to a build, this file hands over to that runner
+//     (pnpm db:migrate, `node scripts/migrate.mjs`), and refuses when the
+//     build has no runner. It migrates from source only in a checkout without
+//     any build (local development).
 //
 // Why this exists (see docs/DAILY_CHECKIN_DEPLOYMENT_FIX.md): the Phase 5
 // deploy shipped code that queries the `dailyCheckins` table and
@@ -39,6 +52,8 @@
 import mysql from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 // Single shared sanitizer - see scripts/lib/safeErrorSummary.mjs for why
@@ -47,9 +62,38 @@ import { fileURLToPath } from "node:url";
 import { safeErrorSummary } from "./lib/safeErrorSummary.mjs";
 import { bridgeLegacySelectedFeatureMigration } from "./lib/reconstructedMigrationBridge.mjs";
 import { bridgeRenumberedWorkspaceMigrations } from "./lib/workspaceRenumberMigrationBridge.mjs";
+// IPE-135-R33/R34A: the PR #135 preview identity guard - the SAME implementation
+// the server's startup guard runs (server/_core/previewIdentityGuard.ts is only
+// a typed facade over it), so no migration entry point can skip the contract
+// the server enforces.
+import {
+  BUILD_COMPONENT_MIGRATION_RUNNER,
+  BUILD_COMPONENT_SERVER,
+  BUILD_CONTRACT_MARKER,
+  BUILD_MANIFEST_NAME,
+  BUNDLED_MIGRATION_RUNNER_NAME,
+  BUNDLED_SERVER_NAME,
+  compiledBuildTarget,
+  evaluatePreviewIdentityConfig,
+  isCompiledArtifact,
+  loadMigrationRunnerBuildContract,
+  PreviewIdentityGuardError,
+  readBuildBanner,
+  runPreviewLiveChecks,
+} from "./lib/previewIdentity.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const migrationsFolder = path.join(__dirname, "..", "drizzle");
+
+// `scripts/` (source) and `dist/` (bundled) both sit one level below the
+// application root, so these resolve the same way for both forms of this file.
+const appRoot = path.resolve(__dirname, "..");
+const bundledRunnerPath = path.join(appRoot, "dist", BUNDLED_MIGRATION_RUNNER_NAME);
+const builtServerPath = path.join(appRoot, "dist", BUNDLED_SERVER_NAME);
+/** The manifest the build writes next to its bundles: next to this file when bundled, next to the server when source. */
+const buildManifestUrl = isCompiledArtifact()
+  ? new URL(`./${BUILD_MANIFEST_NAME}`, import.meta.url)
+  : new URL(`../dist/${BUILD_MANIFEST_NAME}`, import.meta.url);
 
 const LOCK_NAME = "ipenovel_schema_migrations";
 const LOCK_TIMEOUT_SECONDS = 60;
@@ -208,10 +252,80 @@ export async function findMissingSchemaObjects(conn) {
   return missing;
 }
 
+/**
+ * IPE-135-R34A: the bundled runner and the server executable next to it must
+ * have been built together. Each carries a banner naming its component and
+ * build target (see scripts/lib/buildContract.mjs); a runner that finds a server
+ * built for another target refuses to migrate - whether or not the manifest is
+ * still there. A generic runner dropped in place of a contracted one, or the
+ * reverse, is caught here and by the server's own check before it spawns.
+ *
+ * Only the bundled runner has a server next to it; the source runner hands over
+ * to it before any of this matters.
+ */
+function assertServerNextToRunnerBelongsToTheSameBuild() {
+  if (!isCompiledArtifact() && !sameFile(fileURLToPath(import.meta.url), bundledRunnerPath)) return;
+  // A runner run from a partial copy has nothing to compare with; its own
+  // compiled identity and the manifest still apply.
+  if (!fs.existsSync(builtServerPath)) return;
+  const ownTarget = compiledBuildTarget() ?? "";
+  const serverBanner = readBuildBanner(fs.readFileSync(builtServerPath, "utf8"));
+  if (!serverBanner || serverBanner.component !== BUILD_COMPONENT_SERVER) {
+    throw new PreviewIdentityGuardError(
+      "[preview-identity] the file next to this migration runner is not a server executable built by scripts/build-server.mjs - refusing to migrate for it."
+    );
+  }
+  if (serverBanner.buildTarget !== ownTarget) {
+    throw new PreviewIdentityGuardError(
+      "[preview-identity] this migration runner and the server executable next to it were not built together " +
+        `(runner build target "${ownTarget || "none"}", server build target "${serverBanner.buildTarget || "none"}") - refusing to migrate.`
+    );
+  }
+}
+
+/**
+ * IPE-135-R33/R34A: is this migration run a guarded PR #135 preview, and is its
+ * configuration valid? Uses the server's own guard logic.
+ *
+ * Bundled, this file carries the artifact's compile-time identity and reconciles
+ * it with the manifest next to it - the server executable does exactly the same
+ * with its own copy, so the two verify the artifact independently. From source
+ * it has no compiled identity; the manifest the build wrote next to the server
+ * executable is all it can see (and beside a build it never runs anyway).
+ * Returns null for every migration run without a contract marker (no output,
+ * no query - the behavior of production, staging and legacy previews is
+ * unchanged); throws a sanitized PreviewIdentityGuardError when the guard is
+ * engaged and anything is wrong.
+ */
+function evaluatePreviewMigrationContract(env) {
+  assertServerNextToRunnerBelongsToTheSameBuild();
+  const buildContract = loadMigrationRunnerBuildContract({ manifestUrl: buildManifestUrl });
+  const evaluation = evaluatePreviewIdentityConfig(env, buildContract);
+  if (!evaluation.active) return null;
+  if (evaluation.problems.length > 0) {
+    throw new PreviewIdentityGuardError(
+      `[preview-identity] preview configuration failed closed: ${evaluation.problems.join(" ")}`
+    );
+  }
+  return evaluation;
+}
+
 async function main() {
   const databaseUrl = process.env.DATABASE_URL;
   if (!databaseUrl) {
     console.error("[migrate] DATABASE_URL is not set - refusing to start without a known database to migrate.");
+    process.exitCode = 1;
+    return;
+  }
+
+  // The PR #135 preview contract is proven BEFORE any connection is made: a
+  // contracted artifact or an environment marker with an invalid preview
+  // configuration never reaches a database. Inert otherwise.
+  let previewContract;
+  try {
+    previewContract = evaluatePreviewMigrationContract(process.env);
+  } catch (error) {
+    console.error("[migrate] Preview identity contract refused migration before connecting:", error.message);
     process.exitCode = 1;
     return;
   }
@@ -228,6 +342,18 @@ async function main() {
 
   let lockAcquired = false;
   try {
+    if (previewContract) {
+      // The live identity is proven on THIS connection - the one the
+      // migration statements would run on - before the migration lock is
+      // even requested. A timeout leaves the statement pending; the catch
+      // below still ends the connection.
+      await runPreviewLiveChecks(conn, previewContract.expectedDatabase);
+      const byContract = previewContract.activation.markers.includes(BUILD_CONTRACT_MARKER);
+      console.log(
+        `[preview-identity] verified live database identity "${previewContract.expectedDatabase}" on MySQL 8` +
+          ` (${byContract ? "artifact build contract" : "environment contract"}) before the migration lock.`
+      );
+    }
     console.log(
       `[migrate] Acquiring migration lock "${LOCK_NAME}" (timeout ${LOCK_TIMEOUT_SECONDS}s) - ` +
         "safe if multiple instances start at the same time, only one will actually migrate..."
@@ -287,7 +413,13 @@ async function main() {
   } catch (error) {
     // Never swallow this - a failed migration must stop the deploy, not
     // let the app boot against a stale/partial schema.
-    console.error("[migrate] Migration failed:", safeErrorSummary(error));
+    // The guard's messages are sanitized by construction; every other error
+    // goes through the shared sanitizer as before.
+    if (error instanceof PreviewIdentityGuardError) {
+      console.error("[migrate] Preview identity contract refused migration:", error.message);
+    } else {
+      console.error("[migrate] Migration failed:", safeErrorSummary(error));
+    }
     process.exitCode = 1;
   } finally {
     if (lockAcquired) {
@@ -304,8 +436,63 @@ async function main() {
 // Guarded so this module can be imported (e.g. to unit-test
 // findMissingSchemaObjects with a fake connection, no real database
 // involved) without main() firing and attempting a real DB connection.
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+const isMain = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+/** Same file? Case-insensitive on Windows, where the same file can be spelled with either case. */
+function sameFile(a, b) {
+  const normalize = (value) => (process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value));
+  return normalize(a) === normalize(b);
+}
+
+/**
+ * IPE-135-R34A: applies "a built artifact migrates only through the runner
+ * built with it" before anything else happens. Returns true when THIS process
+ * must migrate; otherwise it exits.
+ *
+ *   bundled runner (this file IS dist/migrate.mjs, or carries a compiled
+ *                   identity)        -> true: run as the artifact's runner
+ *   source, dist/migrate.mjs exists  -> hand over to it (same arguments and
+ *                   environment, its exit status becomes this process's)
+ *   source, built server but no runner
+ *                                    -> refuse: never migrate beside a built
+ *                                       artifact that lost its runner
+ *   source, no build                 -> true: local development, as before
+ */
+function migrateInThisProcess() {
+  if (isCompiledArtifact() || sameFile(fileURLToPath(import.meta.url), bundledRunnerPath)) return true;
+
+  if (fs.existsSync(bundledRunnerPath)) {
+    // A file that merely sits there (empty, truncated, replaced) must not be
+    // mistaken for a runner: an empty script "succeeds" with exit 0.
+    const banner = readBuildBanner(fs.readFileSync(bundledRunnerPath, "utf8"));
+    if (!banner || banner.component !== BUILD_COMPONENT_MIGRATION_RUNNER) {
+      console.error(
+        `[migrate] Refusing to migrate: dist/${BUNDLED_MIGRATION_RUNNER_NAME} is not a migration runner built by scripts/build-server.mjs - rebuild the artifact.`
+      );
+      process.exit(1);
+    }
+    console.log("[migrate] Using the migration runner built with this artifact.");
+    const forwarded = spawnSync(process.execPath, [bundledRunnerPath, ...process.argv.slice(2)], {
+      stdio: "inherit",
+      env: process.env,
+    });
+    // The runner's exit status is this process's exit status; a runner killed
+    // by a signal is a failure.
+    process.exit(forwarded.status === null ? 1 : forwarded.status);
+  }
+
+  if (fs.existsSync(builtServerPath)) {
+    console.error(
+      "[migrate] Refusing to migrate from source: this checkout contains a built server artifact (dist/index.js) " +
+        `without its migration runner (dist/${BUNDLED_MIGRATION_RUNNER_NAME}). ` +
+        "A built artifact never migrates through scripts/migrate.mjs - rebuild the artifact."
+    );
+    process.exit(1);
+  }
+  return true;
+}
+
+if (isMain && migrateInThisProcess()) {
   main().then(() => {
     process.exit(process.exitCode ?? 0);
   });

@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { episodes, novels } from "../drizzle/schema";
 import * as db from "./db";
 import { getDb, escapeLikePattern } from "./db";
 import { appRouter } from "./routers";
@@ -144,6 +146,8 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
   const novelIds: number[] = [];
   const episodeIds: number[] = [];
   let freeNovelId: number;
+  const freeNovelCreatedAt = new Date("2024-01-01T10:00:00Z");
+  const freeEpisodePublishedAt = new Date("2024-01-02T10:00:00Z");
 
   beforeAll(async () => {
     const database = await getDb();
@@ -179,14 +183,36 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
       price: "0.00",
       isFree: true,
     });
-    episodeIds.push((epResult as any)[0]?.insertId ?? (epResult as any).insertId);
+    episodeIds.push(epResult.id ?? epResult[0]?.insertId ?? epResult.insertId);
+    // Fixed, distinct timestamps: a regression returning novel.createdAt must fail.
+    await database.update(novels).set({
+      createdAt: freeNovelCreatedAt, updatedAt: freeNovelCreatedAt,
+    }).where(eq(novels.id, freeNovelId));
+    await database.update(episodes).set({
+      createdAt: freeNovelCreatedAt,
+      publishedAt: freeEpisodePublishedAt,
+      updatedAt: freeEpisodePublishedAt,
+    }).where(eq(episodes.novelId, freeNovelId));
   }, 30000);
 
   afterAll(async () => {
+    // IPE-135-R4 hardening: the episodes insert's reported insertId can be
+    // null/undefined through this driver path (drizzle 0.44.7 + mysql2), so
+    // an id-based `IN (...)` cleanup rendered `IN ()` and failed the whole
+    // suite even when every test passed. Episodes belong to the fixture
+    // novels, so scope the cleanup by the captured NOVEL ids instead - and
+    // only build the IN-lists from real positive numeric ids.
     const database = await getDb();
     if (!database) return;
-    if (episodeIds.length > 0) await database.execute(`DELETE FROM episodes WHERE id IN (${episodeIds.join(",")})`);
-    if (novelIds.length > 0) await database.execute(`DELETE FROM novels WHERE id IN (${novelIds.join(",")})`);
+    const cleanEpisodeIds = episodeIds.filter((id) => typeof id === "number" && id > 0);
+    const cleanNovelIds = novelIds.filter((id) => typeof id === "number" && id > 0);
+    if (cleanEpisodeIds.length > 0) {
+      await database.execute(`DELETE FROM episodes WHERE id IN (${cleanEpisodeIds.join(",")})`);
+    }
+    if (cleanNovelIds.length > 0) {
+      await database.execute(`DELETE FROM episodes WHERE novelId IN (${cleanNovelIds.join(",")})`);
+      await database.execute(`DELETE FROM novels WHERE id IN (${cleanNovelIds.join(",")})`);
+    }
   });
 
   it("default page returns at most pageSize items", async () => {
@@ -282,7 +308,40 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
     const { items } = await db.getBrowseCatalog({ sort: "new", filter: "all", search: TAG, limit: 1, offset: 0 });
     if (items.length === 0) return;
 
+    // IPE-135: the card renders the publish-derived "updated" time, so the
+    // DTO deliberately adds two LIGHTWEIGHT time fields - `updatedAt` (raw
+    // novel row column) and `displayUpdatedAt` (publish-derived reader
+    // value). Content/body columns are still never selected here; this
+    // exact-equality whitelist is the guard against heavy/internal columns.
     const keys = Object.keys(items[0]).sort();
-    expect(keys).toEqual(["coverImageUrl", "createdAt", "freeEpisodeCount", "id", "slug", "storyStatus", "title"].sort());
+    expect(keys).toEqual(
+      ["coverImageUrl", "createdAt", "displayUpdatedAt", "freeEpisodeCount", "id", "slug", "storyStatus", "title", "updatedAt"].sort()
+    );
+
+    // IPE-135-R5 deterministic data contract: the TAG fixtures have NO
+    // episodes at all, so the publish-derived display time must fall back
+    // to the novel's creation time EXACTLY (no wall-clock-dependent
+    // assertions needed - the fixture data itself defines the answer).
+    expect(items[0].displayUpdatedAt.getTime()).toBe(items[0].createdAt.getTime());
+  });
+
+  it("fixtures without published episodes keep displayUpdatedAt === createdAt; the published-episode fixture derives its display time (IPE-135-R5)", async () => {
+    const database = await getDb();
+    if (!database) return;
+
+    const tagged = await db.getBrowseCatalog({ sort: "new", filter: "all", search: TAG, limit: FIXTURE_COUNT, offset: 0 });
+    expect(tagged.items.length).toBe(FIXTURE_COUNT);
+    for (const item of tagged.items) {
+      // These fixtures have no episodes: the publish-derived display time
+      // must equal the novel's creation time exactly, for every row.
+      expect(item.displayUpdatedAt.getTime(), `novel ${item.slug}`).toBe(item.createdAt.getTime());
+    }
+
+    // Distinct fixed dates prove the aggregate did not just return creation time.
+    // The dedicated lifecycle integration suite fails closed without a test DB.
+    const free = await db.getBrowseCatalog({ sort: "new", filter: "all", search: FREE_TAG, limit: 1, offset: 0 });
+    expect(free.items.length).toBe(1);
+    expect(free.items[0].createdAt.getTime()).toBe(freeNovelCreatedAt.getTime());
+    expect(free.items[0].displayUpdatedAt.getTime()).toBe(freeEpisodePublishedAt.getTime());
   });
 });
