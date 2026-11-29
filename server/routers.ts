@@ -74,6 +74,8 @@ function mapPackageSplitError(error: unknown): TRPCError {
           message: error.code,
           cause: { detail: error.detail },
         });
+      case "PUBLISH_NOT_ADMIN":
+        return new TRPCError({ code: "FORBIDDEN", message: error.code });
       case "PLAN_NOT_APPLICABLE":
         return new TRPCError({
           code: "PRECONDITION_FAILED",
@@ -2560,10 +2562,16 @@ export const appRouter = router({
           planHash: z.string().regex(/^[0-9a-f]{64}$/),
           confirmation: z.literal("PUBLISH_PACKAGE_CHAPTERS"),
         }))
-        .mutation(async ({ input }) => {
+        .mutation(async ({ input, ctx }) => {
           const { confirmation: _confirmation, ...rest } = input;
           try {
-            return await packageChapterPublishService.publishPackageSplitChapters(rest);
+            return await packageChapterPublishService.publishPackageSplitChapters({
+              ...rest,
+              // IPE-139-R03 F05: re-verify the actor's admin role INSIDE the
+              // transaction (role downgrade between the tRPC gate and the
+              // write is caught by the service).
+              actorAdminId: ctx.user?.id,
+            });
           } catch (error) {
             throw mapPackageSplitError(error);
           }

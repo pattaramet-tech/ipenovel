@@ -423,3 +423,136 @@ describe("IPE-139-R02 publishPackageSplitChapters (planHash + mapping integrity)
     await expect(publishPackageSplitChapters({ packageEpisodeId: 999999999, planHash: "0".repeat(64) })).rejects.toBeInstanceOf(PackageSplitError);
   });
 });
+
+describe("IPE-139-R03 F04/F05 — concurrent write safety + catalog authorization", () => {
+  it("F04: a real concurrent transaction barrier — one connection holds the package FOR UPDATE, the publish on another connection blocks then succeeds after the holder commits", async () => {
+    const novelId = await createNovel();
+    const packageEpisodeId = await createPackage(novelId, [1, 2, 3]);
+    await splitPackage(packageEpisodeId);
+    const ids = await mappedIds(packageEpisodeId);
+
+    const counts = await previewPackageSplitPublish({ packageEpisodeId });
+
+    // Connection A: hold the package row FOR UPDATE inside an open tx.
+    const mysql = await import("mysql2/promise");
+    const url = process.env.TEST_DATABASE_URL!;
+    const connA = await mysql.createConnection(url);
+    let releaseHolder!: () => void;
+    let heldError: unknown = null;
+    const holder = (async () => {
+      try {
+        await connA.beginTransaction();
+        await connA.execute("SELECT id FROM episodes WHERE id = ? FOR UPDATE", [packageEpisodeId]);
+        await new Promise<void>((resolve) => { releaseHolder = resolve; });
+        await connA.commit();
+      } catch (error) {
+        heldError = error;
+        try { await connA.rollback(); } catch { /* already rolled back */ }
+      }
+    })();
+
+    // Give the holder time to acquire the lock.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    // Connection B (the testDb pool): start the publish — it must BLOCK on
+    // the package FOR UPDATE.
+    let publishSettled = false;
+    const publishPromise = publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash })
+      .finally(() => { publishSettled = true; });
+
+    // After a real wait, the publish must still be pending.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(publishSettled, "publish must BLOCK while the holder owns the package lock").toBe(false);
+
+    // Release the holder; the publish proceeds and succeeds.
+    releaseHolder();
+    await holder;
+    const result = await publishPromise;
+    expect(heldError).toBeNull();
+    expect(result.published).toBe(3);
+    expect(result.skipped).toBe(0);
+    expect(await publishedCount(ids)).toBe(3);
+    await connA.end();
+  }, 15_000);
+
+  it("F04: a concurrent out-of-band publish between our preview and our apply is caught by the episode-row locks (the planHash reflects LOCKED state)", async () => {
+    const novelId = await createNovel();
+    const packageEpisodeId = await createPackage(novelId, [1, 2, 3]);
+    await splitPackage(packageEpisodeId);
+    const ids = await mappedIds(packageEpisodeId);
+
+    const counts = await previewPackageSplitPublish({ packageEpisodeId });
+
+    // Connection A: hold the FIRST EPISODE row FOR UPDATE and publish it.
+    const mysql = await import("mysql2/promise");
+    const url = process.env.TEST_DATABASE_URL!;
+    const connA = await mysql.createConnection(url);
+    await connA.beginTransaction();
+    await connA.execute("UPDATE episodes SET isPublished = 1, publishedAt = NOW() WHERE id = ?", [ids[0]]);
+
+    // Connection B: our publish must see the LOCKED (updated) state —
+    // the planHash differs because chapter[0] is now isPublished=true.
+    // NOTE: the package row is NOT held by A, so our tx acquires it;
+    // it then blocks on the episode row FOR UPDATE until A commits.
+    let publishSettled = false;
+    const publishPromise = publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash })
+      .then(
+        () => { publishSettled = true; return "resolved"; },
+        (error: unknown) => { publishSettled = true; return error; },
+      );
+
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(publishSettled).toBe(false); // still blocked on the episode row
+
+    await connA.commit();
+    await connA.end();
+    const outcome = await publishPromise;
+    // After A commits, our planHash check sees the updated state → STALE.
+    expect(outcome).toMatchObject({ code: "PUBLISH_STALE_PLAN" });
+    // Chapter[0] was published by A; the other two were NOT published by B.
+    expect(await publishedCount(ids)).toBe(1);
+  }, 15_000);
+
+  it("F05: an actor whose role is downgraded to non-admin between the tRPC gate and the transaction is refused", async () => {
+    const novelId = await createNovel();
+    const packageEpisodeId = await createPackage(novelId, [1, 2]);
+    await splitPackage(packageEpisodeId);
+    const ids = await mappedIds(packageEpisodeId);
+
+    // Create a user row and downgrade it to non-admin before the call.
+    const usersTable = (await import("../../drizzle/schema")).users;
+    const tag = uniqueTestTag("r03auth");
+    const inserted = await testDb.insert(usersTable).values({
+      openId: `r03-${tag}`, name: `R03 Auth ${tag}`, email: `r03-${tag}@example.invalid`,
+      role: "user", createdAt: new Date(), updatedAt: new Date(),
+    });
+    const found = await testDb.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.openId, `r03-${tag}`)).limit(1);
+    const nonAdminId = Number(found[0].id);
+    void inserted;
+
+    const counts = await previewPackageSplitPublish({ packageEpisodeId });
+    await expect(
+      publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: nonAdminId })
+    ).rejects.toMatchObject({ code: "PUBLISH_NOT_ADMIN" });
+    expect(await publishedCount(ids)).toBe(0); // nothing was published
+  });
+
+  it("F05: a valid admin actor passes the in-transaction role check", async () => {
+    const novelId = await createNovel();
+    const packageEpisodeId = await createPackage(novelId, [1, 2]);
+    await splitPackage(packageEpisodeId);
+
+    const usersTable = (await import("../../drizzle/schema")).users;
+    const tag = uniqueTestTag("r03adm");
+    await testDb.insert(usersTable).values({
+      openId: `r03a-${tag}`, name: `R03 Admin ${tag}`, email: `r03a-${tag}@example.invalid`,
+      role: "admin", createdAt: new Date(), updatedAt: new Date(),
+    });
+    const found = await testDb.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.openId, `r03a-${tag}`)).limit(1);
+    const adminId = Number(found[0].id);
+
+    const counts = await previewPackageSplitPublish({ packageEpisodeId });
+    const result = await publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: adminId });
+    expect(result.published).toBe(2);
+  });
+});

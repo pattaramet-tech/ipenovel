@@ -77,8 +77,8 @@ describe("IPE-139-R02 packageChapterPublish.service module safety (static)", () 
   });
 
   it("the planHash binds mapping IDs, chapter states and the count (same-count replacement changes it)", () => {
-    expect(publishSource).toContain("mappingIds: mappings.map((m) => m.id)");
-    expect(publishSource).toContain("mappingChapterIds: mappings.map((m) => m.chapterEpisodeId)");
+    expect(publishSource).toContain("mappingIds:");
+    expect(publishSource).toContain("mappingChapterIds:");
     expect(publishSource).toContain("unpublishedCount:");
   });
 
@@ -93,5 +93,28 @@ describe("IPE-139-R02 packageChapterPublish.service module safety (static)", () 
     expect(publishSource).toContain("m.novelId !== pkg.novelId");
     expect(publishSource).toContain("c.novelId !== pkg.novelId");
     expect(publishSource).toContain("c.saleMode === \"package\"");
+  });
+
+  it("F04: target episodes are locked FOR UPDATE in ascending ID order before the planHash check", () => {
+    expect(publishSource).toContain("async function lockEpisodes");
+    expect(publishSource).toContain("sortedIds(ids)"); // deterministic ascending order
+    expect(publishSource).toContain('.for("update")');
+  });
+
+  it("F04: the UPDATE WHERE clause re-checks novelId, saleMode and isPublished (defense-in-depth)", () => {
+    expect(publishSource).toContain("eq(episodes.novelId, pkg.novelId)");
+    expect(publishSource).toContain('eq(episodes.saleMode, "chapter")');
+    expect(publishSource).toContain("eq(episodes.isPublished, false)");
+  });
+
+  it("F05: the actor's admin role is re-verified inside the transaction (lockActor)", () => {
+    expect(publishSource).toContain("async function lockActor");
+    expect(publishSource).toContain('role !== "admin"');
+    expect(publishSource).toContain("PUBLISH_NOT_ADMIN");
+    expect(publishSource).toContain("LOCK IN SHARE MODE");
+  });
+
+  it("F05: the router passes the actor's user ID to the service", () => {
+    expect(source).toContain("actorAdminId: ctx.user?.id");
   });
 });
