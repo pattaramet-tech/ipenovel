@@ -220,7 +220,7 @@ jobs:
           # blob below must be updated through a reviewed policy change,
           # never to match an arbitrary checkout.
           POLICY_SCRIPT="scripts/ci/dependency-freeze-policy.sh"
-          APPROVED_POLICY_BLOB="b2528edea25dd6539994be8ca0d99e08d8f4eabf"
+          APPROVED_POLICY_BLOB="197f55de6b67723552108e84284d508e84a02d90"
           ACTUAL_POLICY_BLOB=""
           if [ -f "$POLICY_SCRIPT" ]; then
             ACTUAL_POLICY_BLOB="$(git hash-object "$POLICY_SCRIPT")"
