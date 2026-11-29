@@ -4,11 +4,19 @@ import process from "node:process";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { verifyFrontendAssetGraph } from "./lib/frontendAssetGraph.mjs";
+import {
+  sessionStatus,
+  verifyStorageStateSession,
+} from "./lib/storageStateSession.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 const STAGING_HOST = "production-staging.ipenovel.com";
 const STAGING_ENVIRONMENT = "production-staging";
+// A session that dies halfway through the gate turns every later project
+// into an anonymous page, so the state must outlive the whole run.
+const SESSION_MIN_REMAINING_MS =
+  Number(process.env.E2E_GATE_SESSION_MIN_REMAINING_MINUTES || 30) * 60_000;
 const SHA_PATTERN = /^[0-9a-f]{40}$/i;
 const baseURL = process.env.E2E_BASE_URL?.trim() || `https://${STAGING_HOST}`;
 const expectedRevision =
@@ -55,12 +63,15 @@ function assertTarget() {
 
 function decodeStorageState(envName, destination) {
   const encoded = process.env[envName]?.trim();
-  if (!encoded) return false;
+  // null = no secret in the environment; the gate then falls back to a
+  // state file that already exists at the destination path.
+  if (!encoded) return null;
 
   let decoded;
+  let parsed;
   try {
     decoded = Buffer.from(encoded, "base64").toString("utf8");
-    const parsed = JSON.parse(decoded);
+    parsed = JSON.parse(decoded);
     if (!Array.isArray(parsed.cookies) || !Array.isArray(parsed.origins)) {
       throw new Error("storageState must contain cookies[] and origins[]");
     }
@@ -72,7 +83,88 @@ function decodeStorageState(envName, destination) {
 
   fs.mkdirSync(path.dirname(destination), { recursive: true });
   fs.writeFileSync(destination, decoded, { mode: 0o600 });
-  return true;
+  return parsed;
+}
+
+function readStorageState(envName, filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch (error) {
+    fail(`${envName}: could not read storage state at ${filePath}: ${error.message}`);
+  }
+}
+
+function formatExpiry(expiresAtMs) {
+  return expiresAtMs === null
+    ? "unknown (browser-session cookie)"
+    : new Date(expiresAtMs).toISOString();
+}
+
+function sessionRemedy(kind, secretName) {
+  return (
+    `Re-capture the ${kind} session on https://${STAGING_HOST} with ` +
+    `\`pnpm test:e2e:staging:auth:capture:${kind}\` (sign in inside the opened ` +
+    `browser with the dedicated staging ${kind} test account; never paste ` +
+    `credentials anywhere), then update the GitHub secret ${secretName} ` +
+    `from the new state file.`
+  );
+}
+
+// IPE-STAGING-AUTH-01 Task 4: fail before any browser test runs when a
+// storage state cannot carry a session through this gate. The cookie expiry
+// is read from the state file alone, so an expired secret is reported as
+// such instead of surfacing as an unrelated assertion inside a smoke test.
+function precheckSessionExpiry(envName, secretName, kind, state) {
+  // A malformed floor would read as NaN and silently disable the check.
+  if (!Number.isFinite(SESSION_MIN_REMAINING_MS) || SESSION_MIN_REMAINING_MS < 0) {
+    fail("E2E_GATE_SESSION_MIN_REMAINING_MINUTES must be a non-negative number of minutes.");
+  }
+  const status = sessionStatus(state, new URL(baseURL), Date.now(), {
+    minRemainingMs: SESSION_MIN_REMAINING_MS,
+  });
+  if (status.status === "missing") {
+    fail(
+      `${envName}: no ${status.cookieName} cookie for ${STAGING_HOST} in the storage state. ` +
+        sessionRemedy(kind, secretName)
+    );
+  }
+  if (status.status === "expired") {
+    fail(
+      `${envName}: the ${kind} session cookie expired at ${formatExpiry(status.expiresAtMs)} ` +
+        `(sessions live 30 days). ` +
+        sessionRemedy(kind, secretName)
+    );
+  }
+  if (status.status === "expiring") {
+    fail(
+      `${envName}: the ${kind} session cookie expires at ${formatExpiry(status.expiresAtMs)} ` +
+        `(${Math.max(0, Math.round(status.remainingMs / 60_000))} min left, ` +
+        `${Math.round(SESSION_MIN_REMAINING_MS / 60_000)} min required). ` +
+        sessionRemedy(kind, secretName)
+    );
+  }
+  console.log(
+    `[production-staging-gate] ${envName} session cookie valid until ${formatExpiry(status.expiresAtMs)}`
+  );
+}
+
+// Live check against the deployed build: the server must know the session
+// (auth.me) and the signed-in role must match what the state is used for.
+async function precheckLiveSession(envName, secretName, kind, state) {
+  const verdict = await verifyStorageStateSession({
+    storageState: state,
+    baseURL,
+    kind,
+    label: envName,
+    minRemainingMs: SESSION_MIN_REMAINING_MS,
+  });
+  if (!verdict.ok) {
+    fail(`${verdict.message} ${sessionRemedy(kind, secretName)}`);
+  }
+  console.log(
+    `[production-staging-gate] ${envName} auth.me verified role=${verdict.user.role} id=${verdict.user.id}`
+  );
 }
 
 async function fetchJson(pathname) {
@@ -191,8 +283,12 @@ function runProject(project, extraEnv = {}) {
 async function main() {
   assertTarget();
 
-  decodeStorageState("E2E_STAGING_USER_STORAGE_STATE_B64", userStatePath);
-  decodeStorageState("E2E_STAGING_ADMIN_STORAGE_STATE_B64", adminStatePath);
+  const userState =
+    decodeStorageState("E2E_STAGING_USER_STORAGE_STATE_B64", userStatePath) ??
+    readStorageState("E2E_STAGING_USER_STORAGE_STATE_B64", userStatePath);
+  const adminState =
+    decodeStorageState("E2E_STAGING_ADMIN_STORAGE_STATE_B64", adminStatePath) ??
+    readStorageState("E2E_STAGING_ADMIN_STORAGE_STATE_B64", adminStatePath);
 
   if (!fs.existsSync(userStatePath)) {
     fail(`Full staging gate requires user storageState at ${userStatePath}.`);
@@ -201,12 +297,38 @@ async function main() {
     fail(`Full staging gate requires admin storageState at ${adminStatePath}.`);
   }
 
+  precheckSessionExpiry(
+    "E2E_STAGING_USER_STORAGE_STATE_B64",
+    "E2E_PRODUCTION_STAGING_USER_STORAGE_STATE_B64",
+    "user",
+    userState
+  );
+  precheckSessionExpiry(
+    "E2E_STAGING_ADMIN_STORAGE_STATE_B64",
+    "E2E_PRODUCTION_STAGING_ADMIN_STORAGE_STATE_B64",
+    "admin",
+    adminState
+  );
+
   console.log(`[production-staging-gate] target=${baseURL}`);
   console.log(
     `[production-staging-gate] expectedRevision=${expectedRevision} expectedEnvironment=${expectedEnvironment}`
   );
 
   await waitForStableStaging();
+
+  await precheckLiveSession(
+    "E2E_STAGING_USER_STORAGE_STATE_B64",
+    "E2E_PRODUCTION_STAGING_USER_STORAGE_STATE_B64",
+    "user",
+    userState
+  );
+  await precheckLiveSession(
+    "E2E_STAGING_ADMIN_STORAGE_STATE_B64",
+    "E2E_PRODUCTION_STAGING_ADMIN_STORAGE_STATE_B64",
+    "admin",
+    adminState
+  );
 
   const assetGraph = await verifyFrontendAssetGraph({
     baseUrl: baseURL,
