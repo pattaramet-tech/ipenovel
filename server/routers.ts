@@ -66,7 +66,14 @@ function mapPackageSplitError(error: unknown): TRPCError {
         return new TRPCError({ code: "NOT_FOUND", message: error.code });
       case "STALE_PLAN":
       case "PUBLISH_COUNT_MISMATCH":
+      case "PUBLISH_STALE_PLAN":
         return new TRPCError({ code: "CONFLICT", message: error.code });
+      case "PUBLISH_MAPPING_INTEGRITY":
+        return new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: error.code,
+          cause: { detail: error.detail },
+        });
       case "PLAN_NOT_APPLICABLE":
         return new TRPCError({
           code: "PRECONDITION_FAILED",
@@ -2531,21 +2538,26 @@ export const appRouter = router({
         }))
         .mutation(({ input }) => packageChapterSplitService.applyLegacyPackageBatch(input)),
 
-      // IPE-138-FOLLOWUP-01: read-only counts behind the "publish all
-      // chapters of this already-split package" confirmation dialog.
-      // Declared as a mutation so the UI can fetch it on demand (button
-      // click) without a query-key lifecycle; it never writes.
+      // IPE-138-FOLLOWUP-01 / IPE-139-R02: read-only counts + deterministic
+      // publish planHash behind the "publish all chapters of this
+      // already-split package" confirmation dialog. Declared as a mutation
+      // so the UI can fetch it on demand (button click) without a
+      // query-key lifecycle; it never writes.
       packageSplitPublishPreview: adminProcedure
         .input(z.object({ packageEpisodeId: z.number().int().positive() }))
         .mutation(({ input }) => packageChapterPublishService.previewPackageSplitPublish(input)),
 
-      // IPE-138-FOLLOWUP-01: publish every packageChapterMappings chapter of
-      // one already-split package (single transaction, UPDATE-only,
-      // idempotent, expectedMappedCount guards a stale dialog).
+      // IPE-138-FOLLOWUP-01 / IPE-139-R02: publish every
+      // packageChapterMappings chapter of one already-split package
+      // (single transaction, UPDATE-only, idempotent). The preview's
+      // planHash binds the exact mapping IDs, chapter states and count, so
+      // a stale dialog OR a same-count mapping replacement is refused with
+      // PUBLISH_STALE_PLAN; mapping-integrity violations (novelId mismatch
+      // / package-mode target) are refused ALL-OR-NOTHING.
       packageSplitPublishChapters: adminProcedure
         .input(z.object({
           packageEpisodeId: z.number().int().positive(),
-          expectedMappedCount: z.number().int().nonnegative().optional(),
+          planHash: z.string().regex(/^[0-9a-f]{64}$/),
           confirmation: z.literal("PUBLISH_PACKAGE_CHAPTERS"),
         }))
         .mutation(async ({ input }) => {

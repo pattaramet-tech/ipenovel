@@ -46,6 +46,8 @@ export default function AdminPackageSplitMigrationPage() {
     skipped: number;
     errors: string[];
   } | null>(null);
+  // IPE-139-R02: the confirmation dialog binds to the preview's planHash.
+  const [publishPlanHash, setPublishPlanHash] = useState<string | null>(null);
   const [previewState, setPreviewState] = useState<{
     signature: string;
     data: Awaited<ReturnType<typeof previewMutation.mutateAsync>>;
@@ -92,27 +94,34 @@ export default function AdminPackageSplitMigrationPage() {
     if (isBusy) return;
     try {
       const counts = await publishPreviewMutation.mutateAsync({ packageEpisodeId });
+      if (counts.integrityErrors.length > 0) {
+        toast.error("Mapping ผิดปกติ ปฏิเสธการเผยแพร่: " + counts.integrityErrors.join(" · "));
+        return;
+      }
       if (counts.mappedCount === 0) {
         toast.error("แพ็กนี้ยังไม่มีบทที่ถูกแยก (ไม่พบ Package Chapter Mappings)");
         return;
       }
+      setPublishPlanHash(counts.planHash);
       const message = counts.unpublishedCount > 0
         ? `จะเผยแพร่บท ${counts.unpublishedCount} บท (จาก ${counts.mappedCount} บทของแพ็กนี้)\nพิมพ์ ${PUBLISH_CONFIRM_TEXT} เพื่อยืนยัน`
         : `บทของแพ็กนี้เผยแพร่อยู่แล้วทั้งหมด (${counts.mappedCount} บท) — ทำซ้ำจะเป็นการข้ามทั้งหมด\nพิมพ์ ${PUBLISH_CONFIRM_TEXT} เพื่อยืนยัน`;
       const typed = window.prompt(message, "");
-      if (typed !== PUBLISH_CONFIRM_TEXT) return; // single confirmation
+      if (typed !== PUBLISH_CONFIRM_TEXT || counts.planHash == null) return; // single confirmation
       const result = await publishMutation.mutateAsync({
         packageEpisodeId,
-        expectedMappedCount: counts.mappedCount,
+        planHash: counts.planHash,
         confirmation: PUBLISH_CONFIRM_TEXT,
       });
       setPublishResult(result);
+      setPublishPlanHash(null);
       await utils.admin.episodes.packageSplitScanPage.invalidate();
       toast[result.errors.length > 0 ? "warning" : "success"](
         `แพ็ก ${result.packageEpisodeId}: เผยแพร่ ${result.published} · ข้าม ${result.skipped}` +
           (result.errors.length > 0 ? ` · ผิดพลาด ${result.errors.length}` : "")
       );
     } catch (error: any) {
+      setPublishPlanHash(null);
       toast.error(error?.message || "เผยแพร่บทไม่สำเร็จ");
     }
   }

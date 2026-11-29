@@ -48,17 +48,22 @@ export type PackageSplitErrorCode =
   | "NOT_A_PACKAGE"
   | "INVALID_PRICING"
   | "PUBLISH_COUNT_MISMATCH"
+  | "PUBLISH_STALE_PLAN"
+  | "PUBLISH_MAPPING_INTEGRITY"
   | "PLAN_NOT_APPLICABLE"
   | "STALE_PLAN";
 
 export class PackageSplitError extends Error {
   readonly code: PackageSplitErrorCode;
   readonly issues: PreviewIssue[];
-  constructor(code: PackageSplitErrorCode, issues: PreviewIssue[] = []) {
+  /** IPE-139-R02: machine-readable detail lines (e.g. mapping integrity violations). */
+  readonly detail: string[];
+  constructor(code: PackageSplitErrorCode, issues: PreviewIssue[] = [], detail: string[] = []) {
     super(code);
     this.name = "PackageSplitError";
     this.code = code;
     this.issues = issues;
+    this.detail = detail;
   }
 }
 

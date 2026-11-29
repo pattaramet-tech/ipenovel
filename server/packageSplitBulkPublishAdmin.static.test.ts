@@ -37,8 +37,10 @@ describe("IPE-138-FOLLOWUP-01 package-split bulk publish authorization (static)"
     });
   }
 
-  it("packageSplitPublishChapters requires the typed confirmation literal", () => {
-    expect(procedureBlock("packageSplitPublishChapters")).toContain('z.literal("PUBLISH_PACKAGE_CHAPTERS")');
+  it("packageSplitPublishChapters requires the typed confirmation literal and a planHash", () => {
+    const block = procedureBlock("packageSplitPublishChapters");
+    expect(block).toContain('z.literal("PUBLISH_PACKAGE_CHAPTERS")');
+    expect(block).toContain("planHash: z.string().regex(/^[0-9a-f]{64}$/)");
   });
 
   it("batch publish choice defaults to Draft (publish: z.boolean().default(false))", () => {
@@ -47,7 +49,7 @@ describe("IPE-138-FOLLOWUP-01 package-split bulk publish authorization (static)"
   });
 });
 
-describe("IPE-138-FOLLOWUP-01 packageChapterPublish.service module safety (static)", () => {
+describe("IPE-139-R02 packageChapterPublish.service module safety (static)", () => {
   const publishSource = readFileSync(join(import.meta.dirname, "services", "packageChapterPublish.service.ts"), "utf8");
 
   it("never deletes, never drops/truncates, and never imports notification producers", () => {
@@ -68,5 +70,28 @@ describe("IPE-138-FOLLOWUP-01 packageChapterPublish.service module safety (stati
   it("writes are scoped to mapping ids and unpublished rows only", () => {
     expect(publishSource).toContain("inArray(episodes.id, publishable)");
     expect(publishSource).toContain("eq(episodes.isPublished, false)");
+  });
+
+  it("locks mappings FOR UPDATE inside the transaction (concurrent safety)", () => {
+    expect(publishSource).toContain('.for("update")');
+  });
+
+  it("the planHash binds mapping IDs, chapter states and the count (same-count replacement changes it)", () => {
+    expect(publishSource).toContain("mappingIds: mappings.map((m) => m.id)");
+    expect(publishSource).toContain("mappingChapterIds: mappings.map((m) => m.chapterEpisodeId)");
+    expect(publishSource).toContain("unpublishedCount:");
+  });
+
+  it("mapping integrity is enforced on BOTH sides (preview + apply)", () => {
+    expect(publishSource).toContain("MAPPING_NOVEL_MISMATCH:");
+    expect(publishSource).toContain("CHAPTER_NOVEL_MISMATCH:");
+    expect(publishSource).toContain("CHAPTER_IS_PACKAGE:");
+    expect(publishSource).toContain("PUBLISH_MAPPING_INTEGRITY");
+  });
+
+  it("novelId agreement is checked across Package, Mapping and Chapter", () => {
+    expect(publishSource).toContain("m.novelId !== pkg.novelId");
+    expect(publishSource).toContain("c.novelId !== pkg.novelId");
+    expect(publishSource).toContain("c.saleMode === \"package\"");
   });
 });
