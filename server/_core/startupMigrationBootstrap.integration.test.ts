@@ -1,6 +1,4 @@
-import { describe, it, expect } from "vitest";
-import { spawn } from "node:child_process";
-import fs from "node:fs";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import path from "node:path";
 import mysql from "mysql2/promise";
 import { buildTestDbConnectionOptions, parseTestDbTransportMode } from "../test-helpers/testDbConnectionOptions";
@@ -8,6 +6,13 @@ import { EXPECTED_TEST_DATABASE_NAME, redactDatabaseUrl } from "../test-helpers/
 import { closeMysqlConnectionSafely } from "../test-helpers/closeMysqlConnectionSafely";
 import { readMigrationJournal } from "../test-helpers/migrateTestDbWithLogging";
 import { resetToMigrationCutoff } from "../test-helpers/resetToMigrationCutoff";
+import {
+  bootServerUntilListening,
+  createArtifactLab,
+  DECOY_RAW_MARKER,
+  type Deployment,
+  findFreePort,
+} from "./artifactContract.fixture";
 
 /**
  * Tests 1 and 2 - the built executable, started exactly the way the hosting
@@ -15,18 +20,25 @@ import { resetToMigrationCutoff } from "../test-helpers/resetToMigrationCutoff";
  * package.json), must migrate a database that is stuck at migration 0023 up
  * to head and verify the schema BEFORE it opens a port.
  *
+ * IPE-135-R34A (F03): the executable is a GENERIC artifact this file builds
+ * itself through the real scripts/build-server.mjs, laid out like a deployed
+ * application with the real migrations (drizzle/) and - on purpose - a decoy
+ * scripts/migrate.mjs that would claim success without migrating anything.
+ * The tests used to boot whatever was in the developer's dist/ (and were
+ * skipped without a generic build there); they now always run against a known
+ * artifact, and the decoy proves the migrations really came from the runner
+ * built with the executable.
+ *
  * Database safety: this file only ever uses TEST_DATABASE_URL, which
  * buildTestDbConnectionOptions gates on the database name being exactly
  * "ipenovel_test" (plus TLS 1.2+ with rejectUnauthorized). Before anything
  * destructive runs, a live `SELECT DATABASE()` re-confirms the same name.
  * The disposable URL is passed to the child as DATABASE_URL because that is
  * the variable the server reads - it is never sourced from the ambient
- * DATABASE_URL, which is explicitly blanked for the child.
+ * DATABASE_URL, which the child never inherits (its environment is a whitelist).
  */
 
-const repoRoot = path.resolve(__dirname, "..", "..");
-const distEntry = path.join(repoRoot, "dist", "index.js");
-const migrationsFolder = path.join(repoRoot, "drizzle");
+const migrationsFolder = path.join(path.resolve(__dirname, "..", ".."), "drizzle");
 
 /** Production's confirmed high-water mark: migration 0023. */
 const MIGRATION_0023_WHEN = 1783506394802;
@@ -41,7 +53,17 @@ const REQUIRED_TABLES = [
 ];
 
 const hasTestDb = Boolean(process.env.TEST_DATABASE_URL);
-const hasBuild = fs.existsSync(distEntry);
+
+const lab = createArtifactLab({ kinds: ["generic"] });
+let deployment: Deployment;
+
+beforeAll(() => {
+  deployment = lab.deploy("generic", { server: "generic", drizzle: true, rawScript: "decoy" });
+}, 60_000);
+
+afterAll(() => {
+  lab.cleanup();
+});
 
 async function connect(): Promise<mysql.Connection> {
   return mysql.createConnection(
@@ -112,88 +134,24 @@ interface ServerRun {
 /**
  * Starts the built executable against the disposable database, waits for it
  * to either announce it is listening or exit, terminates it, and only
- * resolves once the OS process has actually closed.
- *
- * The previous version called child.kill("SIGKILL") and resolved
- * immediately afterward, without waiting for the real 'close' event. A
- * signal being SENT is not the same as the process having actually exited -
- * killing it does not synchronously tear down its held resources, most
- * importantly the migration advisory lock (GET_LOCK('ipenovel_schema_migrations',
- * ...) in scripts/migrate.mjs) tied to the child's own dedicated DB
- * connection. A SIGKILL'd process cannot run its own `finally` block to call
- * RELEASE_LOCK, so the lock is only actually freed once MySQL/MariaDB itself
- * notices the underlying TCP connection is gone - normally near-instant once
- * the OS closes the socket during process teardown, but not guaranteed to
- * have already happened at the instant `.kill()` returns. Resolving before
- * `close` fires let the next test (or the next `test:db:prepare` run)
- * occasionally start racing that teardown, which is the exact "advisory-lock
- * still held" flakiness this rewrite exists to eliminate - not via a fixed
- * sleep or a blind retry, but by never resolving until the OS confirms the
- * process, and therefore its DB connection, is actually gone.
+ * resolves once the OS process has actually closed (see
+ * bootServerUntilListening - resolving on anything earlier would let the next
+ * test race the release of the migration advisory lock
+ * GET_LOCK('ipenovel_schema_migrations', ...) held on the child's own
+ * database connection).
  */
-function startBuiltServer(port: number, timeoutMs = 180000): Promise<ServerRun> {
-  return new Promise((resolveOuter) => {
-    const child = spawn(process.execPath, [distEntry], {
-      cwd: repoRoot,
-      env: {
-        ...process.env,
-        // The disposable test database, and only that.
-        DATABASE_URL: process.env.TEST_DATABASE_URL,
-        NODE_ENV: "production",
-        PORT: String(port),
-      },
-    });
-
-    let output = "";
-    let startedDetected = false;
-    let terminationStarted = false;
-
-    const beginTermination = () => {
-      if (terminationStarted) return;
-      terminationStarted = true;
-      clearTimeout(timer);
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        /* already gone */
-      }
-      // Deliberately no resolve() here - only the 'close' handler below
-      // resolves the outer promise, once the OS confirms the process (and
-      // the migration-lock-holding DB connection it owned) is actually gone.
-    };
-
-    const onData = (chunk: Buffer) => {
-      output += chunk.toString();
-      if (!startedDetected && output.includes("Server running")) {
-        startedDetected = true;
-        beginTermination();
-      }
-    };
-
-    child.stdout?.on("data", onData);
-    child.stderr?.on("data", onData);
-
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      // Explicitly detach - stdout/stderr going away with the process would
-      // clean these up anyway, but this makes the intent unambiguous rather
-      // than relying on GC to eventually collect the closure.
-      child.stdout?.removeAllListeners();
-      child.stderr?.removeAllListeners();
-      resolveOuter({ output, started: startedDetected || output.includes("Server running"), exitCode: code });
-    });
-
-    const timer = setTimeout(() => beginTermination(), timeoutMs);
-  });
+function startBuiltServer(timeoutMs = 180000): Promise<ServerRun> {
+  return findFreePort().then((port) =>
+    bootServerUntilListening(deployment, { DATABASE_URL: process.env.TEST_DATABASE_URL }, { port, timeoutMs })
+  );
 }
 
 /**
  * Polls IS_FREE_LOCK for the migration advisory lock until it reports free,
- * rather than assuming `startBuiltServer`'s resolution (the OS process
- * having closed) is instantaneously sufficient. Bounded by attempts, not a
- * blind sleep - fails loudly with the exact last-seen state if the lock is
- * never actually released, rather than silently proceeding into a test that
- * would then race it.
+ * rather than assuming the child process having closed is instantaneously
+ * sufficient. Bounded by attempts, not a blind sleep - fails loudly with the
+ * exact last-seen state if the lock is never actually released, rather than
+ * silently proceeding into a test that would then race it.
  */
 async function waitForMigrationLockReleased(conn: mysql.Connection, maxAttempts = 100): Promise<void> {
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -207,9 +165,7 @@ async function waitForMigrationLockReleased(conn: mysql.Connection, maxAttempts 
   );
 }
 
-describe.skipIf(!hasTestDb || !hasBuild).sequential(
-  "Tests 1 & 2 - `node dist/index.js` migrates a 0023 database before listening",
-  () => {
+describe.skipIf(!hasTestDb).sequential("Tests 1 & 2 - `node dist/index.js` migrates a 0023 database before listening", () => {
     it("Test 1: applies 0024-0029, creates the daily check-in schema, and only then starts the server", async () => {
       const conn = await connect();
       try {
@@ -220,7 +176,7 @@ describe.skipIf(!hasTestDb || !hasBuild).sequential(
         expect(await tableExists(conn, "dailyCheckins")).toBe(false);
         expect(await columnExists(conn, "coupons", "maxDiscountAmount")).toBe(false);
 
-        const run = await startBuiltServer(41731);
+        const run = await startBuiltServer();
         // Belt-and-suspenders on top of startBuiltServer already awaiting
         // the child's real 'close' event: explicitly confirm the migration
         // advisory lock the child's own DB connection held is free before
@@ -241,6 +197,10 @@ describe.skipIf(!hasTestDb || !hasBuild).sequential(
         expect(migrateIndex).toBeGreaterThan(-1);
         expect(doneIndex).toBeGreaterThan(migrateIndex);
         expect(runningIndex).toBeGreaterThan(doneIndex);
+
+        // The migrations came from the runner built with the executable -
+        // the decoy scripts/migrate.mjs next to it never ran.
+        expect(run.output, sanitizeChildOutput(run.output)).not.toContain(DECOY_RAW_MARKER);
 
         // Every pending migration ran, in journal order, up to head.
         const journal = readMigrationJournal(migrationsFolder);
@@ -263,7 +223,7 @@ describe.skipIf(!hasTestDb || !hasBuild).sequential(
         await assertLiveTestDatabase(conn);
         const before = await latestRecordedMigration(conn);
 
-        const run = await startBuiltServer(41732);
+        const run = await startBuiltServer();
         await waitForMigrationLockReleased(conn);
 
         // Never hide the child's own output on failure - see Test 1's

@@ -115,6 +115,7 @@ function EpisodeCard({ episode, episodeLabel, freeLabel }: { episode: any; episo
       coverImageUrl={episode.novelCoverImageUrl}
       overline={episode.novelTitle}
       subtitle={episode.episodeTitle}
+      updatedAt={episode.displayUpdatedAt}
       badges={episode.isFree ? [{ label: freeLabel, className: "bg-green-500 text-white" }] : []}
     />
   );
@@ -143,6 +144,7 @@ function NovelCardSection({
       title={novel.title}
       coverImageUrl={novel.coverImageUrl}
       subtitle={novel.description}
+      updatedAt={novel.displayUpdatedAt}
       badges={badges}
       eager={eager}
     />

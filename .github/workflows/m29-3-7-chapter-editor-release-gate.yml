@@ -63,10 +63,11 @@ jobs:
       - name: Prepare disposable test database and apply migrations
         run: pnpm test:db:prepare
 
-      # IPE-140-R02: the staging auth gates - session verification (valid,
+      # IPE-140-R02/R04: the staging auth gates - session verification (valid,
       # expired, anonymous, wrong role), the staging gate process itself with
-      # the network blocked, the capture target policy, and the rule that no
-      # trace or video of a session-bearing context is kept as evidence.
+      # the network blocked, the capture target policy, the secure session
+      # handoff, and the rule that no trace or video of a session-bearing
+      # context is kept as evidence.
       - name: Authentication session, staging gate and safe-evidence regression
         run: >-
           pnpm exec vitest run -c vitest.config.ts
@@ -75,6 +76,28 @@ jobs:
           server/e2eSessionHandoff.test.ts
           server/productionStagingReleaseGate.static.test.ts
           server/previewDeployRegressionGate.static.test.ts
+
+      # IPE-135-R34A (F03): the REAL migration artifact against real MySQL.
+      # The PR #135 preview guard only accepts its dedicated database, so the
+      # disposable preview database is provisioned here with an account scoped
+      # to that database alone - the least privilege the deployment design
+      # gives the preview app. IPE_REQUIRE_PREVIEW_TEST_DB makes a missing
+      # database a FAILURE of this step, never a silently skipped test file.
+      # Both files build their own artifact through the real build script.
+      - name: Artifact contract migration qualification
+        env:
+          PREVIEW_TEST_DATABASE_URL: mysql://ipe_preview_pr135:preview-disposable@127.0.0.1:3306/ipenovel_preview_pr135
+          IPE_REQUIRE_PREVIEW_TEST_DB: "1"
+        run: |
+          set -euo pipefail
+          docker exec -i "${{ job.services.mysql.id }}" mysql -uroot -proot <<'SQL'
+          CREATE DATABASE IF NOT EXISTS ipenovel_preview_pr135 CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+          CREATE USER IF NOT EXISTS 'ipe_preview_pr135'@'%' IDENTIFIED BY 'preview-disposable';
+          GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER ON ipenovel_preview_pr135.* TO 'ipe_preview_pr135'@'%';
+          SQL
+          pnpm exec vitest run -c vitest.integration.config.ts \
+            server/_core/artifactContract.migration.integration.test.ts \
+            server/_core/startupMigrationBootstrap.integration.test.ts
 
       - name: Notifications First-Event E2E
         run: >-
@@ -94,6 +117,40 @@ jobs:
           pnpm exec vitest run -c vitest.config.ts
           server/services/packageChapterSplit.boundedIndex.test.ts
           server/services/packageChapterSplit.domain.test.ts
+
+      - name: Novel and Episode timestamp unit regression
+        run: >-
+          pnpm exec vitest run -c vitest.config.ts
+          client/src/lib/formatContentTimestamp.test.ts
+          client/src/components/NovelCard.timestamp.test.ts
+          server/novelDisplayTimestamp.test.ts
+
+      - name: Novels browse pagination regression
+        run: >-
+          pnpm exec vitest run -c vitest.config.ts
+          server/novels-browse-pagination.test.ts
+
+      - name: Timestamp lifecycle integration qualification
+        run: >-
+          pnpm exec vitest run -c vitest.integration.config.ts
+          server/novelDisplayTimestamp.integration.test.ts
+
+      - name: Preview identity guard regression
+        run: >-
+          pnpm exec vitest run -c vitest.config.ts
+          server/_core/previewIdentityGuard.test.ts
+
+      # Unit + real-artifact regression of the artifact contract, the build
+      # preflight (F02) and the startup-migration bootstrap (F01). The
+      # subprocess files build the executables they test themselves, so
+      # nothing here depends on a dist/ built by an earlier step.
+      - name: Artifact contract regression
+        run: >-
+          pnpm exec vitest run -c vitest.config.ts
+          server/_core/buildContract.test.ts
+          server/_core/artifactContract.subprocess.test.ts
+          server/_core/startupMigrations.test.ts
+          server/_core/startupFailClosed.subprocess.test.ts
 
       - name: Full Workspace integration regression
         run: >-
@@ -123,18 +180,50 @@ jobs:
       - name: Production build
         run: pnpm build
 
-      # IPE-140-R02: the authentication sessions on a real server. A
+      # IPE-140-R02/R04: the authentication sessions on a real server. A
       # production server is started from dist/ against the disposable test
       # database, two throwaway sessions are seeded, and Playwright must pass
       # the valid ones and reject expired, anonymous and wrong-role ones - the
-      # class of state the old `body` assertions let through. No real account
-      # and no remote host is involved; nothing is recorded that could carry
-      # the throwaway session cookies.
+      # class of state the old `body` assertions let through. The real handoff
+      # extension is paired with the tool and hands the throwaway sessions
+      # over; wrong codes, fake receivers and wrong roles must be refused. No
+      # real account, no Google page and no remote host is involved; nothing
+      # is recorded that could carry the throwaway session cookies.
       - name: Install Chromium (E2E session matrix)
         run: pnpm exec playwright install --with-deps chromium
 
       - name: E2E authentication session matrix (local production server)
         run: node scripts/e2e-local-session-matrix.mjs
+
+      # IPE-135-R33/R34A artifact contract, through the real pipeline: the
+      # preview target must stamp dist/build-target.json and build its own
+      # migration runner; an unknown target must fail `pnpm build` before
+      # Vite starts and leave that contracted artifact untouched (F02); and
+      # the normal build that follows must remove the stale manifest again
+      # and rebuild the generic runner (so the workflow ends with a generic
+      # dist/).
+      - name: Artifact contract build qualification
+        shell: bash
+        run: |
+          set -euo pipefail
+          IPE_BUILD_TARGET=preview-pr135 pnpm build
+          test "$(cat dist/build-target.json)" = '{"buildTarget":"preview-pr135"}'
+          head -c 80 dist/migrate.mjs | grep -q 'ipenovel-build component=migration-runner build-target=preview-pr135'
+          contracted_runner="$(sha256sum dist/migrate.mjs | cut -d' ' -f1)"
+          if IPE_BUILD_TARGET=not-a-known-target pnpm build > /tmp/unknown-target.log 2>&1; then
+            echo "an unknown IPE_BUILD_TARGET must fail the build"
+            exit 1
+          fi
+          grep -q 'unknown IPE_BUILD_TARGET "not-a-known-target"' /tmp/unknown-target.log
+          if grep -Eq 'vite v[0-9]+\.[0-9]+' /tmp/unknown-target.log; then
+            echo "Vite must not start for an unknown IPE_BUILD_TARGET"
+            exit 1
+          fi
+          test "$(cat dist/build-target.json)" = '{"buildTarget":"preview-pr135"}'
+          test "$(sha256sum dist/migrate.mjs | cut -d' ' -f1)" = "$contracted_runner"
+          pnpm build
+          test ! -e dist/build-target.json
+          head -c 80 dist/migrate.mjs | grep -q 'ipenovel-build component=migration-runner build-target=none'
 
       - name: Migration 0060 and diff safety
         shell: bash
@@ -165,7 +254,7 @@ jobs:
           # blob below must be updated through a reviewed policy change,
           # never to match an arbitrary checkout.
           POLICY_SCRIPT="scripts/ci/dependency-freeze-policy.sh"
-          APPROVED_POLICY_BLOB="b2528edea25dd6539994be8ca0d99e08d8f4eabf"
+          APPROVED_POLICY_BLOB="197f55de6b67723552108e84284d508e84a02d90"
           ACTUAL_POLICY_BLOB=""
           if [ -f "$POLICY_SCRIPT" ]; then
             ACTUAL_POLICY_BLOB="$(git hash-object "$POLICY_SCRIPT")"
