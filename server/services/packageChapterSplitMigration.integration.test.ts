@@ -3,19 +3,26 @@ import { eq } from "drizzle-orm";
 import { appRouter } from "../routers";
 import type { TrpcContext } from "../_core/context";
 import { getTestDb, requireTestDb } from "../test-helpers/testDb";
-import { uniqueTestTag } from "../test-helpers/fixtures";
+import { createTestUser, uniqueTestTag } from "../test-helpers/fixtures";
 import { episodes, novels, packageChapterMappings } from "../../drizzle/schema";
 
 let testDb: ReturnType<typeof getTestDb>;
+// IPE-139-R04: Batch Apply re-decides the actor's CURRENT admin role on the
+// locked users row inside each package's transaction, so the default caller
+// must be a real admin row - a synthetic ctx id is refused with
+// ACTOR_NOT_ADMIN. The non-admin `client(role)` variants still exist to pin
+// the tRPC gate itself (adminProcedure rejects them before any service code).
+let adminActorId = 0;
 beforeAll(async () => {
   await requireTestDb();
   testDb = getTestDb();
+  adminActorId = (await createTestUser({ role: "admin" })).id;
 });
 
 function client(role: "admin" | "author" | "user" = "admin") {
   const ctx: TrpcContext = {
     user: {
-      id: 900001,
+      id: adminActorId,
       role,
       openId: "r4-test-admin",
       name: "R4 Test",

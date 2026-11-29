@@ -10,6 +10,7 @@ import { Label } from "@/components/ui/label";
 import { trpc } from "@/lib/trpc";
 
 const CONFIRM_TEXT = "MIGRATE_PACKAGES";
+const PUBLISH_CONFIRM_TEXT = "PUBLISH_PACKAGE_CHAPTERS";
 const PRICE_RE = /^\d{1,8}(?:\.\d{1,2})?$/;
 type StatusFilter = "all" | "splittable" | "already_split" | "needs_attention" | "conflict" | "source_required" | "no_content";
 
@@ -36,7 +37,17 @@ export default function AdminPackageSplitMigrationPage() {
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [chapterPrice, setChapterPrice] = useState("");
   const [overridesText, setOverridesText] = useState("");
+  const [publishNow, setPublishNow] = useState(false); // IPE-138-FOLLOWUP-01: Draft is the default
   const [confirmText, setConfirmText] = useState("");
+  const [publishResult, setPublishResult] = useState<{
+    packageEpisodeId: number;
+    mappedCount: number;
+    published: number;
+    skipped: number;
+    errors: string[];
+  } | null>(null);
+  // IPE-139-R02: the confirmation dialog binds to the preview's planHash.
+  const [publishPlanHash, setPublishPlanHash] = useState<string | null>(null);
   const [previewState, setPreviewState] = useState<{
     signature: string;
     data: Awaited<ReturnType<typeof previewMutation.mutateAsync>>;
@@ -57,6 +68,8 @@ export default function AdminPackageSplitMigrationPage() {
   );
   const previewMutation = trpc.admin.episodes.packageSplitBatchPreview.useMutation();
   const applyMutation = trpc.admin.episodes.packageSplitBatchApply.useMutation();
+  const publishPreviewMutation = trpc.admin.episodes.packageSplitPublishPreview.useMutation();
+  const publishMutation = trpc.admin.episodes.packageSplitPublishChapters.useMutation();
 
   const parsedOverrides = parseChapterPriceOverrides(overridesText);
   const overrideError = "error" in parsedOverrides ? parsedOverrides.error : null;
@@ -69,12 +82,49 @@ export default function AdminPackageSplitMigrationPage() {
     ids: [...selectedIds].sort((a, b) => a - b),
     chapterPrice: pricing.chapterPrice,
     overrides: pricing.overrides,
+    publishNow, // changing the Draft/publish choice invalidates the preview
   });
   const freshPreview = previewState?.signature === signature ? previewState.data : null;
   const readyItems = freshPreview?.results
     .filter((item) => item.status === "ready" && item.planHash !== null)
     .map((item) => ({ packageEpisodeId: item.packageEpisodeId, planHash: item.planHash! })) ?? [];
-  const isBusy = previewMutation.isPending || applyMutation.isPending;
+  const isBusy = previewMutation.isPending || applyMutation.isPending || publishPreviewMutation.isPending || publishMutation.isPending;
+
+  async function runPublishAll(packageEpisodeId: number) {
+    if (isBusy) return;
+    try {
+      const counts = await publishPreviewMutation.mutateAsync({ packageEpisodeId });
+      if (counts.integrityErrors.length > 0) {
+        toast.error("Mapping ผิดปกติ ปฏิเสธการเผยแพร่: " + counts.integrityErrors.join(" · "));
+        return;
+      }
+      if (counts.mappedCount === 0) {
+        toast.error("แพ็กนี้ยังไม่มีบทที่ถูกแยก (ไม่พบ Package Chapter Mappings)");
+        return;
+      }
+      setPublishPlanHash(counts.planHash);
+      const message = counts.unpublishedCount > 0
+        ? `จะเผยแพร่บท ${counts.unpublishedCount} บท (จาก ${counts.mappedCount} บทของแพ็กนี้)\nพิมพ์ ${PUBLISH_CONFIRM_TEXT} เพื่อยืนยัน`
+        : `บทของแพ็กนี้เผยแพร่อยู่แล้วทั้งหมด (${counts.mappedCount} บท) — ทำซ้ำจะเป็นการข้ามทั้งหมด\nพิมพ์ ${PUBLISH_CONFIRM_TEXT} เพื่อยืนยัน`;
+      const typed = window.prompt(message, "");
+      if (typed !== PUBLISH_CONFIRM_TEXT || counts.planHash == null) return; // single confirmation
+      const result = await publishMutation.mutateAsync({
+        packageEpisodeId,
+        planHash: counts.planHash,
+        confirmation: PUBLISH_CONFIRM_TEXT,
+      });
+      setPublishResult(result);
+      setPublishPlanHash(null);
+      await utils.admin.episodes.packageSplitScanPage.invalidate();
+      toast[result.errors.length > 0 ? "warning" : "success"](
+        `แพ็ก ${result.packageEpisodeId}: เผยแพร่ ${result.published} · ข้าม ${result.skipped}` +
+          (result.errors.length > 0 ? ` · ผิดพลาด ${result.errors.length}` : "")
+      );
+    } catch (error: any) {
+      setPublishPlanHash(null);
+      toast.error(error?.message || "เผยแพร่บทไม่สำเร็จ");
+    }
+  }
 
   function clearPageState() {
     setCursor(null);
@@ -99,7 +149,7 @@ export default function AdminPackageSplitMigrationPage() {
     }
     const atRequest = signature;
     try {
-      const data = await previewMutation.mutateAsync({ packageEpisodeIds: selectedIds, pricing });
+      const data = await previewMutation.mutateAsync({ packageEpisodeIds: selectedIds, pricing, publish: publishNow });
       setPreviewState({ signature: atRequest, data });
       setConfirmText("");
       setLastResult(null);
@@ -116,6 +166,7 @@ export default function AdminPackageSplitMigrationPage() {
       const result = await applyMutation.mutateAsync({
         items: readyItems,
         pricing,
+        publish: publishNow,
         confirmation: CONFIRM_TEXT,
       });
       setLastResult(result);
@@ -139,7 +190,8 @@ export default function AdminPackageSplitMigrationPage() {
           <h1 className="text-2xl font-bold">Package Split Migration</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             แปลงแพ็กนิยายเก่าเป็นรายบทอย่างปลอดภัย โดยคงแพ็กเดิม ราคาเดิม และสิทธิ์ผู้ซื้อทุกคนไว้
-            บทที่สร้างใหม่จะเป็น Draft เสมอ ไม่มีการเผยแพร่หรือคิดเงินผู้อ่านอัตโนมัติ
+            ค่าเริ่มต้นคือสร้างบทใหม่เป็น Draft — ต้องเลือก "เผยแพร่ทันที" อย่างชัดเจนจึงจะเผยแพร่
+            และไม่มีการคิดเงินผู้อ่านอัตโนมัติในทุกกรณี
           </p>
         </div>
         <Card className="p-5 space-y-3">
@@ -190,7 +242,7 @@ export default function AdminPackageSplitMigrationPage() {
               <table className="w-full text-sm">
                 <thead><tr className="border-b text-left">
                   <th className="p-2">เลือก</th><th className="p-2">Novel ID</th><th className="p-2">แพ็ก</th>
-                  <th className="p-2">ชื่อแพ็ก</th><th className="p-2">สถานะ</th><th className="p-2">บทใหม่</th><th className="p-2">ปัญหา</th>
+                  <th className="p-2">ชื่อแพ็ก</th><th className="p-2">สถานะ</th><th className="p-2">บทใหม่</th><th className="p-2">ปัญหา</th><th className="p-2">การกระทำ</th>
                 </tr></thead>
                 <tbody>{rows.map((row) => (
                   <tr key={row.packageEpisodeId} className="border-b">
@@ -205,6 +257,14 @@ export default function AdminPackageSplitMigrationPage() {
                     <td className="p-2">{STATUS_LABEL[row.status]}</td>
                     <td className="p-2">{row.createCount}</td>
                     <td className="p-2 text-red-600">{row.issueCodes.join(", ") || "-"}</td>
+                    <td className="p-2">
+                      {row.status === "already_split" && (
+                        <Button variant="outline" className="h-8 text-xs" disabled={isBusy}
+                          onClick={() => runPublishAll(row.packageEpisodeId)}>
+                          เผยแพร่บททั้งหมด
+                        </Button>
+                      )}
+                    </td>
                   </tr>
                 ))}</tbody>
               </table>
@@ -241,6 +301,19 @@ export default function AdminPackageSplitMigrationPage() {
             <span className="text-sm text-muted-foreground">เลือก {selectedIds.length} แพ็ก</span>
           </div>
           <p className="text-xs text-muted-foreground">ราคาเฉพาะบทจะใช้กับทุกแพ็กที่เลือก ถ้าเลขบทไม่อยู่ในแพ็กใด แพ็กนั้นจะถูกบล็อกใน Dry Run โดยไม่เขียนข้อมูล</p>
+          <div className="flex items-center gap-2">
+            <Label htmlFor="migration-publish-mode">สถานะบทที่สร้าง</Label>
+            <select id="migration-publish-mode" className="border rounded bg-background p-2" value={publishNow ? "publish" : "draft"}
+              onChange={(e) => { setPublishNow(e.target.value === "publish"); setPreviewState(null); setConfirmText(""); }}>
+              <option value="draft">Draft (ค่าเริ่มต้น)</option>
+              <option value="publish">เผยแพร่ทันที</option>
+            </select>
+            <span className="text-xs text-muted-foreground">
+              {publishNow
+                ? "บทที่สร้างจะถูกเผยแพร่ทันทีตาม Publishing Contract (isPublished + publishedAt) — ตัวเลือกนี้ถูกผูกกับ planHash ของ Dry Run"
+                : "บทที่สร้างจะเป็น Draft — เผยแพร่ภายหลังได้จากปุ่ม 'เผยแพร่ทั้งหมด' ของแพ็กที่แยกแล้ว"}
+            </span>
+          </div>
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
               <Label htmlFor="migration-chapter-price">ราคาต่อบท (บาท)</Label>
@@ -277,8 +350,8 @@ export default function AdminPackageSplitMigrationPage() {
                 </table>
               </div>
               <div className="space-y-2 border-t pt-3">
-                <h3 className="font-semibold">3. Controlled Migration (Draft เท่านั้น)</h3>
-                <p className="text-sm text-muted-foreground">พร้อมยืนยัน {readyItems.length} แพ็ก · หนึ่ง Transaction ต่อแพ็ก · แพ็กเดิมไม่ถูกแก้ไข · ผลล้มเหลวไม่ขัดขวางแพ็กอื่น</p>
+                <h3 className="font-semibold">3. Controlled Migration ({publishNow ? "เผยแพร่ทันที" : "Draft เท่านั้น"})</h3>
+                <p className="text-sm text-muted-foreground">พร้อมยืนยัน {readyItems.length} แพ็ก · หนึ่ง Transaction ต่อแพ็ก · แพ็กเดิมไม่ถูกแก้ไข · ผลล้มเหลวไม่ขัดขวางแพ็กอื่น{publishNow ? " · บทใหม่จะเผยแพร่ทันที" : ""}</p>
                 <Label htmlFor="migration-confirm">พิมพ์ MIGRATE_PACKAGES เพื่อยืนยัน</Label>
                 <Input id="migration-confirm" value={confirmText} onChange={(e) => setConfirmText(e.target.value)} placeholder={CONFIRM_TEXT} />
                 <Button onClick={runApply} disabled={isBusy || readyItems.length === 0 || confirmText !== CONFIRM_TEXT}>
@@ -300,6 +373,18 @@ export default function AdminPackageSplitMigrationPage() {
                 {item.errorCode ? " · " + item.errorCode : ""}
               </p>
             ))}</div>
+          </Card>
+        )}
+
+        {publishResult && (
+          <Card className="p-5 space-y-3">
+            <h2 className="font-semibold">5. ผลเผยแพร่บททั้งหมดล่าสุด</h2>
+            <p>แพ็ก {publishResult.packageEpisodeId}: เผยแพร่สำเร็จ {publishResult.published} · ข้าม (เผยแพร่อยู่แล้ว) {publishResult.skipped} · ผิดพลาด {publishResult.errors.length} · รวมบทของแพ็ก {publishResult.mappedCount}</p>
+            {publishResult.errors.length > 0 && (
+              <div className="space-y-1">{publishResult.errors.map((error, index) => (
+                <p key={index} className="text-sm text-red-600">{error}</p>
+              ))}</div>
+            )}
           </Card>
         )}
       </div>

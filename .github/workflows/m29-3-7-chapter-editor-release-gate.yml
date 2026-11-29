@@ -87,11 +87,12 @@ jobs:
           pnpm exec vitest run -c vitest.integration.config.ts
           server/services/packageChapterSplit.boundedInventory.integration.test.ts
 
-      - name: Package Split migration lifecycle integration regression
+      - name: Package Split migration lifecycle and bulk publish integration regression
         run: >-
           pnpm exec vitest run -c vitest.integration.config.ts
           server/services/packageChapterSplitMigration.integration.test.ts
           server/services/packageUpgradeService.integration.test.ts
+          server/services/packageChapterSplitBulkPublish.integration.test.ts
 
       - name: Chapter Editor edit to QC to Confirm Stage release gate
         run: >-
@@ -199,9 +200,10 @@ jobs:
           pnpm exec vitest run -c vitest.integration.config.ts
           server/services/packageChapterSplit.boundedInventory.integration.test.ts
 
-      - name: Package Split original, migration lifecycle and upgrade regression (MariaDB)
+      - name: Package Split original, migration lifecycle, upgrade and bulk publish regression (MariaDB)
         run: >-
           pnpm exec vitest run -c vitest.integration.config.ts
           server/services/packageChapterSplit.integration.test.ts
           server/services/packageChapterSplitMigration.integration.test.ts
           server/services/packageUpgradeService.integration.test.ts
+          server/services/packageChapterSplitBulkPublish.integration.test.ts
