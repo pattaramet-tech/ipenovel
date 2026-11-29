@@ -36,6 +36,7 @@ import {
   roleAllowedFor,
   SESSION_COOKIE_NAME,
   sessionStatus,
+  stagingCaptureCommand,
   STORAGE_KINDS,
   verifyCaptureEnvironment,
   verifyStorageStateSession,
@@ -209,6 +210,23 @@ describe("parseSessionUser (.mjs) and the Playwright helper stay identical", () 
     });
     for (const kind of ["user", "admin"] as const) {
       expect(specSession.requiredRolesLabel(kind)).toBe(requiredRolesLabel(kind));
+      expect(specSession.stagingCaptureCommand(kind)).toBe(stagingCaptureCommand(kind));
+    }
+  });
+
+  it("names the staging capture as a plain node command in both implementations", () => {
+    expect(stagingCaptureCommand("user")).toBe(
+      "node scripts/e2e-capture-auth.mjs --role=user --base-url=https://production-staging.ipenovel.com"
+    );
+    expect(stagingCaptureCommand("admin")).toBe(
+      "node scripts/e2e-capture-auth.mjs --role=admin --base-url=https://production-staging.ipenovel.com"
+    );
+    // The script must accept exactly what the command passes, in either argument form.
+    for (const kind of ["user", "admin"] as const) {
+      const [runner, script, ...args] = stagingCaptureCommand(kind).split(" ");
+      expect(runner).toBe("node");
+      expect(script).toBe("scripts/e2e-capture-auth.mjs");
+      expect(args).toEqual([`--role=${kind}`, "--base-url=https://production-staging.ipenovel.com"]);
     }
   });
 });
@@ -761,7 +779,7 @@ describe("gate, capture script and smoke specs are wired to the session checks",
     // The remedy names the GitHub secret the Owner has to refresh, for both kinds.
     expect(gate).toContain('"E2E_PRODUCTION_STAGING_USER_STORAGE_STATE_B64"');
     expect(gate).toContain('"E2E_PRODUCTION_STAGING_ADMIN_STORAGE_STATE_B64"');
-    expect(gate).toContain("pnpm test:e2e:staging:auth:capture:");
+    expect(gate).toContain("\\`${stagingCaptureCommand(kind)}\\`");
   });
 
   it("capture script: default-deny target, environment check, verification before writing", () => {
@@ -798,15 +816,22 @@ describe("gate, capture script and smoke specs are wired to the session checks",
     expect(admin).toContain('expect(page.locator("body")).toBeVisible()');
   });
 
-  it("package.json exposes one capture command per staging session kind", () => {
+  it("leaves package.json alone and documents the staging capture commands", () => {
+    // package.json is frozen whole-file by the dependency-freeze policy
+    // (scripts/ci/dependency-freeze-policy.sh), so the staging capture is a
+    // plain node command; only the pre-existing Preview script remains.
     const scripts = JSON.parse(read("package.json")).scripts as Record<string, string>;
-    expect(scripts["test:e2e:staging:auth:capture:user"]).toBe(
-      "node scripts/e2e-capture-auth.mjs --role=user --base-url=https://production-staging.ipenovel.com"
-    );
-    expect(scripts["test:e2e:staging:auth:capture:admin"]).toBe(
-      "node scripts/e2e-capture-auth.mjs --role=admin --base-url=https://production-staging.ipenovel.com"
-    );
     expect(scripts["test:e2e:auth:capture"]).toBe("node scripts/e2e-capture-auth.mjs");
+    expect(Object.keys(scripts).filter(name => name.includes("staging:auth"))).toEqual([]);
+
+    const docs = read("docs/M12D.9A_MAIN_BOUND_RELEASE_CANDIDATE_STAGING.md");
+    for (const kind of ["user", "admin"] as const) {
+      expect(docs).toContain(stagingCaptureCommand(kind));
+      expect(docs).toContain(`${stagingCaptureCommand(kind)} --verify-only`);
+      expect(docs).toContain(
+        `gh secret set ${githubSecretNameFor("staging", kind)} --repo pattaramet-tech/ipenovel`
+      );
+    }
   });
 });
 
@@ -894,7 +919,7 @@ describe("the staging gate process refuses a stale state before any network acce
       "[production-staging-gate] FAIL: E2E_STAGING_USER_STORAGE_STATE_B64: the user session cookie expired at"
     );
     expect(result.stderr).toContain("E2E_PRODUCTION_STAGING_USER_STORAGE_STATE_B64");
-    expect(result.stderr).toContain("pnpm test:e2e:staging:auth:capture:user");
+    expect(result.stderr).toContain(stagingCaptureCommand("user"));
     expect(result.stdout).not.toMatch(/readiness|waiting|Playwright project/);
   });
 
@@ -906,7 +931,7 @@ describe("the staging gate process refuses a stale state before any network acce
     expect(result.stderr).toContain(
       "E2E_STAGING_ADMIN_STORAGE_STATE_B64: the admin session cookie expired at"
     );
-    expect(result.stderr).toContain("pnpm test:e2e:staging:auth:capture:admin");
+    expect(result.stderr).toContain(stagingCaptureCommand("admin"));
     expect(result.stdout).not.toMatch(/readiness|waiting|Playwright project/);
   });
 

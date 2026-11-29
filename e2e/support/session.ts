@@ -33,6 +33,15 @@ export function requiredRolesLabel(kind: SessionKind): string {
 }
 
 /**
+ * Mirrors stagingCaptureCommand in scripts/lib/storageStateSession.mjs.
+ * package.json is under the repository's dependency-freeze policy, so the
+ * staging capture is a plain node command.
+ */
+export function stagingCaptureCommand(kind: SessionKind): string {
+  return `node scripts/e2e-capture-auth.mjs --role=${kind} --base-url=https://production-staging.ipenovel.com`;
+}
+
+/**
  * Parses the auth.me single-query envelope into `{ id, role }`, or `null`
  * when the caller is anonymous. Throws when the body is not an auth.me
  * answer at all (a tRPC error, an HTML error page): a broken auth endpoint
@@ -96,7 +105,7 @@ export async function expectSignedInAs(
       user,
       `${context}: auth.me says this browser is signed out. The ${kind} storage state is ` +
         `expired or revoked, or was captured on another environment - re-capture it ` +
-        `(pnpm test:e2e:staging:auth:capture:${kind}).`
+        `(${stagingCaptureCommand(kind)}).`
     ).not.toBeNull();
     throw new Error("unreachable");
   }

@@ -2,10 +2,12 @@
  * Captures a Playwright storageState for the E2E gates, one session kind
  * per run (IPE-STAGING-AUTH-01).
  *
- *   pnpm test:e2e:auth:capture                 Preview, reader account
- *   pnpm test:e2e:staging:auth:capture:user    Production staging, reader
- *   pnpm test:e2e:staging:auth:capture:admin   Production staging, admin
+ *   pnpm test:e2e:auth:capture   Preview, reader account (unchanged default)
+ *   node scripts/e2e-capture-auth.mjs --role=user  --base-url=https://production-staging.ipenovel.com
+ *   node scripts/e2e-capture-auth.mjs --role=admin --base-url=https://production-staging.ipenovel.com
  *
+ * (package.json is under the repository's dependency-freeze policy, so the
+ * staging commands are plain node invocations rather than pnpm scripts.)
  * The Owner signs in inside an opened browser; no credential ever passes
  * through this terminal. Before anything is written the captured session is
  * verified against the target itself: auth.me must answer with a signed-in

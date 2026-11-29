@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { verifyFrontendAssetGraph } from "./lib/frontendAssetGraph.mjs";
 import {
   sessionStatus,
+  stagingCaptureCommand,
   verifyStorageStateSession,
 } from "./lib/storageStateSession.mjs";
 
@@ -104,7 +105,7 @@ function formatExpiry(expiresAtMs) {
 function sessionRemedy(kind, secretName) {
   return (
     `Re-capture the ${kind} session on https://${STAGING_HOST} with ` +
-    `\`pnpm test:e2e:staging:auth:capture:${kind}\` (sign in inside the opened ` +
+    `\`${stagingCaptureCommand(kind)}\` (sign in inside the opened ` +
     `browser with the dedicated staging ${kind} test account; never paste ` +
     `credentials anywhere), then update the GitHub secret ${secretName} ` +
     `from the new state file.`

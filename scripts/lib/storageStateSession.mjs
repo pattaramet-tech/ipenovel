@@ -402,6 +402,16 @@ export function isRepoSlug(repo) {
 }
 
 /**
+ * The command that re-captures a staging session. package.json is under the
+ * repository's dependency-freeze policy (any edit needs its own approval),
+ * so this is a plain node command and every failure message names it.
+ */
+export function stagingCaptureCommand(kind) {
+  assertKind(kind);
+  return `node scripts/e2e-capture-auth.mjs --role=${kind} --base-url=https://${STAGING_HOST}`;
+}
+
+/**
  * Pipes the base64 of a state file to `gh secret set <name> --repo <repo>`
  * over stdin, so the value is neither printed nor placed on a command line.
  * Resolves null on success, otherwise an error message. `spawnImpl` exists

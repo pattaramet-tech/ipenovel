@@ -73,6 +73,7 @@ export function verifyCaptureEnvironment(
 export function githubSecretNameFor(target: CaptureTarget, kind: StorageKind): string | null;
 export function defaultStatePathFor(target: CaptureTarget, kind: StorageKind): string;
 export function isRepoSlug(repo: unknown): boolean;
+export function stagingCaptureCommand(kind: StorageKind): string;
 export function publishStorageStateSecret(options: {
   statePath: string;
   secretName: string;
