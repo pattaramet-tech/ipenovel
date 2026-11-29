@@ -93,6 +93,12 @@ jobs:
           client/src/pages/workspaceChapterEditor.test.ts
           server/migration-deployment-safety.test.ts
 
+      - name: Package Split bounded inventory unit regression
+        run: >-
+          pnpm exec vitest run -c vitest.config.ts
+          server/services/packageChapterSplit.boundedIndex.test.ts
+          server/services/packageChapterSplit.domain.test.ts
+
       - name: Novel and Episode timestamp unit regression
         run: >-
           pnpm exec vitest run -c vitest.config.ts
@@ -131,6 +137,18 @@ jobs:
         run: >-
           pnpm exec vitest run -c vitest.integration.config.ts
           server/workspace
+
+      - name: Package Split bounded inventory integration qualification
+        run: >-
+          pnpm exec vitest run -c vitest.integration.config.ts
+          server/services/packageChapterSplit.boundedInventory.integration.test.ts
+
+      - name: Package Split migration lifecycle and bulk publish integration regression
+        run: >-
+          pnpm exec vitest run -c vitest.integration.config.ts
+          server/services/packageChapterSplitMigration.integration.test.ts
+          server/services/packageUpgradeService.integration.test.ts
+          server/services/packageChapterSplitBulkPublish.integration.test.ts
 
       - name: Chapter Editor edit to QC to Confirm Stage release gate
         run: >-
@@ -217,3 +235,61 @@ jobs:
             echo "Dependency delta vs M29.3 baseline detected - evaluating exception policy..."
             bash scripts/ci/dependency-freeze-policy.sh --production
           fi
+
+  # IPE-138-R16: focused MariaDB compatibility gate (the MySQL `verify` job
+  # above stays the full gate - unchanged). MariaDB 11.4 PCRE2 diverges from
+  # MySQL 8 ICU exactly where this PR is sensitive: REGEXP has no
+  # REGEXP_LIKE() function, rejects ICU-only `\uXXXX` escape text with
+  # ER_REGEXP_ERROR 1139, returns lock-refused as 1205 instead of 3572, and
+  # has no performance_schema.data_locks. These suites pin all four: the
+  # bounded-inventory suite exercises the legacy-range SQL REGEXP directly,
+  # and the exec-lock NOWAIT fallback runs through the R8 assertions.
+  verify-mariadb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TEST_DATABASE_URL: mysql://root:root@127.0.0.1:3306/ipenovel_test
+    services:
+      mariadb:
+        image: mariadb:11.4.10
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: ipenovel_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mariadb-admin ping -h 127.0.0.1 -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Prepare disposable MariaDB test database and apply migrations
+        run: pnpm test:db:prepare
+
+      - name: Package Split bounded inventory integration qualification (MariaDB)
+        run: >-
+          pnpm exec vitest run -c vitest.integration.config.ts
+          server/services/packageChapterSplit.boundedInventory.integration.test.ts
+
+      - name: Package Split original, migration lifecycle, upgrade and bulk publish regression (MariaDB)
+        run: >-
+          pnpm exec vitest run -c vitest.integration.config.ts
+          server/services/packageChapterSplit.integration.test.ts
+          server/services/packageChapterSplitMigration.integration.test.ts
+          server/services/packageUpgradeService.integration.test.ts
+          server/services/packageChapterSplitBulkPublish.integration.test.ts

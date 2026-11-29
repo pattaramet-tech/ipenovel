@@ -38,10 +38,15 @@ import * as splitServiceModule from "./packageChapterSplit.service";
  */
 
 let testDb: ReturnType<typeof getTestDb>;
+// IPE-139-R04: applyPackageSplit requires a real admin actor - its
+// CURRENT role is re-decided on the locked users row inside every apply
+// transaction, so a synthetic id would be refused with ACTOR_NOT_ADMIN.
+let adminActorId: number;
 
 beforeAll(async () => {
   await requireTestDb();
   testDb = getTestDb();
+  adminActorId = (await createTestUser({ role: "admin" })).id;
 });
 
 afterAll(() => {
@@ -173,7 +178,7 @@ async function countRows(table: string): Promise<number> {
 async function splitPackage(packageId: number, chapterPrice = "5", publish = false) {
   const preview = await previewPackageSplit({ packageEpisodeId: packageId, pricing: { chapterPrice }, publish });
   expect(preview.applicable).toBe(true);
-  return applyPackageSplit({ packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice }, publish });
+  return applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice }, publish });
 }
 
 describe("package split backfill lifecycle", () => {
@@ -188,6 +193,7 @@ describe("package split backfill lifecycle", () => {
     expect(await novelEpisodes(novelId)).toHaveLength(before.length); // read-only
 
     const result = await applyPackageSplit({
+      actorAdminId: adminActorId,
       packageEpisodeId: packageId,
       planHash: preview.planHash!,
       pricing: { chapterPrice: "5" },
@@ -226,7 +232,7 @@ describe("package split backfill lifecycle", () => {
     await splitPackage(packageId);
     const preview = await previewPackageSplit({ packageEpisodeId: packageId, pricing: { chapterPrice: "5" } });
     expect(preview.counts).toEqual({ create: 0, keep: 5, conflict: 0 });
-    const again = await applyPackageSplit({ packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } });
+    const again = await applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } });
     expect(again.createdEpisodeIds).toEqual([]);
     expect(again.keptEpisodeIds).toHaveLength(5);
     expect(again.mappingsInserted).toBe(0);
@@ -243,7 +249,7 @@ describe("package split backfill lifecycle", () => {
       .set({ content: packContent([1, 2, 3, 4, 5]).replace("บรรทัดสอง 3", "บรรทัดสอง แก้ไข") })
       .where(eq(episodesTable.id, packageId));
     await expect(
-      applyPackageSplit({ packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } })
+      applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } })
     ).rejects.toMatchObject({ code: "STALE_PLAN" });
     expect(await chapterRows(novelId)).toHaveLength(0);
   });
@@ -252,10 +258,10 @@ describe("package split backfill lifecycle", () => {
     const { novelId, packageId } = await createPackageWorld();
     const preview = await previewPackageSplit({ packageEpisodeId: packageId, pricing: { chapterPrice: "5" } });
     await expect(
-      applyPackageSplit({ packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "6" } })
+      applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "6" } })
     ).rejects.toMatchObject({ code: "STALE_PLAN" });
     await expect(
-      applyPackageSplit({ packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" }, publish: true })
+      applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" }, publish: true })
     ).rejects.toMatchObject({ code: "STALE_PLAN" });
     expect(await chapterRows(novelId)).toHaveLength(0);
   });
@@ -263,7 +269,7 @@ describe("package split backfill lifecycle", () => {
   it("concurrent applies of the same plan: exactly one creates, the other gets STALE_PLAN, no duplicates", async () => {
     const { novelId, packageId } = await createPackageWorld();
     const preview = await previewPackageSplit({ packageEpisodeId: packageId, pricing: { chapterPrice: "5" } });
-    const input = { packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } };
+    const input = { actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } };
     const outcomes = await Promise.allSettled([applyPackageSplit(input), applyPackageSplit(input)]);
     const fulfilled = outcomes.filter((o) => o.status === "fulfilled");
     const rejected = outcomes.filter((o) => o.status === "rejected") as PromiseRejectedResult[];
@@ -281,7 +287,7 @@ describe("package split backfill lifecycle", () => {
     expect(preview.planHash).toBeNull();
     expect(preview.issues.map((i) => i.code)).toContain("MISSING_CHAPTER");
     await expect(
-      applyPackageSplit({ packageEpisodeId: packageId, planHash: "0".repeat(64), pricing: { chapterPrice: "5" } })
+      applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: "0".repeat(64), pricing: { chapterPrice: "5" } })
     ).rejects.toMatchObject({ code: "PLAN_NOT_APPLICABLE" });
     expect(await chapterRows(novelId)).toHaveLength(0);
     const scan = await scanLegacyPackages({ novelId });
@@ -309,7 +315,7 @@ describe("package split backfill lifecycle", () => {
     // Resolve the conflict: delete the test-made conflicting row, re-preview, apply.
     await testDb.delete(episodesTable).where(eq(episodesTable.id, conflictId));
     const resolved = await previewPackageSplit({ packageEpisodeId: packageId, pricing: { chapterPrice: "5" } });
-    const applied = await applyPackageSplit({ packageEpisodeId: packageId, planHash: resolved.planHash!, pricing: { chapterPrice: "5" } });
+    const applied = await applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: resolved.planHash!, pricing: { chapterPrice: "5" } });
     expect(applied.keptEpisodeIds).toEqual([keptId]);
     expect(applied.createdEpisodeIds).toHaveLength(4);
     const numbers = (await chapterRows(novelId)).map((c) => Number(c.episodeNumber)).sort((a, b) => a - b);
@@ -336,7 +342,7 @@ describe("package split backfill lifecycle", () => {
       [5, "9.50", false],
     ]);
     expect(preview.warnings.join(" ")).toContain("ต่ำกว่าราคาแพ็ก");
-    await applyPackageSplit({ packageEpisodeId: packageId, planHash: preview.planHash!, pricing, publish: true });
+    await applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing, publish: true });
     const chapters = await chapterRows(novelId);
     expect(chapters.every((c) => c.isPublished === true && c.publishedAt != null)).toBe(true);
     const bad = await previewPackageSplit({ packageEpisodeId: packageId, pricing: { chapterPrice: "abc" } });
@@ -728,7 +734,7 @@ describe("R3: STALE_PLAN binding and existing-chapter price integrity", () => {
     expect(mismatch.issues.map((i) => i.code)).toContain("EXISTING_CHAPTER_PRICE_CONFLICT");
     expect(mismatch.applicable).toBe(false);
     await expect(
-      applyPackageSplit({ packageEpisodeId: packageId, planHash: "0".repeat(64), pricing: { chapterPrice: "5" } })
+      applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: "0".repeat(64), pricing: { chapterPrice: "5" } })
     ).rejects.toMatchObject({ code: "PLAN_NOT_APPLICABLE" });
     const [stored] = await testDb.select().from(episodesTable).where(eq(episodesTable.id, existingId));
     expect(String(stored.price)).toBe("9.00"); // never repriced
@@ -746,7 +752,7 @@ describe("R3: STALE_PLAN binding and existing-chapter price integrity", () => {
     const preview = await previewPackageSplit({ packageEpisodeId: packageId, pricing: { chapterPrice: "5" } });
     await testDb.update(episodesTable).set({ price: "31.00" }).where(eq(episodesTable.id, packageId));
     await expect(
-      applyPackageSplit({ packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } })
+      applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } })
     ).rejects.toMatchObject({ code: "STALE_PLAN" });
     expect(await chapterRows(novelId)).toHaveLength(0);
   });
@@ -756,14 +762,14 @@ describe("R3: STALE_PLAN binding and existing-chapter price integrity", () => {
     const pricing = { chapterPrice: "5", overrides: { "2": "7" } };
     const preview = await previewPackageSplit({ packageEpisodeId: packageId, pricing });
     await expect(
-      applyPackageSplit({ packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5", overrides: { "2": "8" } } })
+      applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5", overrides: { "2": "8" } } })
     ).rejects.toMatchObject({ code: "STALE_PLAN" });
     await expect(
-      applyPackageSplit({ packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } })
+      applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } })
     ).rejects.toMatchObject({ code: "STALE_PLAN" });
     expect(await chapterRows(novelId)).toHaveLength(0);
     // The exact previewed pricing still applies.
-    const ok = await applyPackageSplit({ packageEpisodeId: packageId, planHash: preview.planHash!, pricing });
+    const ok = await applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing });
     expect(ok.createdEpisodeIds).toHaveLength(5);
   });
 
@@ -776,7 +782,7 @@ describe("R3: STALE_PLAN binding and existing-chapter price integrity", () => {
     expect(preview.rows[0]).toMatchObject({ action: "keep", existingEpisodeId: keptId, existingIsPublished: false });
     await testDb.update(episodesTable).set({ isPublished: true }).where(eq(episodesTable.id, keptId));
     await expect(
-      applyPackageSplit({ packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } })
+      applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } })
     ).rejects.toMatchObject({ code: "STALE_PLAN" });
     expect(await chapterRows(novelId)).toHaveLength(1);
   });
@@ -785,7 +791,7 @@ describe("R3: STALE_PLAN binding and existing-chapter price integrity", () => {
     const { novelId, packageId } = await createPackageWorld();
     const pricing = { chapterPrice: "3", overrides: { "1": "0" } };
     const preview = await previewPackageSplit({ packageEpisodeId: packageId, pricing, publish: true });
-    await applyPackageSplit({ packageEpisodeId: packageId, planHash: preview.planHash!, pricing, publish: true });
+    await applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing, publish: true });
     const byNumber = new Map((await chapterRows(novelId)).map((c) => [Number(c.episodeNumber), c]));
     for (const row of preview.rows) {
       const stored = byNumber.get(row.chapterNumber)!;
@@ -821,7 +827,7 @@ describe("R4/R1R1: stored chapter content is the EXACT source slice", () => {
     const plan = splitPackageContent({ episodeNumber: "1 - 3", content });
     expect(plan.ok).toBe(true);
     const preview = await previewPackageSplit({ packageEpisodeId: packageId, pricing: { chapterPrice: "5" } });
-    await applyPackageSplit({ packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } });
+    await applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } });
 
     const stored = (await chapterRows(novelId)).sort((a, b) => Number(a.episodeNumber) - Number(b.episodeNumber));
     // DB round-trip: preamble + stored rows == the original package content.
@@ -846,7 +852,7 @@ describe("R4/R1R1: stored chapter content is the EXACT source slice", () => {
     const content = "\ufeffบทที่ 1\r\n\r\n\u00a0\r\nตัวอักษรไทย ก้ำกึ่ง ๆ 🚀\r\n\r\nบทที่ 2\r\n\r\nจบ 👩‍👩‍👧\r\n\r\n";
     const packageId = await createEpisode({ novelId, episodeNumber: "1 - 2", content, saleMode: "package" });
     const preview = await previewPackageSplit({ packageEpisodeId: packageId, pricing: { chapterPrice: "5" } });
-    await applyPackageSplit({ packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } });
+    await applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing: { chapterPrice: "5" } });
     const stored = (await chapterRows(novelId)).sort((a, b) => Number(a.episodeNumber) - Number(b.episodeNumber));
     expect(String(stored[0].content)).toBe("\ufeffบทที่ 1\r\n\r\n\u00a0\r\nตัวอักษรไทย ก้ำกึ่ง ๆ 🚀\r\n\r\n");
     expect(String(stored[1].content)).toBe("บทที่ 2\r\n\r\nจบ 👩‍👩‍👧\r\n\r\n");
@@ -866,7 +872,7 @@ describe("R4/R1R1: stored chapter content is the EXACT source slice", () => {
     expect(preview.issues.map((i) => i.code)).toContain("EXISTING_CHAPTER_CONFLICT");
     expect(preview.applicable).toBe(false);
     await expect(
-      applyPackageSplit({ packageEpisodeId: packageId, planHash: "0".repeat(64), pricing: { chapterPrice: "5" } })
+      applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: "0".repeat(64), pricing: { chapterPrice: "5" } })
     ).rejects.toMatchObject({ code: "PLAN_NOT_APPLICABLE" });
     const [storedRow] = await testDb.select().from(episodesTable).where(eq(episodesTable.id, trimmedId));
     expect(String(storedRow.content)).toBe(trimmed); // untouched, buyers' rows never rewritten
@@ -879,7 +885,7 @@ describe("R5: P3 upgrade credit and the upgrade entry point use PAID purchases o
     const { novelId, packageId } = await createPackageWorld();
     const pricing = { chapterPrice: "5", overrides: { "1": "0" } };
     const preview = await previewPackageSplit({ packageEpisodeId: packageId, pricing, publish: true });
-    const result = await applyPackageSplit({ packageEpisodeId: packageId, planHash: preview.planHash!, pricing, publish: true });
+    const result = await applyPackageSplit({ actorAdminId: adminActorId, packageEpisodeId: packageId, planHash: preview.planHash!, pricing, publish: true });
     const [ch1, ch2, ch3] = result.createdEpisodeIds; // ch1 free
     const reader = await createTestUser();
     await setWallet(reader.id, "50.00");

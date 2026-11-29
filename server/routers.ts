@@ -18,6 +18,7 @@ import { sdk } from "./_core/sdk";
 import * as sessionRegistryModule from "./services/sessionRegistry";
 import * as packageUpgradeService from "./services/packageUpgradeService";
 import * as packageChapterSplitService from "./services/packageChapterSplit.service";
+import * as packageChapterPublishService from "./services/packageChapterPublish.service";
 import * as packageChapterSplitImport from "./services/packageChapterSplitImport";
 import {
   ALREADY_OWNED_VIA_PACKAGE_MESSAGE,
@@ -52,13 +53,32 @@ const packageSplitInputSchema = z.object({
   publish: z.boolean().default(false),
 });
 
+// R4: require explicit prices, distinct IDs and always-draft batch writes.
+const migrationPriceSchema = z.object({
+  chapterPrice: z.string().regex(/^\d{1,8}(?:\.\d{1,2})?$/),
+  overrides: z.record(z.string(), z.string().regex(/^\d{1,8}(?:\.\d{1,2})?$/)).optional(),
+});
+const migrationIdsSchema = z.array(z.number().int().positive()).min(1).max(10)
+  .refine((ids) => new Set(ids).size === ids.length, "DUPLICATE_PACKAGE_IDS");
+
 function mapPackageSplitError(error: unknown): TRPCError {
   if (error instanceof packageChapterSplitService.PackageSplitError) {
     switch (error.code) {
       case "PACKAGE_NOT_FOUND":
         return new TRPCError({ code: "NOT_FOUND", message: error.code });
       case "STALE_PLAN":
+      case "PUBLISH_COUNT_MISMATCH":
+      case "PUBLISH_STALE_PLAN":
         return new TRPCError({ code: "CONFLICT", message: error.code });
+      case "PUBLISH_MAPPING_INTEGRITY":
+        return new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: error.code,
+          cause: { detail: error.detail },
+        });
+      case "ACTOR_NOT_ADMIN":
+      case "PUBLISH_NOT_ADMIN":
+        return new TRPCError({ code: "FORBIDDEN", message: error.code });
       case "PLAN_NOT_APPLICABLE":
         return new TRPCError({
           code: "PRECONDITION_FAILED",
@@ -2510,6 +2530,88 @@ export const appRouter = router({
           return packageChapterSplitService.scanLegacyPackages({ novelId: input?.novelId });
         }),
 
+      // R4 Legacy Package Migration: admin-only, bounded keyset scan.
+      packageSplitScanPage: adminProcedure
+        .input(z.object({
+          novelId: z.number().int().positive().optional(),
+          cursor: z.number().int().nonnegative().optional(),
+          limit: z.number().int().min(1).max(50).default(20),
+          status: z.enum(["all", "splittable", "already_split", "needs_attention", "conflict", "source_required", "no_content"]).default("all"),
+          attentionOnly: z.boolean().default(false),
+        }))
+        .query(({ input }) => packageChapterSplitService.scanLegacyPackagesPage(input)),
+
+      packageSplitBatchPreview: adminProcedure
+        .input(z.object({
+          packageEpisodeIds: migrationIdsSchema,
+          pricing: migrationPriceSchema,
+          // IPE-138-FOLLOWUP-01: Draft is the default; publish=true is bound
+          // into every planHash (previewHash) so Apply must repeat the same
+          // choice or be refused with STALE_PLAN.
+          publish: z.boolean().default(false),
+        }))
+        .mutation(({ input }) => packageChapterSplitService.previewLegacyPackageBatch(input)),
+
+      packageSplitBatchApply: adminProcedure
+        .input(z.object({
+          items: z.array(z.object({
+            packageEpisodeId: z.number().int().positive(),
+            planHash: z.string().regex(/^[0-9a-f]{64}$/),
+          })).min(1).max(10).refine(
+            (items) => new Set(items.map((item) => item.packageEpisodeId)).size === items.length,
+            "DUPLICATE_PACKAGE_IDS"
+          ),
+          pricing: migrationPriceSchema,
+          publish: z.boolean().default(false),
+          confirmation: z.literal("MIGRATE_PACKAGES"),
+        }))
+        // IPE-139-R04 (F05B): the actor is derived from the authenticated
+        // session AFTER validation - zod strips any client-supplied
+        // actorAdminId, so it can never be spoofed through the input. The
+        // service re-verifies the CURRENT admin role inside each package's
+        // transaction (including the publish=true variant).
+        .mutation(({ input, ctx }) =>
+          packageChapterSplitService.applyLegacyPackageBatch({ ...input, actorAdminId: ctx.user.id })
+        ),
+
+      // IPE-138-FOLLOWUP-01 / IPE-139-R02: read-only counts + deterministic
+      // publish planHash behind the "publish all chapters of this
+      // already-split package" confirmation dialog. Declared as a mutation
+      // so the UI can fetch it on demand (button click) without a
+      // query-key lifecycle; it never writes.
+      packageSplitPublishPreview: adminProcedure
+        .input(z.object({ packageEpisodeId: z.number().int().positive() }))
+        .mutation(({ input }) => packageChapterPublishService.previewPackageSplitPublish(input)),
+
+      // IPE-138-FOLLOWUP-01 / IPE-139-R02: publish every
+      // packageChapterMappings chapter of one already-split package
+      // (single transaction, UPDATE-only, idempotent). The preview's
+      // planHash binds the exact mapping IDs, chapter states and count, so
+      // a stale dialog OR a same-count mapping replacement is refused with
+      // PUBLISH_STALE_PLAN; mapping-integrity violations (novelId mismatch
+      // / package-mode target) are refused ALL-OR-NOTHING.
+      packageSplitPublishChapters: adminProcedure
+        .input(z.object({
+          packageEpisodeId: z.number().int().positive(),
+          planHash: z.string().regex(/^[0-9a-f]{64}$/),
+          confirmation: z.literal("PUBLISH_PACKAGE_CHAPTERS"),
+        }))
+        .mutation(async ({ input, ctx }) => {
+          const { confirmation: _confirmation, ...rest } = input;
+          try {
+            return await packageChapterPublishService.publishPackageSplitChapters({
+              ...rest,
+              // IPE-139-R04 (F05A): always the session's user id - never
+              // optional, never client-supplied. The service validates it
+              // fail-closed and re-decides the CURRENT admin role on the
+              // locked users row inside the transaction.
+              actorAdminId: ctx.user.id,
+            });
+          } catch (error) {
+            throw mapPackageSplitError(error);
+          }
+        }),
+
       packageSplitPreview: adminProcedure
         .input(packageSplitInputSchema)
         .query(async ({ input }) => {
@@ -2522,9 +2624,11 @@ export const appRouter = router({
 
       packageSplitApply: adminProcedure
         .input(packageSplitInputSchema.extend({ planHash: z.string().regex(/^[0-9a-f]{64}$/) }))
-        .mutation(async ({ input }) => {
+        .mutation(async ({ input, ctx }) => {
           try {
-            return await packageChapterSplitService.applyPackageSplit(input);
+            // IPE-139-R04: same in-transaction admin re-verification as the
+            // batch path (both open their transaction in applyPackageSplit).
+            return await packageChapterSplitService.applyPackageSplit({ ...input, actorAdminId: ctx.user.id });
           } catch (error) {
             throw mapPackageSplitError(error);
           }
