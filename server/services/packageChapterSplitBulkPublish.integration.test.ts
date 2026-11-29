@@ -1,8 +1,11 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq, inArray } from "drizzle-orm";
+import mysql from "mysql2/promise";
+import { appRouter } from "../routers";
+import type { TrpcContext } from "../_core/context";
 import { getTestDb, requireTestDb } from "../test-helpers/testDb";
-import { uniqueTestTag } from "../test-helpers/fixtures";
-import { episodes as episodesTable, novels as novelsTable, packageChapterMappings } from "../../drizzle/schema";
+import { createTestUser, uniqueTestTag } from "../test-helpers/fixtures";
+import { episodes as episodesTable, novels as novelsTable, packageChapterMappings, users as usersTable } from "../../drizzle/schema";
 import {
   applyLegacyPackageBatch,
   previewLegacyPackageBatch,
@@ -11,47 +14,54 @@ import {
   previewPackageSplitPublish,
   publishPackageSplitChapters,
 } from "./packageChapterPublish.service";
-import { PackageSplitError } from "./packageChapterSplit.service";
 
 /**
- * IPE-138-FOLLOWUP-01 / IPE-139-R02 — bulk chapter publishing qualification
- * on the disposable ipenovel_test database (runs on BOTH MySQL 8 and MariaDB
- * 11.4):
- *  - the publish choice flows through Batch Preview + Batch Apply and is
- *    bound into planHash (cross-choice apply = STALE_PLAN),
- *  - publishPackageSplitChapters publishes EXACTLY the mapped chapters of
- *    the selected package, is UPDATE-only/idempotent, reports
- *    published/skipped/errors counts, honours the deterministic publish
- *    planHash (mapping IDs + chapter states + count — a same-count mapping
- *    replacement changes it), and handles 100-chapter packages in one
- *    transaction,
- *  - mapping integrity is ALL-OR-NOTHING: a mapping whose novelId doesn't
- *    match the package, or whose target is a package row, refuses the whole
- *    operation without publishing anything,
- *  - already-published chapters keep their original publishedAt,
- *  - the original package row, prices, content and buyer rows are never
- *    touched (entitlements preserved; publishing charges nobody).
+ * IPE-138-FOLLOWUP-01 / IPE-139-R02 / R03 / R04 — bulk chapter publishing
+ * qualification on the disposable ipenovel_test database (MySQL 8 AND
+ * MariaDB 11.4).
+ *
+ * IPE-139-R04 (F05A/F05B): every apply/publish path below runs as a REAL
+ * admin row (`adminId`, created in beforeAll). The actor is REQUIRED and
+ * validated fail-closed, and its CURRENT role is re-decided inside each
+ * write transaction on the locked users row, on the Catalog Write Safety
+ * lock order (actor -> novel -> package -> mappings -> chapters).
+ *
+ * Concurrency tests use two REAL database connections and an observable
+ * barrier - never a stale-plan substitute. The handshake that proves the
+ * in-flight transaction holds the actor lock is a `FOR UPDATE NOWAIT` probe
+ * on the admin's users row from a third connection: it is refused (3572 on
+ * MySQL, 1205 on MariaDB) exactly while another transaction owns that row.
  */
 
 let testDb: ReturnType<typeof getTestDb>;
+let adminId = 0;
+const openConnections: mysql.Connection[] = [];
 
 beforeAll(async () => {
   await requireTestDb();
   testDb = getTestDb();
+  adminId = (await createTestUser({ role: "admin" })).id;
+});
+
+afterAll(async () => {
+  for (const connection of openConnections) {
+    await connection.end().catch(() => undefined);
+  }
 });
 
 function packContent(numbers: number[]): string {
   return numbers.map((n) => `บทที่ ${n} ชื่อบท ${n}\n\nเนื้อเรียงบทที่ ${n} บรรทัดหนึ่ง\nบรรทัดสอง ${n}\n\n`).join("");
 }
 
-async function createNovel(): Promise<number> {
-  const tag = uniqueTestTag("r02pub");
+async function createNovel(input: { authorUserId?: number } = {}): Promise<number> {
+  const tag = uniqueTestTag("r04pub");
   const result = await testDb.insert(novelsTable).values({
-    title: `R02 Publish Novel ${tag}`,
-    slug: `r02-publish-novel-${tag}`,
+    title: `R04 Publish Novel ${tag}`,
+    slug: `r04-publish-novel-${tag}`,
     author: "Bulk Publish Hardening Test",
     publicationStatus: "published",
     storyStatus: "ongoing",
+    ...(input.authorUserId === undefined ? {} : { authorUserId: input.authorUserId }),
   });
   return (result as unknown as [{ insertId: number }])[0].insertId;
 }
@@ -107,13 +117,82 @@ async function publishedCount(ids: number[]): Promise<number> {
   return rows.filter((r) => r.isPublished).length;
 }
 
-async function splitPackage(packageEpisodeId: number): Promise<void> {
+async function roleOf(userId: number): Promise<string> {
+  const rows = await testDb.select({ role: usersTable.role }).from(usersTable).where(eq(usersTable.id, userId)).limit(1);
+  return String(rows[0]?.role ?? "<missing>");
+}
+
+async function splitPackage(packageEpisodeId: number, actor = adminId): Promise<void> {
   const preview = await previewLegacyPackageBatch({ packageEpisodeIds: [packageEpisodeId], pricing: PRICING });
   const applied = await applyLegacyPackageBatch({
     items: [{ packageEpisodeId, planHash: preview.results[0].planHash! }],
     pricing: PRICING,
+    actorAdminId: actor,
   });
   if (applied.migrated !== 1) throw new Error(`split failed: ${applied.results[0]?.errorCode}`);
+}
+
+async function openConnection(): Promise<mysql.Connection> {
+  const connection = await mysql.createConnection(process.env.TEST_DATABASE_URL!);
+  openConnections.push(connection);
+  return connection;
+}
+
+const LOCK_REFUSED_CODES = ["ER_LOCK_NOWAIT", "ER_LOCK_WAIT_TIMEOUT"]; // MySQL 3572 / MariaDB 1205
+function isLockRefused(error: unknown): boolean {
+  let current: any = error;
+  for (let depth = 0; current != null && depth < 3; depth += 1) {
+    if (LOCK_REFUSED_CODES.includes(String((current as { code?: string })?.code))) return true;
+    current = (current as { cause?: unknown })?.cause;
+  }
+  return false;
+}
+
+/**
+ * Observable barrier: resolves true as soon as a `FOR UPDATE NOWAIT` probe on
+ * the admin's users row is REFUSED - i.e. the in-flight transaction has
+ * reached (and owns, or is first in line for) the ACTOR lock, which is the
+ * first lock of the Catalog Write Safety order. NOWAIT never waits, so the
+ * probe itself can never block behind the transaction under test.
+ */
+async function waitUntilActorRowIsLocked(probe: mysql.Connection, userId: number, timeoutMs = 5_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    let refused = false;
+    try {
+      await probe.execute("SELECT id FROM users WHERE id = ? FOR UPDATE NOWAIT", [userId]);
+    } catch (error) {
+      if (!isLockRefused(error)) throw error;
+      refused = true;
+    } finally {
+      // Release the probe's own lock (success) or clear the refused
+      // statement's transaction state (MariaDB 1205) before probing again.
+      await probe.commit().catch(() => undefined);
+    }
+    if (refused) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return false;
+}
+
+/** Real tRPC caller with a session that CLAIMS `role` for `id`. */
+function callerFor(user: { id: number; role: "user" | "author" | "admin" }) {
+  const ctx = {
+    user: {
+      id: user.id,
+      role: user.role,
+      openId: `r04-session-${user.id}`,
+      name: "R04 Session",
+      email: `r04-session-${user.id}@example.test`,
+      loginMethod: "test",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      lastSignedIn: new Date(),
+    },
+    req: { protocol: "https", headers: {} },
+    res: {},
+  } as unknown as TrpcContext;
+  return appRouter.createCaller(ctx);
 }
 
 describe("IPE-138-FOLLOWUP-01 batch publish choice (planHash-bound)", () => {
@@ -134,6 +213,7 @@ describe("IPE-138-FOLLOWUP-01 batch publish choice (planHash-bound)", () => {
       items: [{ packageEpisodeId, planHash }],
       pricing: PRICING,
       publish: true,
+      actorAdminId: adminId,
     });
     expect(applied.migrated).toBe(1);
     expect(applied.results[0].createdCount).toBe(3);
@@ -158,6 +238,7 @@ describe("IPE-138-FOLLOWUP-01 batch publish choice (planHash-bound)", () => {
       items: [{ packageEpisodeId, planHash: draftPreview.results[0].planHash! }],
       pricing: PRICING,
       publish: true,
+      actorAdminId: adminId,
     });
     expect(crossed.migrated).toBe(0);
     expect(crossed.failed).toBe(1);
@@ -167,6 +248,7 @@ describe("IPE-138-FOLLOWUP-01 batch publish choice (planHash-bound)", () => {
     const crossedBack = await applyLegacyPackageBatch({
       items: [{ packageEpisodeId, planHash: publishPreview.results[0].planHash! }],
       pricing: PRICING,
+      actorAdminId: adminId,
     });
     expect(crossedBack.results[0].errorCode).toBe("STALE_PLAN");
 
@@ -182,6 +264,7 @@ describe("IPE-138-FOLLOWUP-01 batch publish choice (planHash-bound)", () => {
     const applied = await applyLegacyPackageBatch({
       items: [{ packageEpisodeId, planHash: preview.results[0].planHash! }],
       pricing: PRICING,
+      actorAdminId: adminId,
     });
     expect(applied.migrated).toBe(1);
 
@@ -211,7 +294,7 @@ describe("IPE-139-R02 publishPackageSplitChapters (planHash + mapping integrity)
     expect(counts.integrityErrors).toHaveLength(0);
     expect(counts.planHash).toMatch(/^[0-9a-f]{64}$/);
 
-    const result = await publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash });
+    const result = await publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: adminId });
     expect(result.published).toBe(5);
     expect(result.skipped).toBe(0);
     expect(result.errors).toHaveLength(0);
@@ -223,7 +306,7 @@ describe("IPE-139-R02 publishPackageSplitChapters (planHash + mapping integrity)
 
     // Idempotent re-run: everything reports as skipped, nothing changes.
     const rerunCounts = await previewPackageSplitPublish({ packageEpisodeId });
-    const rerun = await publishPackageSplitChapters({ packageEpisodeId, planHash: rerunCounts.planHash });
+    const rerun = await publishPackageSplitChapters({ packageEpisodeId, planHash: rerunCounts.planHash, actorAdminId: adminId });
     expect(rerun.published).toBe(0);
     expect(rerun.skipped).toBe(5);
     expect(rerun.errors).toHaveLength(0);
@@ -241,14 +324,14 @@ describe("IPE-139-R02 publishPackageSplitChapters (planHash + mapping integrity)
     await splitPackage(packageEpisodeId);
 
     const first = await previewPackageSplitPublish({ packageEpisodeId });
-    await publishPackageSplitChapters({ packageEpisodeId, planHash: first.planHash });
+    await publishPackageSplitChapters({ packageEpisodeId, planHash: first.planHash, actorAdminId: adminId });
     const ids = await mappedIds(packageEpisodeId);
     const afterFirst = await testDb.select().from(episodesTable).where(inArray(episodesTable.id, ids));
     const stamps = new Map(afterFirst.map((r) => [r.id, r.publishedAt?.getTime() ?? null]));
 
     await new Promise((resolve) => setTimeout(resolve, 1100)); // cross a second boundary
     const second = await previewPackageSplitPublish({ packageEpisodeId });
-    await publishPackageSplitChapters({ packageEpisodeId, planHash: second.planHash });
+    await publishPackageSplitChapters({ packageEpisodeId, planHash: second.planHash, actorAdminId: adminId });
 
     const afterSecond = await testDb.select().from(episodesTable).where(inArray(episodesTable.id, ids));
     for (const row of afterSecond) {
@@ -260,13 +343,13 @@ describe("IPE-139-R02 publishPackageSplitChapters (planHash + mapping integrity)
     const novelId = await createNovel();
     const packageEpisodeId = await createPackage(novelId, [1, 2]);
     await splitPackage(packageEpisodeId);
+    const ids = await mappedIds(packageEpisodeId);
 
     const counts = await previewPackageSplitPublish({ packageEpisodeId });
     // Simulate a concurrent change: publish one chapter out-of-band.
-    const ids = await mappedIds(packageEpisodeId);
     await testDb.update(episodesTable).set({ isPublished: true, publishedAt: new Date() }).where(eq(episodesTable.id, ids[0]));
 
-    await expect(publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash })).rejects.toMatchObject({
+    await expect(publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: adminId })).rejects.toMatchObject({
       code: "PUBLISH_STALE_PLAN",
     });
     // The other chapters were NOT published by the refused call.
@@ -295,7 +378,7 @@ describe("IPE-139-R02 publishPackageSplitChapters (planHash + mapping integrity)
     const after = await previewPackageSplitPublish({ packageEpisodeId });
     expect(after.mappedCount).toBe(before.mappedCount); // same count...
     expect(after.planHash).not.toBe(before.planHash); // ...but a different plan
-    await expect(publishPackageSplitChapters({ packageEpisodeId, planHash: before.planHash })).rejects.toMatchObject({
+    await expect(publishPackageSplitChapters({ packageEpisodeId, planHash: before.planHash, actorAdminId: adminId })).rejects.toMatchObject({
       code: "PUBLISH_STALE_PLAN",
     });
   });
@@ -320,7 +403,7 @@ describe("IPE-139-R02 publishPackageSplitChapters (planHash + mapping integrity)
     const counts = await previewPackageSplitPublish({ packageEpisodeId });
     expect(counts.integrityErrors.some((e) => e.startsWith("MAPPING_NOVEL_MISMATCH:"))).toBe(true);
 
-    await expect(publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash })).rejects.toMatchObject({
+    await expect(publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: adminId })).rejects.toMatchObject({
       code: "PUBLISH_MAPPING_INTEGRITY",
     });
     // Nothing was published — not even the chapters of novel A.
@@ -349,7 +432,7 @@ describe("IPE-139-R02 publishPackageSplitChapters (planHash + mapping integrity)
     const counts = await previewPackageSplitPublish({ packageEpisodeId });
     expect(counts.integrityErrors.some((e) => e.startsWith("CHAPTER_IS_PACKAGE:"))).toBe(true);
 
-    await expect(publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash })).rejects.toMatchObject({
+    await expect(publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: adminId })).rejects.toMatchObject({
       code: "PUBLISH_MAPPING_INTEGRITY",
     });
     // Nothing was published — not the chapters, and not the other package.
@@ -372,7 +455,7 @@ describe("IPE-139-R02 publishPackageSplitChapters (planHash + mapping integrity)
     expect(counts.missingEpisodeCount).toBe(1);
 
     // Missing targets are integrity violations: refuse all-or-nothing.
-    await expect(publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash })).rejects.toMatchObject({
+    await expect(publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: adminId })).rejects.toMatchObject({
       code: "PUBLISH_MAPPING_INTEGRITY",
     });
   });
@@ -384,13 +467,13 @@ describe("IPE-139-R02 publishPackageSplitChapters (planHash + mapping integrity)
     await splitPackage(packageEpisodeId);
 
     const counts = await previewPackageSplitPublish({ packageEpisodeId });
-    const result = await publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash });
+    const result = await publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: adminId });
     expect(result.mappedCount).toBe(100);
     expect(result.published).toBe(100);
     expect(result.skipped).toBe(0);
 
     const rerunCounts = await previewPackageSplitPublish({ packageEpisodeId });
-    const rerun = await publishPackageSplitChapters({ packageEpisodeId, planHash: rerunCounts.planHash });
+    const rerun = await publishPackageSplitChapters({ packageEpisodeId, planHash: rerunCounts.planHash, actorAdminId: adminId });
     expect(rerun.published).toBe(0);
     expect(rerun.skipped).toBe(100);
   });
@@ -401,7 +484,7 @@ describe("IPE-139-R02 publishPackageSplitChapters (planHash + mapping integrity)
     const before = (await testDb.select().from(episodesTable).where(eq(episodesTable.id, packageEpisodeId)))[0];
     await splitPackage(packageEpisodeId);
     const counts = await previewPackageSplitPublish({ packageEpisodeId });
-    await publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash });
+    await publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: adminId });
 
     const after = (await testDb.select().from(episodesTable).where(eq(episodesTable.id, packageEpisodeId)))[0];
     expect(after.price).toBe(before.price);
@@ -420,139 +503,348 @@ describe("IPE-139-R02 publishPackageSplitChapters (planHash + mapping integrity)
   });
 
   it("unknown package id is refused with PACKAGE_NOT_FOUND", async () => {
-    await expect(publishPackageSplitChapters({ packageEpisodeId: 999999999, planHash: "0".repeat(64) })).rejects.toBeInstanceOf(PackageSplitError);
+    await expect(
+      publishPackageSplitChapters({ packageEpisodeId: 999999999, planHash: "0".repeat(64), actorAdminId: adminId })
+    ).rejects.toMatchObject({ code: "PACKAGE_NOT_FOUND" });
   });
 });
 
-describe("IPE-139-R03 F04/F05 — concurrent write safety + catalog authorization", () => {
-  it("F04: a real concurrent transaction barrier — one connection holds the package FOR UPDATE, the publish on another connection blocks then succeeds after the holder commits", async () => {
+describe("IPE-139-R03 F04 — episode locking (two real connections + observable barrier)", () => {
+  it("one connection holds the package FOR UPDATE: the publish on another connection BLOCKS, then succeeds after the holder commits", async () => {
     const novelId = await createNovel();
     const packageEpisodeId = await createPackage(novelId, [1, 2, 3]);
     await splitPackage(packageEpisodeId);
     const ids = await mappedIds(packageEpisodeId);
-
     const counts = await previewPackageSplitPublish({ packageEpisodeId });
 
-    // Connection A: hold the package row FOR UPDATE inside an open tx.
-    const mysql = await import("mysql2/promise");
-    const url = process.env.TEST_DATABASE_URL!;
-    const connA = await mysql.createConnection(url);
-    let releaseHolder!: () => void;
-    let heldError: unknown = null;
-    const holder = (async () => {
-      try {
-        await connA.beginTransaction();
-        await connA.execute("SELECT id FROM episodes WHERE id = ? FOR UPDATE", [packageEpisodeId]);
-        await new Promise<void>((resolve) => { releaseHolder = resolve; });
-        await connA.commit();
-      } catch (error) {
-        heldError = error;
-        try { await connA.rollback(); } catch { /* already rolled back */ }
-      }
-    })();
+    // Connection A: hold the package row FOR UPDATE inside an open tx. It is
+    // the THIRD lock of the order (actor -> novel -> package), so the publish
+    // has already taken its actor and novel locks when it gets here.
+    const holder = await openConnection();
+    try {
+      await holder.beginTransaction();
+      await holder.execute("SELECT id FROM episodes WHERE id = ? FOR UPDATE", [packageEpisodeId]);
 
-    // Give the holder time to acquire the lock.
-    await new Promise((resolve) => setTimeout(resolve, 200));
+      let publishSettled = false;
+      const publishPromise = publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: adminId })
+        .finally(() => { publishSettled = true; });
 
-    // Connection B (the testDb pool): start the publish — it must BLOCK on
-    // the package FOR UPDATE.
-    let publishSettled = false;
-    const publishPromise = publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash })
-      .finally(() => { publishSettled = true; });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(publishSettled, "publish must BLOCK while another transaction owns the package row").toBe(false);
 
-    // After a real wait, the publish must still be pending.
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    expect(publishSettled, "publish must BLOCK while the holder owns the package lock").toBe(false);
-
-    // Release the holder; the publish proceeds and succeeds.
-    releaseHolder();
-    await holder;
-    const result = await publishPromise;
-    expect(heldError).toBeNull();
-    expect(result.published).toBe(3);
-    expect(result.skipped).toBe(0);
-    expect(await publishedCount(ids)).toBe(3);
-    await connA.end();
+      await holder.commit(); // release the package row
+      const result = await publishPromise;
+      expect(result.published).toBe(3);
+      expect(result.skipped).toBe(0);
+      expect(await publishedCount(ids)).toBe(3);
+    } finally {
+      await holder.rollback().catch(() => undefined);
+      await holder.end().catch(() => undefined);
+    }
   }, 15_000);
 
-  it("F04: a concurrent out-of-band publish between our preview and our apply is caught by the episode-row locks (the planHash reflects LOCKED state)", async () => {
+  it("a concurrent out-of-band change of a chapter is caught by the episode-row locks (planHash reflects LOCKED state)", async () => {
     const novelId = await createNovel();
     const packageEpisodeId = await createPackage(novelId, [1, 2, 3]);
     await splitPackage(packageEpisodeId);
     const ids = await mappedIds(packageEpisodeId);
-
     const counts = await previewPackageSplitPublish({ packageEpisodeId });
 
-    // Connection A: hold the FIRST EPISODE row FOR UPDATE and publish it.
-    const mysql = await import("mysql2/promise");
-    const url = process.env.TEST_DATABASE_URL!;
-    const connA = await mysql.createConnection(url);
-    await connA.beginTransaction();
-    await connA.execute("UPDATE episodes SET isPublished = 1, publishedAt = NOW() WHERE id = ?", [ids[0]]);
+    // Connection A holds + updates ONE chapter row (not yet committed).
+    const writer = await openConnection();
+    try {
+      await writer.beginTransaction();
+      await writer.execute("UPDATE episodes SET isPublished = 1, publishedAt = NOW() WHERE id = ?", [ids[0]]);
 
-    // Connection B: our publish must see the LOCKED (updated) state —
-    // the planHash differs because chapter[0] is now isPublished=true.
-    // NOTE: the package row is NOT held by A, so our tx acquires it;
-    // it then blocks on the episode row FOR UPDATE until A commits.
-    let publishSettled = false;
-    const publishPromise = publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash })
-      .then(
-        () => { publishSettled = true; return "resolved"; },
-        (error: unknown) => { publishSettled = true; return error; },
-      );
+      let publishSettled = false;
+      const publishPromise = publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: adminId })
+        .then(
+          () => { publishSettled = true; return "resolved"; },
+          (error: unknown) => { publishSettled = true; return error; },
+        );
 
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    expect(publishSettled).toBe(false); // still blocked on the episode row
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(publishSettled, "publish must BLOCK on the locked chapter row").toBe(false);
 
-    await connA.commit();
-    await connA.end();
-    const outcome = await publishPromise;
-    // After A commits, our planHash check sees the updated state → STALE.
-    expect(outcome).toMatchObject({ code: "PUBLISH_STALE_PLAN" });
-    // Chapter[0] was published by A; the other two were NOT published by B.
-    expect(await publishedCount(ids)).toBe(1);
+      await writer.commit();
+      const outcome = await publishPromise;
+      // After A commits, the planHash check sees the committed state -> STALE.
+      expect(outcome).toMatchObject({ code: "PUBLISH_STALE_PLAN" });
+      // Chapter[0] was published by A; the other two were NOT published by B.
+      expect(await publishedCount(ids)).toBe(1);
+    } finally {
+      await writer.rollback().catch(() => undefined);
+      await writer.end().catch(() => undefined);
+    }
   }, 15_000);
+});
 
-  it("F05: an actor whose role is downgraded to non-admin between the tRPC gate and the transaction is refused", async () => {
+describe("IPE-139-R04 F05A/F05B — fail-closed authorization", () => {
+  type PublishInput = Parameters<typeof publishPackageSplitChapters>[0];
+  /** A payload value no real admin row has - used to prove the router ignores it. */
+  const bogusActorId = -1;
+
+  async function preparedPackage(): Promise<{ packageEpisodeId: number; ids: number[]; planHash: string }> {
     const novelId = await createNovel();
     const packageEpisodeId = await createPackage(novelId, [1, 2]);
     await splitPackage(packageEpisodeId);
-    const ids = await mappedIds(packageEpisodeId);
-
-    // Create a user row and downgrade it to non-admin before the call.
-    const usersTable = (await import("../../drizzle/schema")).users;
-    const tag = uniqueTestTag("r03auth");
-    const inserted = await testDb.insert(usersTable).values({
-      openId: `r03-${tag}`, name: `R03 Auth ${tag}`, email: `r03-${tag}@example.invalid`,
-      role: "user", createdAt: new Date(), updatedAt: new Date(),
-    });
-    const found = await testDb.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.openId, `r03-${tag}`)).limit(1);
-    const nonAdminId = Number(found[0].id);
-    void inserted;
-
     const counts = await previewPackageSplitPublish({ packageEpisodeId });
-    await expect(
-      publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: nonAdminId })
-    ).rejects.toMatchObject({ code: "PUBLISH_NOT_ADMIN" });
-    expect(await publishedCount(ids)).toBe(0); // nothing was published
+    return { packageEpisodeId, ids: await mappedIds(packageEpisodeId), planHash: counts.planHash };
+  }
+
+  it("MISSING ACTOR: an absent actorAdminId (type bypassed) is refused before anything is written", async () => {
+    const { packageEpisodeId, ids, planHash } = await preparedPackage();
+    for (const missing of [undefined, null]) {
+      const input = { packageEpisodeId, planHash, actorAdminId: missing } as unknown as PublishInput;
+      await expect(publishPackageSplitChapters(input)).rejects.toMatchObject({ code: "PUBLISH_NOT_ADMIN" });
+    }
+    expect(await publishedCount(ids)).toBe(0);
   });
 
-  it("F05: a valid admin actor passes the in-transaction role check", async () => {
-    const novelId = await createNovel();
+  it("INVALID ACTOR: an actor id that is not a positive safe integer is refused", async () => {
+    const { packageEpisodeId, ids, planHash } = await preparedPackage();
+    for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "7", {}]) {
+      const input = { packageEpisodeId, planHash, actorAdminId: invalid } as unknown as PublishInput;
+      await expect(publishPackageSplitChapters(input), `actor=${String(invalid)}`).rejects.toMatchObject({ code: "PUBLISH_NOT_ADMIN" });
+    }
+    expect(await publishedCount(ids)).toBe(0);
+  });
+
+  it("INVALID ACTOR: an actor id with no users row is refused", async () => {
+    const { packageEpisodeId, ids, planHash } = await preparedPackage();
+    await expect(publishPackageSplitChapters({ packageEpisodeId, planHash, actorAdminId: 2147483000 })).rejects.toMatchObject({
+      code: "PUBLISH_NOT_ADMIN",
+    });
+    expect(await publishedCount(ids)).toBe(0);
+  });
+
+  it("a signed-in non-admin (role user) is refused although the code path is reached", async () => {
+    const { packageEpisodeId, ids, planHash } = await preparedPackage();
+    const nonAdmin = await createTestUser({ role: "user" });
+    await expect(publishPackageSplitChapters({ packageEpisodeId, planHash, actorAdminId: nonAdmin.id })).rejects.toMatchObject({
+      code: "PUBLISH_NOT_ADMIN",
+    });
+    expect(await publishedCount(ids)).toBe(0);
+  });
+
+  it("admin-ONLY: the novel's own AUTHOR is refused too (catalog write access is not enough)", async () => {
+    const author = await createTestUser({ role: "author" });
+    const novelId = await createNovel({ authorUserId: author.id });
     const packageEpisodeId = await createPackage(novelId, [1, 2]);
     await splitPackage(packageEpisodeId);
-
-    const usersTable = (await import("../../drizzle/schema")).users;
-    const tag = uniqueTestTag("r03adm");
-    await testDb.insert(usersTable).values({
-      openId: `r03a-${tag}`, name: `R03 Admin ${tag}`, email: `r03a-${tag}@example.invalid`,
-      role: "admin", createdAt: new Date(), updatedAt: new Date(),
-    });
-    const found = await testDb.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.openId, `r03a-${tag}`)).limit(1);
-    const adminId = Number(found[0].id);
-
     const counts = await previewPackageSplitPublish({ packageEpisodeId });
-    const result = await publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: adminId });
+
+    await expect(publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: author.id })).rejects.toMatchObject({
+      code: "PUBLISH_NOT_ADMIN",
+    });
+    expect(await publishedCount(await mappedIds(packageEpisodeId))).toBe(0);
+  });
+
+  it("ROLE DOWNGRADE before the transaction: an admin whose role changed is refused and nothing is written", async () => {
+    const actor = await createTestUser({ role: "admin" });
+    const novelId = await createNovel();
+    const packageEpisodeId = await createPackage(novelId, [1, 2]);
+    await splitPackage(packageEpisodeId, actor.id);
+    const counts = await previewPackageSplitPublish({ packageEpisodeId });
+
+    // The downgrade commits BEFORE the publish transaction starts.
+    await testDb.update(usersTable).set({ role: "user" }).where(eq(usersTable.id, actor.id));
+    await expect(publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: actor.id })).rejects.toMatchObject({
+      code: "PUBLISH_NOT_ADMIN",
+    });
+    expect(await publishedCount(await mappedIds(packageEpisodeId))).toBe(0);
+  });
+
+  it("ROLE DOWNGRADE DURING the transaction (publish): the downgrade waits for the actor lock; the write that already holds it completes", async () => {
+    const actor = await createTestUser({ role: "admin" });
+    const novelId = await createNovel();
+    const packageEpisodeId = await createPackage(novelId, [1, 2, 3]);
+    await splitPackage(packageEpisodeId, actor.id);
+    const ids = await mappedIds(packageEpisodeId);
+    const counts = await previewPackageSplitPublish({ packageEpisodeId });
+
+    // Connection A holds the PACKAGE row (third lock): the publish transaction
+    // has taken its actor lock and is parked right in front of it.
+    const holder = await openConnection();
+    const probe = await openConnection();
+    const downgrade = await openConnection();
+    let downgradePromise: Promise<unknown> | null = null;
+    try {
+      await holder.beginTransaction();
+      await holder.execute("SELECT id FROM episodes WHERE id = ? FOR UPDATE", [packageEpisodeId]);
+
+      let publishSettled = false;
+      const publishPromise = publishPackageSplitChapters({ packageEpisodeId, planHash: counts.planHash, actorAdminId: actor.id })
+        .finally(() => { publishSettled = true; });
+
+      // Handshake: the publish transaction owns the actor row.
+      expect(await waitUntilActorRowIsLocked(probe, actor.id), "publish transaction must hold the ACTOR lock").toBe(true);
+      expect(publishSettled, "...and be parked on the package row").toBe(false);
+
+      // Connection B: a role downgrade attempted WHILE the transaction runs.
+      let downgradeSettled = false;
+      downgradePromise = downgrade
+        .execute("UPDATE users SET role = ? WHERE id = ?", ["user", actor.id])
+        .finally(() => { downgradeSettled = true; });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(downgradeSettled, "a downgrade attempted DURING the transaction must wait for the actor lock").toBe(false);
+      expect(publishSettled).toBe(false);
+      expect(await roleOf(actor.id)).toBe("admin"); // still an admin: the downgrade has not landed
+
+      // Release the package row: the write completes on the role it was
+      // authorized with, then the downgrade lands.
+      await holder.commit();
+      const result = await publishPromise;
+      expect(result.published).toBe(3);
+      await downgradePromise;
+      downgradePromise = null;
+      expect(await roleOf(actor.id)).toBe("user");
+      expect(await publishedCount(ids)).toBe(3);
+
+      // From here on the same actor is refused.
+      const again = await previewPackageSplitPublish({ packageEpisodeId });
+      await expect(publishPackageSplitChapters({ packageEpisodeId, planHash: again.planHash, actorAdminId: actor.id })).rejects.toMatchObject({
+        code: "PUBLISH_NOT_ADMIN",
+      });
+    } finally {
+      await holder.rollback().catch(() => undefined);
+      if (downgradePromise !== null) await downgradePromise.catch(() => undefined);
+    }
+  }, 15_000);
+
+  it("ROLE DOWNGRADE DURING the transaction (Batch Apply, publish=true): same lock, same outcome", async () => {
+    const actor = await createTestUser({ role: "admin" });
+    const novelId = await createNovel();
+    const packageEpisodeId = await createPackage(novelId, [1, 2]);
+    const preview = await previewLegacyPackageBatch({ packageEpisodeIds: [packageEpisodeId], pricing: PRICING, publish: true });
+
+    const holder = await openConnection();
+    const probe = await openConnection();
+    const downgrade = await openConnection();
+    let downgradePromise: Promise<unknown> | null = null;
+    try {
+      await holder.beginTransaction();
+      await holder.execute("SELECT id FROM episodes WHERE id = ? FOR UPDATE", [packageEpisodeId]);
+
+      let applySettled = false;
+      const applyPromise = applyLegacyPackageBatch({
+        items: [{ packageEpisodeId, planHash: preview.results[0].planHash! }],
+        pricing: PRICING,
+        publish: true,
+        actorAdminId: actor.id,
+      }).finally(() => { applySettled = true; });
+
+      expect(await waitUntilActorRowIsLocked(probe, actor.id), "apply transaction must hold the ACTOR lock").toBe(true);
+      expect(applySettled).toBe(false);
+
+      let downgradeSettled = false;
+      downgradePromise = downgrade
+        .execute("UPDATE users SET role = ? WHERE id = ?", ["user", actor.id])
+        .finally(() => { downgradeSettled = true; });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(downgradeSettled, "a downgrade attempted DURING the apply must wait for the actor lock").toBe(false);
+
+      await holder.commit();
+      const applied = await applyPromise;
+      expect(applied.migrated).toBe(1);
+      await downgradePromise;
+      downgradePromise = null;
+      expect(await roleOf(actor.id)).toBe("user");
+      const ids = await mappedIds(packageEpisodeId);
+      expect(await publishedCount(ids)).toBe(2); // publish=true honoured for the authorized write
+    } finally {
+      await holder.rollback().catch(() => undefined);
+      if (downgradePromise !== null) await downgradePromise.catch(() => undefined);
+    }
+  }, 15_000);
+
+  it("Batch Apply refuses a non-admin actor on EVERY item (including publish=true) and writes nothing", async () => {
+    const novelId = await createNovel();
+    const packageA = await createPackage(novelId, [1, 2]);
+    const packageB = await createPackage(novelId, [3, 4]);
+    const preview = await previewLegacyPackageBatch({ packageEpisodeIds: [packageA, packageB], pricing: PRICING, publish: true });
+    expect(preview.ready).toBe(2);
+    const items = preview.results.map((row) => ({ packageEpisodeId: row.packageEpisodeId, planHash: row.planHash! }));
+    const nonAdmin = await createTestUser({ role: "user" });
+
+    const refused = await applyLegacyPackageBatch({ items, pricing: PRICING, publish: true, actorAdminId: nonAdmin.id });
+    expect(refused.migrated).toBe(0);
+    expect(refused.failed).toBe(2);
+    expect(refused.results.map((row) => row.errorCode)).toEqual(["ACTOR_NOT_ADMIN", "ACTOR_NOT_ADMIN"]);
+    expect(await mappedIds(packageA)).toHaveLength(0);
+    expect(await mappedIds(packageB)).toHaveLength(0);
+  });
+
+  it("Batch Apply refuses a MISSING actor on every item (type bypassed)", async () => {
+    const novelId = await createNovel();
+    const packageEpisodeId = await createPackage(novelId, [1, 2]);
+    const preview = await previewLegacyPackageBatch({ packageEpisodeIds: [packageEpisodeId], pricing: PRICING });
+    const input = {
+      items: [{ packageEpisodeId, planHash: preview.results[0].planHash! }],
+      pricing: PRICING,
+      actorAdminId: undefined,
+    } as unknown as Parameters<typeof applyLegacyPackageBatch>[0];
+
+    const refused = await applyLegacyPackageBatch(input);
+    expect(refused.failed).toBe(1);
+    expect(refused.results[0].errorCode).toBe("ACTOR_NOT_ADMIN");
+    expect(await mappedIds(packageEpisodeId)).toHaveLength(0);
+  });
+
+  it("ROUTER: the actor is the session's user id - a client-supplied actorAdminId is ignored, never trusted", async () => {
+    // A real admin whose DB role was downgraded while the session still
+    // CLAIMS admin (it passed the tRPC gate). It names another, still-valid
+    // admin as the actor to keep publishing.
+    const downgraded = await createTestUser({ role: "admin" });
+    const otherAdmin = await createTestUser({ role: "admin" });
+    const novelId = await createNovel();
+    const packageEpisodeId = await createPackage(novelId, [1, 2]);
+    await splitPackage(packageEpisodeId, downgraded.id);
+    const counts = await previewPackageSplitPublish({ packageEpisodeId });
+    await testDb.update(usersTable).set({ role: "user" }).where(eq(usersTable.id, downgraded.id));
+
+    const spoofed = {
+      packageEpisodeId,
+      planHash: counts.planHash,
+      confirmation: "PUBLISH_PACKAGE_CHAPTERS" as const,
+      actorAdminId: otherAdmin.id,
+    };
+    await expect(
+      callerFor({ id: downgraded.id, role: "admin" }).admin.episodes.packageSplitPublishChapters(spoofed)
+    ).rejects.toMatchObject({ message: "PUBLISH_NOT_ADMIN" });
+    expect(await publishedCount(await mappedIds(packageEpisodeId))).toBe(0);
+
+    // Positive control: a CURRENT admin succeeds even with a bogus actor in
+    // the payload - the router derives the actor from the session.
+    const packageB = await createPackage(novelId, [3, 4]);
+    await splitPackage(packageB);
+    const countsB = await previewPackageSplitPublish({ packageEpisodeId: packageB });
+    const bogusActor = {
+      packageEpisodeId: packageB,
+      planHash: countsB.planHash,
+      confirmation: "PUBLISH_PACKAGE_CHAPTERS" as const,
+      actorAdminId: bogusActorId,
+    };
+    const result = await callerFor({ id: adminId, role: "admin" }).admin.episodes.packageSplitPublishChapters(bogusActor);
     expect(result.published).toBe(2);
+    expect(await publishedCount(await mappedIds(packageB))).toBe(2);
+  });
+
+  it("ROUTER: Batch Apply derives the actor from the session as well", async () => {
+    const downgraded = await createTestUser({ role: "admin" });
+    const novelId = await createNovel();
+    const packageEpisodeId = await createPackage(novelId, [1, 2]);
+    const preview = await previewLegacyPackageBatch({ packageEpisodeIds: [packageEpisodeId], pricing: PRICING });
+    await testDb.update(usersTable).set({ role: "user" }).where(eq(usersTable.id, downgraded.id));
+
+    const caller = callerFor({ id: downgraded.id, role: "admin" });
+    const result: any = await caller.admin.episodes.packageSplitBatchApply({
+      items: [{ packageEpisodeId, planHash: preview.results[0].planHash! }],
+      pricing: PRICING,
+      confirmation: "MIGRATE_PACKAGES",
+    });
+    expect(result.migrated).toBe(0);
+    expect(result.results[0].errorCode).toBe("ACTOR_NOT_ADMIN");
+    expect(await mappedIds(packageEpisodeId)).toHaveLength(0);
   });
 });

@@ -74,6 +74,7 @@ function mapPackageSplitError(error: unknown): TRPCError {
           message: error.code,
           cause: { detail: error.detail },
         });
+      case "ACTOR_NOT_ADMIN":
       case "PUBLISH_NOT_ADMIN":
         return new TRPCError({ code: "FORBIDDEN", message: error.code });
       case "PLAN_NOT_APPLICABLE":
@@ -2538,7 +2539,14 @@ export const appRouter = router({
           publish: z.boolean().default(false),
           confirmation: z.literal("MIGRATE_PACKAGES"),
         }))
-        .mutation(({ input }) => packageChapterSplitService.applyLegacyPackageBatch(input)),
+        // IPE-139-R04 (F05B): the actor is derived from the authenticated
+        // session AFTER validation - zod strips any client-supplied
+        // actorAdminId, so it can never be spoofed through the input. The
+        // service re-verifies the CURRENT admin role inside each package's
+        // transaction (including the publish=true variant).
+        .mutation(({ input, ctx }) =>
+          packageChapterSplitService.applyLegacyPackageBatch({ ...input, actorAdminId: ctx.user.id })
+        ),
 
       // IPE-138-FOLLOWUP-01 / IPE-139-R02: read-only counts + deterministic
       // publish planHash behind the "publish all chapters of this
@@ -2567,10 +2575,11 @@ export const appRouter = router({
           try {
             return await packageChapterPublishService.publishPackageSplitChapters({
               ...rest,
-              // IPE-139-R03 F05: re-verify the actor's admin role INSIDE the
-              // transaction (role downgrade between the tRPC gate and the
-              // write is caught by the service).
-              actorAdminId: ctx.user?.id,
+              // IPE-139-R04 (F05A): always the session's user id - never
+              // optional, never client-supplied. The service validates it
+              // fail-closed and re-decides the CURRENT admin role on the
+              // locked users row inside the transaction.
+              actorAdminId: ctx.user.id,
             });
           } catch (error) {
             throw mapPackageSplitError(error);
@@ -2589,9 +2598,11 @@ export const appRouter = router({
 
       packageSplitApply: adminProcedure
         .input(packageSplitInputSchema.extend({ planHash: z.string().regex(/^[0-9a-f]{64}$/) }))
-        .mutation(async ({ input }) => {
+        .mutation(async ({ input, ctx }) => {
           try {
-            return await packageChapterSplitService.applyPackageSplit(input);
+            // IPE-139-R04: same in-transaction admin re-verification as the
+            // batch path (both open their transaction in applyPackageSplit).
+            return await packageChapterSplitService.applyPackageSplit({ ...input, actorAdminId: ctx.user.id });
           } catch (error) {
             throw mapPackageSplitError(error);
           }

@@ -1,5 +1,6 @@
 import { and, asc, eq, gt, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
-import { getDb } from "../db";
+import { getDb, lockUserRowForUpdate } from "../db";
+import { CatalogAccessError, withCatalogEpisodeWrite } from "../authz/catalogAccess";
 import {
   adminGiftEntitlements,
   episodePurchases,
@@ -29,10 +30,14 @@ import {
  *    with its STORED price; any difference is a conflict that blocks the
  *    apply - it is never overwritten (buyers' rows are never repriced).
  *  - apply recomputes the plan inside one transaction (package row locked
- *    FOR UPDATE first) and refuses with STALE_PLAN unless it equals the
- *    previewed planHash. The hash binds the package identity, its source
- *    content and price, the pricing options, publish, and the id/state/price
- *    of every related existing chapter.
+ *    FOR UPDATE) and refuses with STALE_PLAN unless it equals the previewed
+ *    planHash. The hash binds the package identity, its source content and
+ *    price, the pricing options, publish, and the id/state/price of every
+ *    related existing chapter.
+ *  - IPE-139-R04: the admin Apply paths run on the existing Catalog Write
+ *    Safety transaction (withAdminPackageSplitWrite below): the actor's
+ *    CURRENT admin role is decided on the locked users row inside the same
+ *    transaction as the writes - never on the session's role claim.
  *  - No notification is produced: chapters are inserted directly, never via
  *    the admin create-episode route that wires the publication producer.
  */
@@ -48,6 +53,7 @@ export type PackageSplitErrorCode =
   | "NOT_A_PACKAGE"
   | "INVALID_PRICING"
   | "PUBLISH_COUNT_MISMATCH"
+  | "ACTOR_NOT_ADMIN"
   | "PUBLISH_NOT_ADMIN"
   | "PUBLISH_STALE_PLAN"
   | "PUBLISH_MAPPING_INTEGRITY"
@@ -865,20 +871,77 @@ export async function previewPackageSplit(input: {
 }
 
 /**
+ * IPE-139-R04 (F05A/F05B): run an ADMIN-only package-split write on the
+ * existing Catalog Write Safety transaction. This reuses the exact helper
+ * every other catalog mutation uses (withCatalogEpisodeWrite ->
+ * withCatalogNovelWrite), so lock order and lock modes are compatible with
+ * the rest of the system BY CONSTRUCTION:
+ *
+ *   actor row FOR UPDATE -> novel row FOR UPDATE -> package row FOR UPDATE
+ *   -> mapping rows FOR UPDATE -> chapter rows FOR UPDATE
+ *
+ * The admin decision is taken on the LOCKED actor row. The role on the
+ * caller's session (ctx.user.role, which adminProcedure already checked) is
+ * not what counts - a role downgrade that committed before this lock is.
+ *
+ * Fail-closed: an actor id that is missing or not a positive safe integer
+ * is refused before ANY statement runs (a JS caller that bypasses the
+ * required type is still refused). Catalog Write Safety's own refusal
+ * (non-admin role, unknown actor, package missing or moved to another
+ * novel) surfaces as the caller's package-split error code instead of
+ * leaking out as an unhandled CatalogAccessError.
+ */
+export async function withAdminPackageSplitWrite<T>(
+  actorAdminId: number,
+  packageEpisodeId: number,
+  errorCode: "ACTOR_NOT_ADMIN" | "PUBLISH_NOT_ADMIN",
+  fn: (tx: DbHandle, lockedPackage: { id: number; novelId: number }) => Promise<T>
+): Promise<T> {
+  if (!Number.isSafeInteger(actorAdminId) || actorAdminId <= 0) {
+    throw new PackageSplitError(errorCode);
+  }
+  try {
+    return await withCatalogEpisodeWrite(actorAdminId, packageEpisodeId, async (tx, lockedPackage) => {
+      // The helper already holds the actor row FOR UPDATE in THIS
+      // transaction (its first statement), so this re-read takes no new
+      // lock. Its decision admits authors for their own novels; these flows
+      // are admin-only, so decide again on the locked row.
+      const actor = await lockUserRowForUpdate(actorAdminId, tx);
+      if (!actor || actor.role !== "admin") throw new PackageSplitError(errorCode);
+      return fn(tx, lockedPackage);
+    });
+  } catch (error) {
+    if (error instanceof CatalogAccessError) {
+      throw new PackageSplitError(error.code === "NOT_FOUND" ? "PACKAGE_NOT_FOUND" : errorCode);
+    }
+    throw error;
+  }
+}
+
+/**
  * Apply a previewed split in ONE transaction. Refuses with STALE_PLAN if the
  * recomputed plan differs from `planHash`, with PLAN_NOT_APPLICABLE on any
- * issue/conflict. Re-applying an already-applied plan is a no-op apart from
- * creating any still-missing mapping rows.
+ * issue/conflict, and with ACTOR_NOT_ADMIN unless `actorAdminId` is a
+ * CURRENT admin (decided on the locked users row inside the transaction).
+ * Re-applying an already-applied plan is a no-op apart from creating any
+ * still-missing mapping rows.
  */
 export async function applyPackageSplit(input: {
   packageEpisodeId: number;
   planHash: string;
   pricing: SplitPricingInput;
   publish?: boolean;
+  /** IPE-139-R04: required - verified as a current admin inside the transaction. */
+  actorAdminId: number;
 }): Promise<SplitApplyResult> {
-  const db = await requireHandle();
+  const { actorAdminId, ...plan } = input;
   try {
-    return await db.transaction(async (tx: DbHandle) => applyPackageSplitInTx(tx, input));
+    return await withAdminPackageSplitWrite(
+      actorAdminId,
+      plan.packageEpisodeId,
+      "ACTOR_NOT_ADMIN",
+      (tx, lockedPackage) => applyPackageSplitInTx(tx, { ...plan, packageEpisodeId: lockedPackage.id })
+    );
   } catch (error) {
     throw mapApplyError(error);
   }
@@ -905,9 +968,13 @@ export async function applyPackageSplitInTx(
   input: { packageEpisodeId: number; planHash: string | null; pricing: SplitPricingInput; publish?: boolean }
 ): Promise<SplitApplyResult> {
   const publish = input.publish === true;
-  // FIRST statement: lock the package row - concurrent applies of the
-  // same package serialize here, and every read below happens after the
-  // competing transaction committed.
+  // Lock the package row FOR UPDATE - concurrent applies of the same
+  // package serialize here, and every read below happens after the
+  // competing transaction committed. On both callers this is already the
+  // third lock of the transaction, after actor and novel: the admin path
+  // (withAdminPackageSplitWrite) and the ZIP import (withCatalogNovelWrite)
+  // each lock those first, so the order is always
+  // actor -> novel -> package -> mappings -> chapters.
   const pkg = await loadPackage(tx, input.packageEpisodeId, true);
   const preview = await buildPreview(tx, pkg, input.pricing, publish);
   if (!preview.applicable || !preview.planHash) {
@@ -1220,11 +1287,19 @@ export async function previewLegacyPackageBatch(input: {
  * Per-package atomic execution: one failed package cannot partially write
  * its chapters or roll back an unrelated successful package. Same planHash
  * and FOR UPDATE lock as the original single-package Apply path.
+ *
+ * IPE-139-R04 (F05B): `actorAdminId` is REQUIRED. Each package's
+ * transaction re-verifies the actor's current admin role (inside the
+ * transaction, before any write), so a downgrade that lands after the
+ * tRPC gate refuses every item with ACTOR_NOT_ADMIN instead of applying -
+ * including the publish=true variant, which makes chapters readable.
  */
 export async function applyLegacyPackageBatch(input: {
   items: Array<{ packageEpisodeId: number; planHash: string }>;
   pricing: SplitPricingInput;
   publish?: boolean;
+  /** Required - verified as a current admin inside each package's transaction. */
+  actorAdminId: number;
 }) {
   const results: Array<{
     packageEpisodeId: number;
@@ -1240,6 +1315,7 @@ export async function applyLegacyPackageBatch(input: {
         planHash: item.planHash,
         pricing: input.pricing,
         publish: input.publish === true,
+        actorAdminId: input.actorAdminId,
       });
       results.push({
         packageEpisodeId: item.packageEpisodeId,
