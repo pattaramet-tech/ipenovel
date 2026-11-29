@@ -16,6 +16,7 @@ import { sdk } from "./_core/sdk";
 import * as sessionRegistryModule from "./services/sessionRegistry";
 import * as packageUpgradeService from "./services/packageUpgradeService";
 import * as packageChapterSplitService from "./services/packageChapterSplit.service";
+import * as packageChapterPublishService from "./services/packageChapterPublish.service";
 import * as packageChapterSplitImport from "./services/packageChapterSplitImport";
 import {
   ALREADY_OWNED_VIA_PACKAGE_MESSAGE,
@@ -64,6 +65,7 @@ function mapPackageSplitError(error: unknown): TRPCError {
       case "PACKAGE_NOT_FOUND":
         return new TRPCError({ code: "NOT_FOUND", message: error.code });
       case "STALE_PLAN":
+      case "PUBLISH_COUNT_MISMATCH":
         return new TRPCError({ code: "CONFLICT", message: error.code });
       case "PLAN_NOT_APPLICABLE":
         return new TRPCError({
@@ -2504,7 +2506,14 @@ export const appRouter = router({
         .query(({ input }) => packageChapterSplitService.scanLegacyPackagesPage(input)),
 
       packageSplitBatchPreview: adminProcedure
-        .input(z.object({ packageEpisodeIds: migrationIdsSchema, pricing: migrationPriceSchema }))
+        .input(z.object({
+          packageEpisodeIds: migrationIdsSchema,
+          pricing: migrationPriceSchema,
+          // IPE-138-FOLLOWUP-01: Draft is the default; publish=true is bound
+          // into every planHash (previewHash) so Apply must repeat the same
+          // choice or be refused with STALE_PLAN.
+          publish: z.boolean().default(false),
+        }))
         .mutation(({ input }) => packageChapterSplitService.previewLegacyPackageBatch(input)),
 
       packageSplitBatchApply: adminProcedure
@@ -2517,9 +2526,36 @@ export const appRouter = router({
             "DUPLICATE_PACKAGE_IDS"
           ),
           pricing: migrationPriceSchema,
+          publish: z.boolean().default(false),
           confirmation: z.literal("MIGRATE_PACKAGES"),
         }))
         .mutation(({ input }) => packageChapterSplitService.applyLegacyPackageBatch(input)),
+
+      // IPE-138-FOLLOWUP-01: read-only counts behind the "publish all
+      // chapters of this already-split package" confirmation dialog.
+      // Declared as a mutation so the UI can fetch it on demand (button
+      // click) without a query-key lifecycle; it never writes.
+      packageSplitPublishPreview: adminProcedure
+        .input(z.object({ packageEpisodeId: z.number().int().positive() }))
+        .mutation(({ input }) => packageChapterPublishService.previewPackageSplitPublish(input)),
+
+      // IPE-138-FOLLOWUP-01: publish every packageChapterMappings chapter of
+      // one already-split package (single transaction, UPDATE-only,
+      // idempotent, expectedMappedCount guards a stale dialog).
+      packageSplitPublishChapters: adminProcedure
+        .input(z.object({
+          packageEpisodeId: z.number().int().positive(),
+          expectedMappedCount: z.number().int().nonnegative().optional(),
+          confirmation: z.literal("PUBLISH_PACKAGE_CHAPTERS"),
+        }))
+        .mutation(async ({ input }) => {
+          const { confirmation: _confirmation, ...rest } = input;
+          try {
+            return await packageChapterPublishService.publishPackageSplitChapters(rest);
+          } catch (error) {
+            throw mapPackageSplitError(error);
+          }
+        }),
 
       packageSplitPreview: adminProcedure
         .input(packageSplitInputSchema)

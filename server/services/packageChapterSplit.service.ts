@@ -37,7 +37,7 @@ import {
  *    the admin create-episode route that wires the publication producer.
  */
 
-type DbHandle = any;
+export type DbHandle = any;
 
 export const SPLIT_MAPPING_DERIVATION = "content_heading_split";
 const PRICE_RE = /^\d{1,8}(\.\d{1,2})?$/;
@@ -47,6 +47,7 @@ export type PackageSplitErrorCode =
   | "PACKAGE_NOT_FOUND"
   | "NOT_A_PACKAGE"
   | "INVALID_PRICING"
+  | "PUBLISH_COUNT_MISMATCH"
   | "PLAN_NOT_APPLICABLE"
   | "STALE_PLAN";
 
@@ -149,7 +150,7 @@ export interface ScanRow {
   issueCodes: string[];
 }
 
-async function requireHandle(tx?: DbHandle): Promise<DbHandle> {
+export async function requireHandle(tx?: DbHandle): Promise<DbHandle> {
   if (tx) return tx;
   const db = await getDb();
   if (!db) throw new PackageSplitError("DATABASE_UNAVAILABLE");
@@ -173,7 +174,7 @@ function rangesOverlap(a: { start: number; end: number }, b: { start: number; en
   return a.start <= b.end && b.start <= a.end;
 }
 
-async function loadPackage(handle: DbHandle, packageEpisodeId: number, lock: boolean) {
+export async function loadPackage(handle: DbHandle, packageEpisodeId: number, lock: boolean) {
   const query = handle.select().from(episodes).where(eq(episodes.id, packageEpisodeId)).limit(1);
   const [row] = lock ? await query.for("update") : await query;
   if (!row) throw new PackageSplitError("PACKAGE_NOT_FOUND");
@@ -1147,11 +1148,14 @@ export async function scanLegacyPackages(input: { novelId?: number; limit?: numb
 
 /**
  * Dry run of an explicit 1..10 package selection. Price must be supplied:
- * the server never infers it from the package price. Publish is ALWAYS false.
+ * the server never infers it from the package price. `publish` (default
+ * false = Draft) is bound into each preview's planHash via previewHash, so
+ * an Apply must send the SAME publish choice or be refused with STALE_PLAN.
  */
 export async function previewLegacyPackageBatch(input: {
   packageEpisodeIds: number[];
   pricing: SplitPricingInput;
+  publish?: boolean;
 }) {
   const handle = await requireHandle();
   const results: Array<{
@@ -1181,7 +1185,7 @@ export async function previewLegacyPackageBatch(input: {
         results.push({ packageEpisodeId: id, status: "blocked", planHash: null, createCount: 0, keepCount: 0, conflictCount: 0, warnings: [], issues: scan.issueCodes });
         continue;
       }
-      const preview = await buildPreview(handle, pkg, input.pricing, false);
+      const preview = await buildPreview(handle, pkg, input.pricing, input.publish === true);
       results.push({
         packageEpisodeId: id,
         status: preview.applicable ? "ready" : "blocked",
@@ -1214,6 +1218,7 @@ export async function previewLegacyPackageBatch(input: {
 export async function applyLegacyPackageBatch(input: {
   items: Array<{ packageEpisodeId: number; planHash: string }>;
   pricing: SplitPricingInput;
+  publish?: boolean;
 }) {
   const results: Array<{
     packageEpisodeId: number;
@@ -1228,7 +1233,7 @@ export async function applyLegacyPackageBatch(input: {
         packageEpisodeId: item.packageEpisodeId,
         planHash: item.planHash,
         pricing: input.pricing,
-        publish: false,
+        publish: input.publish === true,
       });
       results.push({
         packageEpisodeId: item.packageEpisodeId,
