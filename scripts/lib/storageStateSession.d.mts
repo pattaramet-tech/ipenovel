@@ -74,6 +74,25 @@ export function githubSecretNameFor(target: CaptureTarget, kind: StorageKind): s
 export function defaultStatePathFor(target: CaptureTarget, kind: StorageKind): string;
 export function isRepoSlug(repo: unknown): boolean;
 export function stagingCaptureCommand(kind: StorageKind): string;
+export function assertSignedInUi(
+  page: import("@playwright/test").Page,
+  baseURL: string,
+  kind: StorageKind
+): Promise<void>;
+export function captureVerifiedStorageState(options: {
+  context: import("@playwright/test").BrowserContext;
+  page: import("@playwright/test").Page;
+  baseURL: string;
+  kind: StorageKind;
+  statePath: string;
+  label?: string;
+  minRemainingMs?: number;
+  now?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<
+  | { ok: true; user: SessionUser; expiresAtMs: number | null; storageState: unknown; statePath: string }
+  | { ok: false; stage: "session" | "page"; message: string; storageState: unknown }
+>;
 export function publishStorageStateSecret(options: {
   statePath: string;
   secretName: string;

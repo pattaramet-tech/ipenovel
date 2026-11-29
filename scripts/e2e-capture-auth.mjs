@@ -28,6 +28,7 @@
  */
 import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
 import path from "node:path";
 import { stdin as input, stdout as output } from "node:process";
 import process from "node:process";
@@ -35,6 +36,7 @@ import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "@playwright/test";
 import {
+  captureVerifiedStorageState,
   defaultStatePathFor,
   githubSecretNameFor,
   isRepoSlug,
@@ -65,6 +67,9 @@ const USAGE = `Usage: node scripts/e2e-capture-auth.mjs [options]
   --state=<path>            where to write the state (default: .playwright/.auth/<kind>.json,
                             or .playwright/.auth/staging-<kind>.json on the staging host)
   --verify-only             verify the state file instead of capturing; exit 0 valid, 1 invalid
+  --preflight               check everything the capture needs (target and environment,
+                            Chromium, state path, existing state, GitHub CLI) without
+                            opening a browser; exit 0 ready, 1 not
   --set-github-secret       pipe the base64 state to \`gh secret set\` (never printed);
                             needs --repo=<owner/repo>, GITHUB_REPOSITORY or a git remote
   --help                    show this text
@@ -80,6 +85,7 @@ function parseArgs(argv) {
     statePath: "",
     repo: "",
     verifyOnly: false,
+    preflight: false,
     setGithubSecret: false,
     help: false,
   };
@@ -101,6 +107,7 @@ function parseArgs(argv) {
     const is = name => arg === name || arg.startsWith(`${name}=`);
     if (arg === "--help" || arg === "-h") options.help = true;
     else if (arg === "--verify-only") options.verifyOnly = true;
+    else if (arg === "--preflight") options.preflight = true;
     else if (arg === "--set-github-secret") options.setGithubSecret = true;
     else if (is("--role")) {
       const { value, width } = valueAt(index, "--role");
@@ -176,34 +183,6 @@ function statePathIsIgnored(statePath) {
   return false;
 }
 
-async function assertSignedInUi(page, baseURL, kind) {
-  if (kind === "admin") {
-    await page.goto(new URL("/admin", baseURL).toString(), { waitUntil: "domcontentloaded" });
-    await page
-      .locator('nav[aria-label="Admin navigation"]')
-      .first()
-      .waitFor({ state: "visible", timeout: 15_000 })
-      .catch(() => {
-        throw new Error(
-          "Authentication verification failed: /admin did not render the admin layout."
-        );
-      });
-    return;
-  }
-  await page.goto(new URL("/cart", baseURL).toString(), {
-    waitUntil: "domcontentloaded",
-  });
-  await page
-    .locator("h1")
-    .first()
-    .waitFor({ state: "visible", timeout: 15_000 })
-    .catch(() => {
-      throw new Error(
-        "Authentication verification failed: /cart did not render its authenticated heading."
-      );
-    });
-}
-
 function printSecretCommands(statePath, secretName, repo) {
   const repoArg = repo ? ` --repo ${repo}` : " --repo <owner/repo>";
   console.log(`\n[auth-capture] Next: put the new state into GitHub secret ${secretName}.`);
@@ -218,6 +197,145 @@ function printSecretCommands(statePath, secretName, repo) {
 /** Pipes the new state to `gh secret set` (value never printed). Returns an error message or null. */
 function publishSecret(statePath, secretName, repo) {
   return publishStorageStateSecret({ statePath, secretName, repo, cwd: repoRoot });
+}
+
+function ghJson(args) {
+  const result = spawnSync("gh", args, {
+    cwd: repoRoot,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (result.error || result.status !== 0) return null;
+  try {
+    return JSON.parse(result.stdout);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * IPE-140-R02 Task 4 - everything the real capture needs, checked before a
+ * browser is opened: target and environment, the managed browser, where the
+ * state will go and whether a usable one is already there, and - for
+ * --set-github-secret - the GitHub CLI. No credential is read or printed;
+ * the secret listing shows names and update times only.
+ */
+async function runPreflight({ baseURL, kind, statePath, secretName, options, environment }) {
+  const problems = [];
+  const notes = [];
+  const ok = message => console.log(`[auth-capture]   ok    ${message}`);
+  const fix = message => problems.push(message);
+  const note = message => notes.push(message);
+
+  if (!environment.ok) {
+    fix(`environment: ${baseURL} ${environment.reason}`);
+  } else if (environment.warning) {
+    note(`environment: ${environment.warning}`);
+  } else if (environment.environment === null) {
+    ok("environment: /readyz answers; it reports no environment (none is required for a local target)");
+  } else {
+    ok(`environment: /readyz reports '${environment.environment}'`);
+  }
+
+  const executable = chromium.executablePath();
+  if (fsSync.existsSync(executable)) {
+    ok(`browser: Chromium is installed (${path.basename(path.dirname(executable))})`);
+  } else {
+    fix("browser: Playwright Chromium is not installed - run `pnpm test:e2e:install`.");
+  }
+
+  if (!statePathIsIgnored(statePath)) {
+    fix(
+      `state path: git does not ignore ${statePath} - use the default path under .playwright or a path outside the repository.`
+    );
+  } else {
+    try {
+      await fs.mkdir(path.dirname(statePath), { recursive: true });
+      ok(`state path: ${statePath} (git-ignored, directory writable)`);
+    } catch (error) {
+      fix(`state path: cannot create ${path.dirname(statePath)}: ${error.message}`);
+    }
+  }
+
+  let existing = null;
+  try {
+    existing = JSON.parse(await fs.readFile(statePath, "utf8"));
+  } catch {
+    // no state at this path
+  }
+  if (existing === null) {
+    note("existing state: none at this path - the next capture is a first capture.");
+  } else {
+    const status = sessionStatus(existing, new URL(baseURL));
+    if (status.status !== "ok" && status.status !== "expiring") {
+      note(
+        `existing state: ${status.status}${status.expiresAtMs === null ? "" : ` at ${formatExpiry(status.expiresAtMs)}`} - a new capture is needed.`
+      );
+    } else {
+      const verdict = await verifyStorageStateSession({
+        storageState: existing,
+        baseURL,
+        kind,
+        minRemainingMs: MIN_REMAINING_MS,
+      });
+      note(
+        verdict.ok
+          ? `existing state: already signed in as role=${verdict.user.role}, valid until ${formatExpiry(status.expiresAtMs)} - a new capture is optional.`
+          : `existing state: ${verdict.message} - a new capture is needed.`
+      );
+    }
+  }
+
+  const repo = options.repo || resolveDefaultRepo();
+  const ghInstalled = !spawnSync("gh", ["--version"], { stdio: "ignore" }).error;
+  if (!ghInstalled) {
+    if (options.setGithubSecret) {
+      fix("gh: the GitHub CLI is not installed or not on PATH (needed for --set-github-secret).");
+    } else {
+      note("gh: not found - set the GitHub secret with the printed manual command, or install the GitHub CLI.");
+    }
+  } else if (spawnSync("gh", ["auth", "status"], { stdio: "ignore" }).status !== 0) {
+    if (options.setGithubSecret) {
+      fix("gh: not logged in - run `gh auth login` (needed for --set-github-secret).");
+    } else {
+      note("gh: not logged in - run `gh auth login`, or set the GitHub secret with the printed manual command.");
+    }
+  } else if (!secretName) {
+    ok("gh: installed and authenticated (a local target has no GitHub secret).");
+  } else if (!isRepoSlug(repo)) {
+    if (options.setGithubSecret) {
+      fix("secret: no repository for `gh secret set` (pass --repo=<owner/repo> or set GITHUB_REPOSITORY).");
+    } else {
+      note("secret: pass --repo=<owner/repo> so the manual command names the repository.");
+    }
+  } else {
+    const secrets = ghJson(["secret", "list", "--repo", repo, "--json", "name,updatedAt"]);
+    const current = Array.isArray(secrets)
+      ? secrets.find(secret => secret?.name === secretName)
+      : undefined;
+    if (!secrets) {
+      if (options.setGithubSecret) {
+        fix(`secret: cannot list the secrets of ${repo} - check the gh login and its repository access.`);
+      } else {
+        note(`secret: cannot list the secrets of ${repo}; the manual command will name ${secretName}.`);
+      }
+    } else if (current) {
+      ok(
+        `secret: ${secretName} in ${repo} was last updated ${current.updatedAt} (sessions live 30 days).`
+      );
+    } else {
+      note(`secret: ${secretName} is not set in ${repo} yet.`);
+    }
+  }
+
+  for (const message of notes) console.log(`[auth-capture]   note  ${message}`);
+  if (problems.length === 0) {
+    console.log("[auth-capture] PREFLIGHT OK - re-run without --preflight to capture.");
+    return 0;
+  }
+  for (const message of problems) console.error(`[auth-capture]   FIX   ${message}`);
+  console.error(`[auth-capture] PREFLIGHT FAILED (${problems.length}). Nothing was captured.`);
+  return 1;
 }
 
 async function main() {
@@ -255,15 +373,15 @@ async function main() {
 
   // Task 1: the environment behind the hostname must be the one it claims.
   const environment = await verifyCaptureEnvironment(policy, baseURL);
-  if (!environment.ok) {
-    return refuse(
-      `${baseURL} ${environment.reason} Nothing was captured.`
-    );
-  }
-  if (environment.warning) {
-    console.warn(`[auth-capture] WARNING: ${baseURL} ${environment.warning}`);
-  } else if (environment.environment) {
-    console.log(`[auth-capture] /readyz environment=${environment.environment}`);
+  if (!options.preflight) {
+    if (!environment.ok) {
+      return refuse(`${baseURL} ${environment.reason} Nothing was captured.`);
+    }
+    if (environment.warning) {
+      console.warn(`[auth-capture] WARNING: ${baseURL} ${environment.warning}`);
+    } else if (environment.environment) {
+      console.log(`[auth-capture] /readyz environment=${environment.environment}`);
+    }
   }
 
   async function verifyState(storageState) {
@@ -280,6 +398,10 @@ async function main() {
       `[auth-capture] PASS: ${label} is signed in as role=${verdict.user.role} id=${verdict.user.id}; session cookie valid until ${formatExpiry(status.expiresAtMs)}.`
     );
     return verdict;
+  }
+
+  if (options.preflight) {
+    return runPreflight({ baseURL, kind, statePath, secretName, options, environment });
   }
 
   if (options.verifyOnly) {
@@ -328,28 +450,51 @@ async function main() {
     // The terminal interface is created only once the question is asked, so
     // input that arrives earlier cannot be consumed before it is listened for.
     rl = readline.createInterface({ input, output });
-    try {
-      await rl.question(
-        "When login is complete, press Enter here to verify and save state... "
-      );
-    } catch {
-      throw new Error("the terminal input was closed before login was confirmed.");
-    }
 
-    // Tasks 2-3: verify the session (auth.me + real role + expiry) before
-    // anything is written. A wrong account, a signed-out or expired session
-    // is reported as such and leaves no state file behind.
-    const storageState = await context.storageState();
-    const verdict = await verifyState(storageState);
-    if (!verdict.ok) {
-      return fail(`${verdict.message} Nothing was saved.`);
+    // Tasks 2-3: verify the session (auth.me + real role + expiry) and the
+    // page before anything is written (captureVerifiedStorageState). Pressing
+    // Enter before the sign-in has completed, or with the wrong account, is
+    // not fatal: the step simply runs again on the next Enter, up to three
+    // times, and leaves no state file behind until it succeeds.
+    let outcome = null;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      let answer;
+      try {
+        answer = await rl.question(
+          attempt === 1
+            ? "When login is complete, press Enter here to verify and save state... "
+            : "Finish the sign-in in the browser, then press Enter to verify again (or type q to stop)... "
+        );
+      } catch {
+        throw new Error("the terminal input was closed before login was confirmed.");
+      }
+      if (answer.trim().toLowerCase() === "q") {
+        return fail("stopped at your request. Nothing was saved.");
+      }
+      outcome = await captureVerifiedStorageState({
+        context,
+        page,
+        baseURL,
+        kind,
+        statePath,
+        label,
+        minRemainingMs: MIN_REMAINING_MS,
+      });
+      if (outcome.ok) break;
+      console.error(`[auth-capture] Not saved: ${outcome.message}`);
+      if (attempt < 3) {
+        console.error(
+          `[auth-capture] In the opened browser, sign out and sign in with the ${ACCOUNT_LABEL[target]} ${kind} test account.`
+        );
+      }
     }
-    await assertSignedInUi(page, baseURL, kind);
-
-    await fs.writeFile(statePath, `${JSON.stringify(storageState, null, 2)}\n`, {
-      mode: 0o600,
-    });
-    await fs.chmod(statePath, 0o600).catch(() => {});
+    if (!outcome.ok) {
+      return fail(`${outcome.message} Nothing was saved.`);
+    }
+    const status = sessionStatus(outcome.storageState, new URL(baseURL));
+    console.log(
+      `[auth-capture] PASS: ${label} is signed in as role=${outcome.user.role} id=${outcome.user.id}; session cookie valid until ${formatExpiry(status.expiresAtMs)}.`
+    );
     console.log(`[auth-capture] Saved ${label} to ${statePath} (mode 0600).`);
 
     if (options.setGithubSecret) {

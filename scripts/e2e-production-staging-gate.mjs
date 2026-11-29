@@ -268,6 +268,10 @@ function runProject(project, extraEnv = {}) {
         E2E_BASE_URL: baseURL,
         E2E_STORAGE_STATE: userStatePath,
         E2E_ADMIN_STORAGE_STATE: adminStatePath,
+        // IPE-140-R02: no trace and no video may be recorded from a context
+        // that carries a staging session (playwright.config.ts also forces
+        // this for the staging host; the flag makes the intent explicit).
+        E2E_SAFE_ARTIFACTS: "1",
         ...extraEnv,
       },
     }

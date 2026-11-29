@@ -782,24 +782,44 @@ describe("gate, capture script and smoke specs are wired to the session checks",
     expect(gate).toContain("\\`${stagingCaptureCommand(kind)}\\`");
   });
 
-  it("capture script: default-deny target, environment check, verification before writing", () => {
+  it("capture script: default-deny target, environment check, verified step before any write", () => {
     const capture = read("scripts/e2e-capture-auth.mjs");
     const refuse = capture.indexOf("resolveCaptureTarget(baseURL)");
     const environment = capture.indexOf("verifyCaptureEnvironment(policy, baseURL)");
-    const verify = capture.indexOf("await verifyState(storageState)");
-    const write = capture.indexOf("await fs.writeFile(statePath");
+    // Last occurrence = main()'s guard (runPreflight, defined above main, has its own).
+    const ignored = capture.lastIndexOf("statePathIsIgnored(statePath)");
+    const captureStep = capture.indexOf("await captureVerifiedStorageState({");
     expect(refuse).toBeGreaterThan(-1);
     expect(environment).toBeGreaterThan(refuse);
-    expect(verify).toBeGreaterThan(environment);
-    expect(write).toBeGreaterThan(verify);
+    expect(ignored).toBeGreaterThan(environment);
+    expect(captureStep).toBeGreaterThan(ignored);
 
+    // The script itself never writes a state: the verified step does, and
+    // only after the server and the page both agree.
+    expect(capture).not.toMatch(/writeFile\(/);
     expect(capture).toContain("--role=user|admin");
-    expect(capture).toContain("mode: 0o600");
-    expect(capture).toContain("statePathIsIgnored(statePath)");
+    expect(capture).toContain("--preflight");
     expect(capture).toContain("Nothing was saved.");
     expect(capture).not.toContain("headless: true");
     // The capture script's own defaults never name the Production site.
     expect(capture).not.toMatch(/https:\/\/(www\.)?ipenovel\.com/);
+  });
+
+  it("the verified capture step checks the session, then the page, and only then writes", () => {
+    const lib = read("scripts/lib/storageStateSession.mjs");
+    const start = lib.indexOf("export async function captureVerifiedStorageState(");
+    const body = lib.slice(start);
+    const session = body.indexOf("await verifyStorageStateSession({");
+    const page = body.indexOf("await assertSignedInUi(page, baseURL, kind)");
+    const write = body.indexOf("await fs.writeFile(statePath");
+    expect(start).toBeGreaterThan(-1);
+    expect(session).toBeGreaterThan(-1);
+    expect(page).toBeGreaterThan(session);
+    expect(write).toBeGreaterThan(page);
+    expect(body).toContain("mode: 0o600");
+    // A refusal at either stage returns before the write.
+    expect(body).toContain('stage: "session"');
+    expect(body).toContain('stage: "page"');
   });
 
   it("smoke specs assert the server-confirmed session on every route", () => {

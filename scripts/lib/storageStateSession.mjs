@@ -20,6 +20,7 @@
  */
 import { spawn as nodeSpawn } from "node:child_process";
 import fs from "node:fs/promises";
+import path from "node:path";
 
 /** Must equal COOKIE_NAME in shared/const.ts (pinned by a unit test). */
 export const SESSION_COOKIE_NAME = "app_session_id";
@@ -409,6 +410,87 @@ export function isRepoSlug(repo) {
 export function stagingCaptureCommand(kind) {
   assertKind(kind);
   return `node scripts/e2e-capture-auth.mjs --role=${kind} --base-url=https://${STAGING_HOST}`;
+}
+
+/**
+ * Page-level confirmation that the browser is really signed in as `kind`:
+ * the authenticated cart for a reader, the admin layout for an admin. The
+ * server verdict alone says who the cookie belongs to; this says the page
+ * the Owner is looking at agrees.
+ */
+export async function assertSignedInUi(page, baseURL, kind) {
+  assertKind(kind);
+  if (kind === "admin") {
+    await page.goto(new URL("/admin", baseURL).toString(), { waitUntil: "domcontentloaded" });
+    await page
+      .locator('nav[aria-label="Admin navigation"]')
+      .first()
+      .waitFor({ state: "visible", timeout: 15_000 })
+      .catch(() => {
+        throw new Error(
+          "Authentication verification failed: /admin did not render the admin layout."
+        );
+      });
+    return;
+  }
+  await page.goto(new URL("/cart", baseURL).toString(), { waitUntil: "domcontentloaded" });
+  await page
+    .locator("h1")
+    .first()
+    .waitFor({ state: "visible", timeout: 15_000 })
+    .catch(() => {
+      throw new Error(
+        "Authentication verification failed: /cart did not render its authenticated heading."
+      );
+    });
+}
+
+/**
+ * The step that follows a sign-in: verify the context's session against the
+ * target, confirm it on the page, and only then write the storage state
+ * (mode 0600). Nothing is written unless both agree.
+ *
+ *   ok: true   - { user, expiresAtMs, storageState, statePath }
+ *   ok: false  - { stage: "session" | "page", message, storageState }
+ */
+export async function captureVerifiedStorageState({
+  context,
+  page,
+  baseURL,
+  kind,
+  statePath,
+  label = "storage state",
+  minRemainingMs = 0,
+  now = Date.now(),
+  fetchImpl = globalThis.fetch,
+}) {
+  assertKind(kind);
+  const storageState = await context.storageState();
+  const verdict = await verifyStorageStateSession({
+    storageState,
+    baseURL,
+    kind,
+    label,
+    minRemainingMs,
+    now,
+    fetchImpl,
+  });
+  if (!verdict.ok) return { ok: false, stage: "session", message: verdict.message, storageState };
+  try {
+    await assertSignedInUi(page, baseURL, kind);
+  } catch (error) {
+    return { ok: false, stage: "page", message: error?.message || String(error), storageState };
+  }
+  await fs.mkdir(path.dirname(statePath), { recursive: true });
+  await fs.writeFile(statePath, `${JSON.stringify(storageState, null, 2)}\n`, { mode: 0o600 });
+  await fs.chmod(statePath, 0o600).catch(() => {});
+  return {
+    ok: true,
+    user: verdict.user,
+    expiresAtMs: verdict.expiresAtMs,
+    storageState,
+    statePath,
+  };
 }
 
 /**
