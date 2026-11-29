@@ -371,21 +371,31 @@ export function episodeNumberKeysetSqlCondition(
 }
 
 /**
- * Character class EQUAL-OR-WIDER than ECMAScript \s, expressible in both
- * JS RegExp and MySQL 8 ICU REGEXP. The legacy-range predicate below must
- * never REJECT a string resolveSaleMode() accepts (that would silently
- * hide an overlapping legacy package), so it enumerates the exact JS \s
- * set (ECMA-262 WhiteSpace + LineTerminators) instead of ICU's
- * [[:space:]]: the two DIVERGE on U+FEFF (BOM/ZWNBSP), which JS \s matches
- * but Unicode White_Space does not - a "\uFEFF1 - 5" episodeNumber is a
- * legacy package to resolveSaleMode() and was invisible to [[:space:]].
- * U+0085 is added as a margin (White_Space=yes for ICU, no for JS \s) -
- * the extra match is harmless over-fetch refined in JS. Other Unicode
- * spaces (NBSP, U+202F, U+3000, U+2000-200A, line/paragraph separators)
- * agree in both engines and are listed explicitly anyway.
+ * Character class EQUAL-OR-WIDER than ECMAScript \s, expressible in JS
+ * RegExp, MySQL 8 ICU REGEXP and MariaDB PCRE2 REGEXP. The legacy-range
+ * predicate below must never REJECT a string resolveSaleMode() accepts
+ * (that would silently hide an overlapping legacy package), so it
+ * enumerates the exact JS \s set (ECMA-262 WhiteSpace + LineTerminators)
+ * instead of ICU's [[:space:]]: the two DIVERGE on U+FEFF (BOM/ZWNBSP),
+ * which JS \s matches but Unicode White_Space does not - a "\uFEFF1 - 5"
+ * episodeNumber is a legacy package to resolveSaleMode() and was
+ * invisible to [[:space:]]. U+0085 is added as a margin (White_Space=yes
+ * for ICU, no for JS \s) - the extra match is harmless over-fetch refined
+ * in JS. Other Unicode spaces (NBSP, U+202F, U+3000, U+2000-200A,
+ * line/paragraph separators) agree in both engines and are listed
+ * explicitly anyway.
+ *
+ * IPE-138-R15 (MariaDB qualification): the class members above U+007F are
+ * written as REAL characters (JS-unescaped \uXXXX literals), not as
+ * backslash-u ESCAPE TEXT. Escape text "\u00a0" is ICU-only syntax that
+ * MariaDB PCRE2 rejects with ER_REGEXP_ERROR 1139 ("PCRE2 does not
+ * support ... \u"); a real U+00A0 character inside the class is one code
+ * point in every engine (ICU, PCRE2 UTF mode under utf8mb4, JS RegExp),
+ * so semantics are identical everywhere. \t \n \v \f \r stay as escape
+ * text because all three engines accept those escapes natively.
  */
 const LEGACY_RANGE_SQL_WHITESPACE =
-  "[\\t\\n\\v\\f\\r \\u00a0\\u0085\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\uFEFF]";
+  "[\\t\\n\\v\\f\\r \u00a0\u0085\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\uFEFF]";
 
 /**
  * The legacy fallback arm of resolveSaleMode() (its

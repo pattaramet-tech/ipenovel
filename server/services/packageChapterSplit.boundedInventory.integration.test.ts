@@ -247,11 +247,14 @@ describe("bounded episode inventory (IPE-R4R3)", () => {
     expect(scan.rows.filter((r) => r.packageEpisodeId !== packageId).length).toBe(3);
   });
 
-  it("SALE_MODE_RANGE_SQL_PATTERN is exercised by MySQL REGEXP_LIKE directly (IPE-R4R3R4)", async () => {
+  it("SALE_MODE_RANGE_SQL_PATTERN is exercised by SQL REGEXP directly (IPE-R4R3R4; IPE-138-R15: portable MySQL ICU + MariaDB PCRE2)", async () => {
     // Positive forms are the EXACT stored strings this file writes: plain
     // spaces, NBSP around/beside the dash, narrow NBSP, BOM lead/trail and
     // decimal endpoints. Negatives pin the boundary: single numbers, words,
     // open-ended ranges, triple ranges, empty string and non-numeric lead.
+    // IPE-138-R15: the `subject REGEXP pattern` OPERATOR form is used, not
+    // MySQL-only REGEXP_LIKE() - MariaDB has no REGEXP_LIKE (ER_SP_DOES_NOT_
+    // EXIST 1305) but supports the operator identically.
     const samples: Array<{ candidate: string; expected: boolean; label: string }> = [
       { candidate: "1 - 1000", expected: true, label: "plain spaces" },
       { candidate: "  12  -  34  ", expected: true, label: "plain spaces with padding" },
@@ -270,13 +273,13 @@ describe("bounded episode inventory (IPE-R4R3)", () => {
     ];
     for (const { candidate, expected, label } of samples) {
       const rows: any = await testDb.execute(
-        sql`SELECT REGEXP_LIKE(${candidate}, ${SALE_MODE_RANGE_SQL_PATTERN}) AS matched`
+        sql`SELECT (${candidate} REGEXP ${SALE_MODE_RANGE_SQL_PATTERN}) AS matched`
       );
       const unwrapped = Array.isArray(rows?.[0]) ? rows[0] : rows;
       const matched = Number(unwrapped?.[0]?.matched ?? 0);
       expect(
         matched,
-        `REGEXP_LIKE('${candidate}', SALE_MODE_RANGE_SQL_PATTERN) [${label}]`
+        `REGEXP('${candidate}', SALE_MODE_RANGE_SQL_PATTERN) [${label}]`
       ).toBe(expected ? 1 : 0);
     }
   });

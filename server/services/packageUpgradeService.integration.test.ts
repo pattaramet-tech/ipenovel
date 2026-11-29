@@ -2221,14 +2221,18 @@ async function heldExecLockRowCount(raw: mysql.Connection, userId: number): Prom
   } catch (error) {
     // MariaDB has no performance_schema.data_locks: fall back to a
     // NON-DESTRUCTIVE NOWAIT probe (autocommit releases the lock again
-    // immediately when it succeeds).
+    // immediately when it succeeds). IPE-138-R15: MariaDB surfaces the
+    // absence as ER_TABLEACCESS_DENIED_ERROR (1142) for an unprivileged
+    // test user rather than ER_NO_SUCH_TABLE - treat BOTH as "this engine
+    // cannot introspect data_locks" and take the behavioral probe.
     let current: any = error;
-    let unknownTable = false;
+    let introspectionUnavailable = false;
     for (let depth = 0; current != null && depth < 3; depth += 1) {
-      if ((current as { code?: string })?.code === "ER_NO_SUCH_TABLE") unknownTable = true;
+      const code = (current as { code?: string })?.code;
+      if (code === "ER_NO_SUCH_TABLE" || code === "ER_TABLEACCESS_DENIED_ERROR") introspectionUnavailable = true;
       current = (current as { cause?: unknown })?.cause;
     }
-    if (!unknownTable) throw error;
+    if (!introspectionUnavailable) throw error;
     try {
       await raw.execute("SELECT userId FROM packageUpgradeExecLocks WHERE userId = ? FOR UPDATE NOWAIT", [userId]);
       return 0;
