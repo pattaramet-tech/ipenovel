@@ -11,14 +11,30 @@
 // built executable has to enforce this itself.
 //
 // This module deliberately does NOT reimplement any migration logic. It
-// locates and executes the existing scripts/migrate.mjs - the single
-// migration implementation, which also performs the post-migration
+// locates and executes the existing migration runner - scripts/migrate.mjs,
+// the single migration implementation, which also performs the post-migration
 // read-only schema verification - and treats every failure mode as fatal.
+//
+// IPE-135-R34A: which runner it may execute depends on where THIS code runs.
+//   - Built artifact (dist/index.js): only the migration runner that was built
+//     with it, dist/migrate.mjs, which carries the same compile-time identity
+//     as the executable. There is no fallback - not to scripts/migrate.mjs and
+//     not to anything found through the working directory - so a built artifact
+//     can never be talked into migrating through an uncontracted script.
+//   - TypeScript source under tsx (local development): scripts/migrate.mjs, as
+//     before.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { safeErrorSummary, redactSensitiveText } from "../../scripts/lib/safeErrorSummary.mjs";
+import {
+  BUILD_COMPONENT_MIGRATION_RUNNER,
+  BUNDLED_MIGRATION_RUNNER_NAME,
+  compiledBuildTarget,
+  isCompiledArtifact,
+  readBuildBanner,
+} from "./previewIdentityGuard";
 
 /** Thrown for every fatal startup-migration condition. Its message is always already sanitized. */
 export class StartupMigrationError extends Error {
@@ -46,15 +62,34 @@ export function shouldRunStartupMigrations(nodeEnv: string | undefined): boolean
   return normalized !== "development" && normalized !== "test";
 }
 
+export interface MigrationScriptCandidatesOptions {
+  /**
+   * A BUILT artifact migrates only through the runner that was built with it,
+   * next to the server executable - never through scripts/migrate.mjs and
+   * never through anything found via the working directory.
+   */
+  bundledRunnerOnly?: boolean;
+}
+
 /**
- * Candidate locations for scripts/migrate.mjs, in priority order, derived
- * from both this module's own location and the process working directory
- * so the same code works whether it runs as TypeScript source under tsx
- * (server/_core/startupMigrations.ts) or bundled into dist/index.js - and
- * regardless of which directory the platform happens to start the process
+ * Candidate locations for the migration runner, in priority order.
+ *
+ * `bundledRunnerOnly` (a built artifact): exactly one - migrate.mjs next to
+ * this module, i.e. next to the server executable.
+ *
+ * Otherwise (TypeScript source under tsx): candidate locations for
+ * scripts/migrate.mjs, derived from both this module's own location and the
+ * process working directory, regardless of which directory the process starts
  * from.
  */
-export function migrationScriptCandidates(moduleDir: string, cwd: string = process.cwd()): string[] {
+export function migrationScriptCandidates(
+  moduleDir: string,
+  cwd: string = process.cwd(),
+  options: MigrationScriptCandidatesOptions = {}
+): string[] {
+  if (options.bundledRunnerOnly) {
+    return [path.resolve(moduleDir, BUNDLED_MIGRATION_RUNNER_NAME)];
+  }
   const relative = path.join("scripts", "migrate.mjs");
   return [
     // Bundled: dist/index.js -> <repo>/scripts/migrate.mjs
@@ -75,8 +110,11 @@ function currentModuleDir(): string {
   return path.dirname(fileURLToPath(import.meta.url));
 }
 
-/** Resolves the migration script, or throws a fatal error listing only relative candidate names (never absolute deployment paths). */
-export function resolveMigrationScriptPath(candidates: string[]): string {
+/**
+ * Resolves the migration runner, or throws a fatal error that names only
+ * relative locations (never absolute deployment paths).
+ */
+export function resolveMigrationScriptPath(candidates: string[], bundledRunnerOnly = false): string {
   const found = candidates.find((candidate) => {
     try {
       return fs.existsSync(candidate) && fs.statSync(candidate).isFile();
@@ -87,18 +125,64 @@ export function resolveMigrationScriptPath(candidates: string[]): string {
 
   if (!found) {
     throw new StartupMigrationError(
-      `Could not locate scripts/migrate.mjs (checked ${candidates.length} candidate location(s)). ` +
-        "The deployed artifact is incomplete - refusing to start the server without running migrations."
+      bundledRunnerOnly
+        ? `Could not locate the migration runner built with this artifact (${BUNDLED_MIGRATION_RUNNER_NAME} next to the server executable). ` +
+            "A built artifact never migrates through scripts/migrate.mjs - refusing to start the server without running migrations."
+        : `Could not locate scripts/migrate.mjs (checked ${candidates.length} candidate location(s)). ` +
+            "The deployed artifact is incomplete - refusing to start the server without running migrations."
     );
   }
   return found;
 }
 
+/**
+ * Before the server executes the runner built with it, it checks that the
+ * runner really belongs to this build. The build stamps a banner into the
+ * first bytes of both bundles, naming the component and its build target:
+ *   - a file that is empty, truncated or replaced carries no runner banner -
+ *     it would run nothing and exit 0, which this bootstrap would otherwise
+ *     take for a successful migration;
+ *   - a runner built for another build target (a generic runner dropped in
+ *     place of a contracted one, or the reverse) does not belong to this
+ *     executable, whatever the manifest says.
+ * The banner values are validated identifiers by the time they are printed.
+ */
+function assertRunnerBelongsToThisArtifact(scriptPath: string): void {
+  let banner: ReturnType<typeof readBuildBanner> = null;
+  try {
+    banner = readBuildBanner(fs.readFileSync(scriptPath, "utf8"));
+  } catch {
+    banner = null;
+  }
+  if (!banner || banner.component !== BUILD_COMPONENT_MIGRATION_RUNNER) {
+    throw new StartupMigrationError(
+      `The migration runner built with this artifact (${BUNDLED_MIGRATION_RUNNER_NAME} next to the server executable) is not intact. ` +
+        "Refusing to start the server on the assumption that it migrated - rebuild the artifact."
+    );
+  }
+  const ownTarget = compiledBuildTarget() ?? "";
+  if (banner.buildTarget !== ownTarget) {
+    throw new StartupMigrationError(
+      `The migration runner built with this artifact (${BUNDLED_MIGRATION_RUNNER_NAME} next to the server executable) was built for build target ` +
+        `"${banner.buildTarget || "none"}" but this server executable was built for "${ownTarget || "none"}" - they were not built together. ` +
+        "Refusing to start the server - rebuild the artifact."
+    );
+  }
+}
+
 export interface RunStartupMigrationsOptions {
-  /** Overrides script discovery. Test-only. */
+  /**
+   * Overrides candidate discovery. Test-only. In a built artifact the runner
+   * is verified wherever it came from, so this cannot skip that check.
+   */
   scriptPath?: string;
   /** Overrides candidate discovery. Test-only. */
   candidates?: string[];
+  /**
+   * Restricts the runner to the one built with this artifact. Defaults to
+   * true inside a built artifact and false in TypeScript source.
+   */
+  bundledRunnerOnly?: boolean;
   /** Environment forwarded to the child. Defaults to the current process environment. */
   env?: NodeJS.ProcessEnv;
   /** Injected spawn, for tests. Defaults to node:child_process spawn. */
@@ -106,7 +190,7 @@ export interface RunStartupMigrationsOptions {
 }
 
 /**
- * Runs scripts/migrate.mjs to completion using the same Node binary as this
+ * Runs the migration runner to completion using the same Node binary as this
  * process, inheriting stdio so the migrator's own markers stay visible in
  * platform logs:
  *
@@ -115,11 +199,11 @@ export interface RunStartupMigrationsOptions {
  *   [migrate] Done - schema is up to date
  *   [migrate] Migration failed
  *
- * Resolves only when the migration process exited 0 (which, per
- * scripts/migrate.mjs, also means post-migration schema verification
- * passed). Every other outcome - missing DATABASE_URL, script not found,
- * spawn failure, non-zero exit, termination by signal - throws a
- * StartupMigrationError so the caller can fail closed.
+ * Resolves only when the migration process exited 0 (which, per the runner,
+ * also means post-migration schema verification passed). Every other outcome -
+ * missing DATABASE_URL, runner not found, runner not intact or built for
+ * another build target, spawn failure, non-zero exit, termination by signal -
+ * throws a StartupMigrationError so the caller can fail closed.
  *
  * The child environment is forwarded as-is; DATABASE_URL is never read,
  * logged, or included in any error raised here.
@@ -131,12 +215,15 @@ export async function runStartupMigrations(options: RunStartupMigrationsOptions 
   // the value itself is never read into a message.
   if (!env.DATABASE_URL || String(env.DATABASE_URL).trim() === "") {
     throw new StartupMigrationError(
-      "DATABASE_URL is not set - refusing to start the server without a known database to migrate."
+      "DATABASE_URL is not set - refusing to start the server without running migrations."
     );
   }
 
-  const scriptPath =
-    options.scriptPath ?? resolveMigrationScriptPath(options.candidates ?? migrationScriptCandidates(currentModuleDir()));
+  const bundledRunnerOnly = options.bundledRunnerOnly ?? isCompiledArtifact();
+  const candidates =
+    options.candidates ?? migrationScriptCandidates(currentModuleDir(), process.cwd(), { bundledRunnerOnly });
+  const scriptPath = options.scriptPath ?? resolveMigrationScriptPath(candidates, bundledRunnerOnly);
+  if (bundledRunnerOnly) assertRunnerBelongsToThisArtifact(scriptPath);
 
   const spawnFn = options.spawnFn ?? spawn;
 

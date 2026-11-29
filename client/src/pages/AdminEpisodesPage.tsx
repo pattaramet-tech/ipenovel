@@ -63,7 +63,7 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
     // "package" = multi-chapter bundle, sold via cart/checkout, web-read only.
     saleMode: "chapter" as "chapter" | "package",
     isPublished: true,
-    publishedAt: new Date(),
+    publishedAt: new Date() as Date | undefined,
     sortOrder: 0,
   });
 
@@ -124,7 +124,8 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
       contentFormat: (episodeDetail.contentFormat as "plain_text" | "markdown" | "html") || "plain_text",
       saleMode: episodeDetail.saleMode === "package" ? "package" : "chapter",
       isPublished: episodeDetail.isPublished !== false,
-      publishedAt: episodeDetail.publishedAt ? new Date(episodeDetail.publishedAt) : new Date(),
+      // Omit an absent legacy value on update instead of inventing a publish date.
+      publishedAt: episodeDetail.publishedAt ? new Date(episodeDetail.publishedAt) : undefined,
       sortOrder: episodeDetail.sortOrder || 0,
     });
   }, [episodeDetail]);

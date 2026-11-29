@@ -12,6 +12,7 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import * as db from "./db";
 import type { Novel } from "../drizzle/schema";
+import { resolvePublishedEpisodeDisplayUpdatedAt } from "./novelDisplayTimestamp";
 import * as leaseService from "./services/readingLease";
 import { sdk } from "./_core/sdk";
 import * as sessionRegistryModule from "./services/sessionRegistry";
@@ -597,9 +598,10 @@ export const appRouter = router({
 
       // One grouped query across homepage novels: public last-updated time
       // includes published episode changes, without changing the ranking.
+      const asOf = new Date();
       const datedNovels = await db.withPublishedEpisodeUpdateTime([
         ...popularNovels, ...newNovels, ...freeNovels, ...finishedNovels,
-      ]);
+      ], asOf);
       const updatedAtById = new Map(datedNovels.map(row => [row.id, row.displayUpdatedAt]));
       const withDisplayTime = (rows: typeof popularNovels) =>
         rows.map(row => ({ ...row, displayUpdatedAt: updatedAtById.get(row.id) ?? row.createdAt }));
@@ -612,7 +614,10 @@ export const appRouter = router({
         popularNovels: withDisplayTime(popularNovels),
         newNovels: withDisplayTime(newNovels),
         freeNovels: withDisplayTime(freeNovels),
-        latestEpisodes,
+        latestEpisodes: latestEpisodes.map(episode => ({
+          ...episode,
+          displayUpdatedAt: resolvePublishedEpisodeDisplayUpdatedAt(episode, asOf),
+        })),
         finishedNovels: withDisplayTime(finishedNovels),
         banners,
       };
@@ -839,6 +844,7 @@ export const appRouter = router({
       // Novel TOC is a public storefront surface. Never expose staged/draft rows
       // here; admin preview of unpublished content belongs in admin/workspace UI.
       const episodes = allEpisodes.filter((ep: any) => ep.isPublished === true);
+      const asOf = new Date();
       const isAdmin = ctx.user?.role === "admin";
       const userId = ctx.user?.id;
       // Anonymous readers must be able to see the published TOC. Entitlement
@@ -919,6 +925,7 @@ export const appRouter = router({
 
           return {
             ...safeEpisode,
+            displayUpdatedAt: resolvePublishedEpisodeDisplayUpdatedAt(ep, asOf),
             isFree,
             hasPurchased,
             isPurchased: hasPurchased,

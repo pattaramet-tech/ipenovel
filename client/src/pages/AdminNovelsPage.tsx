@@ -503,7 +503,7 @@ export default function AdminNovelsPage() {
                       <span className="text-sm text-slate-600 capitalize">{novel.storyStatus}</span>
                     </td>
                     <td className="px-6 py-4 text-xs text-slate-600">{formatContentTimestamp(novel.createdAt) ?? "—"}</td>
-                    <td className="px-6 py-4 text-xs text-slate-600">{formatContentTimestamp(novel.displayUpdatedAt ?? novel.updatedAt) ?? "—"}</td>
+                    <td className="px-6 py-4 text-xs text-slate-600">{formatContentTimestamp(novel.displayUpdatedAt) ?? "—"}</td>
                     <td className="px-6 py-4">
                       <div className="flex items-center gap-2">
                         <Button

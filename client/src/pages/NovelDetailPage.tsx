@@ -19,7 +19,7 @@ import {
 } from "@/utils/episodeUtils";
 import { useDocumentHead } from "@/hooks/useDocumentHead";
 import { buildCanonicalUrl, buildNovelMetaDescription, SITE_NAME } from "@/lib/seo";
-import { formatContentTimestamp, publishedEpisodeDisplayTime } from "@/lib/formatContentTimestamp";
+import { formatContentTimestamp } from "@/lib/formatContentTimestamp";
 import { usePublicStorefrontPageThemeProps } from "@/contexts/PublicThemeContext";
 
 export default function NovelDetailPage() {
@@ -518,8 +518,8 @@ export default function NovelDetailPage() {
                 </Badge>
               )}
             </div>
-            {formatContentTimestamp(publishedEpisodeDisplayTime(episode)) && (
-              <p className="text-xs text-muted-foreground">อัปเดตล่าสุด: {formatContentTimestamp(publishedEpisodeDisplayTime(episode))}</p>
+            {formatContentTimestamp(episode.displayUpdatedAt) && (
+              <p className="text-xs text-muted-foreground">อัปเดตล่าสุด: {formatContentTimestamp(episode.displayUpdatedAt)}</p>
             )}
             {isPurchased && episode.progressPercent > 0 && (
               <p className="text-xs text-blue-600">
@@ -644,8 +644,8 @@ export default function NovelDetailPage() {
                 </Badge>
               )}
             </div>
-            {formatContentTimestamp(publishedEpisodeDisplayTime(episode)) && (
-              <p className="text-xs text-muted-foreground">อัปเดตล่าสุด: {formatContentTimestamp(publishedEpisodeDisplayTime(episode))}</p>
+            {formatContentTimestamp(episode.displayUpdatedAt) && (
+              <p className="text-xs text-muted-foreground">อัปเดตล่าสุด: {formatContentTimestamp(episode.displayUpdatedAt)}</p>
             )}
             {!isFree && !isPurchased && (
               <p className="text-xs text-muted-foreground">
@@ -928,8 +928,8 @@ export default function NovelDetailPage() {
             )}
 
             <p className="text-base text-muted-foreground mb-4 leading-relaxed">{novel?.novel?.description || t("novel.noDescription")}</p>
-            {formatContentTimestamp(novel.novel.displayUpdatedAt ?? novel.novel.updatedAt) && (
-              <p className="text-sm text-muted-foreground mb-6">อัปเดตล่าสุด: {formatContentTimestamp(novel.novel.displayUpdatedAt ?? novel.novel.updatedAt)}</p>
+            {formatContentTimestamp(novel.novel.displayUpdatedAt) && (
+              <p className="text-sm text-muted-foreground mb-6">อัปเดตล่าสุด: {formatContentTimestamp(novel.novel.displayUpdatedAt)}</p>
             )}
 
             {/* Episode Stats */}

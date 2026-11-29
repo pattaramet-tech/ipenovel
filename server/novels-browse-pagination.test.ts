@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { episodes, novels } from "../drizzle/schema";
 import * as db from "./db";
 import { getDb, escapeLikePattern } from "./db";
 import { appRouter } from "./routers";
@@ -144,6 +146,8 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
   const novelIds: number[] = [];
   const episodeIds: number[] = [];
   let freeNovelId: number;
+  const freeNovelCreatedAt = new Date("2024-01-01T10:00:00Z");
+  const freeEpisodePublishedAt = new Date("2024-01-02T10:00:00Z");
 
   beforeAll(async () => {
     const database = await getDb();
@@ -179,7 +183,16 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
       price: "0.00",
       isFree: true,
     });
-    episodeIds.push((epResult as any)[0]?.insertId ?? (epResult as any).insertId);
+    episodeIds.push(epResult.id ?? epResult[0]?.insertId ?? epResult.insertId);
+    // Fixed, distinct timestamps: a regression returning novel.createdAt must fail.
+    await database.update(novels).set({
+      createdAt: freeNovelCreatedAt, updatedAt: freeNovelCreatedAt,
+    }).where(eq(novels.id, freeNovelId));
+    await database.update(episodes).set({
+      createdAt: freeNovelCreatedAt,
+      publishedAt: freeEpisodePublishedAt,
+      updatedAt: freeEpisodePublishedAt,
+    }).where(eq(episodes.novelId, freeNovelId));
   }, 30000);
 
   afterAll(async () => {
@@ -324,11 +337,11 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
       expect(item.displayUpdatedAt.getTime(), `novel ${item.slug}`).toBe(item.createdAt.getTime());
     }
 
-    // The FREE fixture HAS a published free episode: its display time is
-    // derived from that episode (>= the novel's creation time), never the
-    // raw novel-row value alone.
+    // Distinct fixed dates prove the aggregate did not just return creation time.
+    // The dedicated lifecycle integration suite fails closed without a test DB.
     const free = await db.getBrowseCatalog({ sort: "new", filter: "all", search: FREE_TAG, limit: 1, offset: 0 });
     expect(free.items.length).toBe(1);
-    expect(free.items[0].displayUpdatedAt.getTime()).toBeGreaterThanOrEqual(free.items[0].createdAt.getTime());
+    expect(free.items[0].createdAt.getTime()).toBe(freeNovelCreatedAt.getTime());
+    expect(free.items[0].displayUpdatedAt.getTime()).toBe(freeEpisodePublishedAt.getTime());
   });
 });

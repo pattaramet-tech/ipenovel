@@ -672,9 +672,12 @@ export async function searchNovelsForAdmin(query?: string, limit: number = 30, o
  * queries. No schema mutation or changes to createdAt-based sort order.
  */
 export async function withPublishedEpisodeUpdateTime<T extends { id: number; createdAt: Date; updatedAt: Date }>(
-  rows: T[]
+  rows: T[],
+  asOf: Date = new Date()
 ): Promise<Array<T & { displayUpdatedAt: Date }>> {
   if (rows.length === 0) return [];
+  // One cutoff for every batch; compare epoch seconds to avoid session TZ drift.
+  const asOfEpoch = Math.floor(asOf.getTime() / 1000);
   const database = await getDb();
   if (!database) return rows.map(row => ({ ...row, displayUpdatedAt: row.createdAt }));
 
@@ -685,14 +688,21 @@ export async function withPublishedEpisodeUpdateTime<T extends { id: number; cre
     const updates = await database
       .select({
         novelId: episodes.novelId,
-        // Preserve the original publish time even when the episode was prepared
-        // before its publishedAt date; later edits advance updatedAt.
-        latestUpdatedEpoch: sql<number>`MAX(UNIX_TIMESTAMP(GREATEST(${episodes.updatedAt}, COALESCE(${episodes.publishedAt}, ${episodes.createdAt}))))`,
+        // Ignore future edits rather than clamping them to the request time.
+        // A future publication is not activity yet, even if isPublished is true.
+        latestUpdatedEpoch: sql<number>`MAX(UNIX_TIMESTAMP(GREATEST(
+          COALESCE(${episodes.publishedAt}, ${episodes.createdAt}),
+          CASE WHEN UNIX_TIMESTAMP(${episodes.updatedAt}) <= ${asOfEpoch}
+            THEN ${episodes.updatedAt}
+            ELSE COALESCE(${episodes.publishedAt}, ${episodes.createdAt})
+          END
+        )))`,
       })
       .from(episodes)
       .where(and(
         inArray(episodes.novelId, ids.slice(offset, offset + 200)),
-        eq(episodes.isPublished, true)
+        eq(episodes.isPublished, true),
+        sql`UNIX_TIMESTAMP(COALESCE(${episodes.publishedAt}, ${episodes.createdAt})) <= ${asOfEpoch}`
       ))
       .groupBy(episodes.novelId);
     for (const row of updates) {
@@ -704,7 +714,7 @@ export async function withPublishedEpisodeUpdateTime<T extends { id: number; cre
   }
   return rows.map(row => ({
     ...row,
-    displayUpdatedAt: resolveNovelDisplayUpdatedAt(row.createdAt, latestByNovel.get(row.id)),
+    displayUpdatedAt: resolveNovelDisplayUpdatedAt(row.createdAt, latestByNovel.get(row.id), asOf),
   }));
 }
 

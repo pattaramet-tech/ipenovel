@@ -19,12 +19,27 @@ describe("IpeNovel public/admin timestamp display contract", () => {
     const home = source("client/src/pages/Home.tsx");
     const catalog = source("client/src/pages/NovelsPage.tsx");
     const detail = source("client/src/pages/NovelDetailPage.tsx");
-    expect(home).toContain("updatedAt={publishedEpisodeDisplayTime(episode)}");
-    expect(home).toContain("updatedAt={novel.displayUpdatedAt ?? novel.updatedAt}");
-    expect(catalog).toContain("updatedAt={novel.displayUpdatedAt ?? novel.updatedAt}");
-    expect(detail).toContain("formatContentTimestamp(novel.novel.displayUpdatedAt ?? novel.novel.updatedAt)");
-    expect(detail).toContain("formatContentTimestamp(publishedEpisodeDisplayTime(episode))");
+    expect(home).toContain("updatedAt={episode.displayUpdatedAt}");
+    expect(home).toContain("updatedAt={novel.displayUpdatedAt}");
+    expect(catalog).toContain("updatedAt={novel.displayUpdatedAt}");
+    expect(detail).toContain("formatContentTimestamp(novel.novel.displayUpdatedAt)");
+    expect(detail).toContain("formatContentTimestamp(episode.displayUpdatedAt)");
     expect(detail).not.toContain("formatContentTimestamp(episode.createdAt)");
+  });
+
+  it("server supplies authoritative timestamps and the public client never recomputes them", () => {
+    const router = source("server/routers.ts");
+    const home = source("client/src/pages/Home.tsx");
+    const detail = source("client/src/pages/NovelDetailPage.tsx");
+    const catalog = source("client/src/pages/NovelsPage.tsx");
+    expect(router).toContain("displayUpdatedAt: resolvePublishedEpisodeDisplayUpdatedAt(episode, asOf)");
+    expect(router).toContain("displayUpdatedAt: resolvePublishedEpisodeDisplayUpdatedAt(ep, asOf)");
+    expect(router).toContain("], asOf);");
+    for (const page of [home, detail, catalog]) {
+      expect(page).not.toContain("publishedEpisodeDisplayTime");
+      expect(page).not.toMatch(/displayUpdatedAt\s*\?\?/);
+    }
+    expect(source("client/src/lib/formatContentTimestamp.ts")).not.toContain("new Date()");
   });
 
   it("admin novel and episode listings show both timestamps", () => {
@@ -32,11 +47,18 @@ describe("IpeNovel public/admin timestamp display contract", () => {
     const episodes = source("client/src/pages/AdminEpisodesPage.tsx");
     const manage = source("client/src/pages/AdminNovelManagePage.tsx");
     expect(novels).toContain("formatContentTimestamp(novel.createdAt)");
-    expect(novels).toContain("formatContentTimestamp(novel.displayUpdatedAt ?? novel.updatedAt)");
+    expect(novels).toContain("formatContentTimestamp(novel.displayUpdatedAt)");
     expect(episodes).toContain("formatContentTimestamp(episode.createdAt)");
     expect(episodes).toContain("formatContentTimestamp(episode.updatedAt)");
     expect(manage).toContain("formatContentTimestamp(novel.novel.createdAt)");
+    expect(manage).toContain("formatContentTimestamp(novel.novel.displayUpdatedAt)");
     expect(manage).toContain("formatContentTimestamp(episode.updatedAt)");
+  });
+
+  it("preserves an absent legacy publication timestamp during episode edits", () => {
+    const episodes = source("client/src/pages/AdminEpisodesPage.tsx");
+    expect(episodes).toContain("publishedAt: episodeDetail.publishedAt ? new Date(episodeDetail.publishedAt) : undefined");
+    expect(episodes).toContain("publishedAt: formData.publishedAt || undefined");
   });
 
   it("effective novel update timestamp aggregates published episodes only", () => {
@@ -48,6 +70,8 @@ describe("IpeNovel public/admin timestamp display contract", () => {
     expect(fn).toContain("MAX(UNIX_TIMESTAMP(GREATEST(");
     expect(fn).toContain("COALESCE(${episodes.publishedAt}, ${episodes.createdAt})");
     expect(fn).toContain("eq(episodes.isPublished, true)");
+    expect(fn).toContain("UNIX_TIMESTAMP(COALESCE(${episodes.publishedAt}, ${episodes.createdAt})) <= ${asOfEpoch}");
+    expect(fn).toContain("CASE WHEN UNIX_TIMESTAMP(${episodes.updatedAt}) <= ${asOfEpoch}");
     expect(fn).toContain("resolveNovelDisplayUpdatedAt(row.createdAt");
   });
 });
