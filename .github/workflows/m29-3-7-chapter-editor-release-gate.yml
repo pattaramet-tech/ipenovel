@@ -77,6 +77,7 @@ jobs:
           server/productionStagingReleaseGate.static.test.ts
           server/previewDeployRegressionGate.static.test.ts
 
+
       # IPE-135-R34A (F03): the REAL migration artifact against real MySQL.
       # The PR #135 preview guard only accepts its dedicated database, so the
       # disposable preview database is provisioned here with an account scoped
@@ -103,6 +104,15 @@ jobs:
         run: >-
           pnpm exec vitest run -c vitest.integration.config.ts
           server/notifications/firstEventE2E.integration.test.ts
+
+      # IPE-RELEASE-R02: the notification delivery write point refuses
+      # recipient insertion for guarded merge sources (active merge,
+      # completed merge without release, compensation donor) - real
+      # producer paths, real delivery transactions, both engines.
+      - name: Notification delivery merge-boundary integration regression
+        run: >-
+          pnpm exec vitest run -c vitest.integration.config.ts
+          server/notifications/s6DeliveryMergeGuard.integration.test.ts
 
       - name: Full NQA and Workspace unit regression
         run: >-
@@ -325,6 +335,16 @@ jobs:
           server/e2eSessionHandoff.test.ts
           server/productionStagingReleaseGate.static.test.ts
           server/previewDeployRegressionGate.static.test.ts
+
+      # IPE-RELEASE-R02: the notification delivery merge boundary (guarded
+      # merge sources, completed merges without release, compensation donors
+      # gain no recipient rows), qualified against THIS job's MariaDB 11.4
+      # service. The MySQL engine runs the same suite exactly once in the
+      # verify job above.
+      - name: Notification delivery merge-boundary integration regression (MariaDB)
+        run: >-
+          pnpm exec vitest run -c vitest.integration.config.ts
+          server/notifications/s6DeliveryMergeGuard.integration.test.ts
 
       - name: Package Split bounded inventory integration qualification (MariaDB)
         run: >-

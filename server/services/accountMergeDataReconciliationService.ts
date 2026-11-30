@@ -78,6 +78,31 @@ export const IPE007_UNSUPPORTED_DIRECT_TABLES = [
   "pluginOAuthAuthorizationCodes",
   "pluginAccessGrants",
   "pluginRefreshGrants",
+  // IPE-NOTIFICATIONS (migration 0067): the account's notification life is
+  // per-user delivery state whose cross-table consolidation semantics are
+  // deliberately NOT designed yet. Each table fails closed on its own domain
+  // contract, for the Source AND the Target:
+  //   - notificationPreferences carries UNIQUE(userId, kind): a merge would
+  //     have to decide whose opt-in/opt-out wins - a product decision about
+  //     the target's experience, not a mechanical re-parent;
+  //   - notificationRecipients carries UNIQUE(eventId, userId): both sides of
+  //     a merge routinely hold rows for the SAME fan-out event, so a move
+  //     collides and needs read-state consolidation rules;
+  //   - notificationEvents (targeted rows) and notificationBulkOperations
+  //     (UNIQUE(actorUserId, operationKey)) are the inbox's own history and
+  //     bulk-audit records - moving them would rewrite which account
+  //     performed and received what.
+  // Fail-closed: an account holding ANY notification row refuses the merge
+  // (UNSUPPORTED_OWNERSHIP_DOMAIN) until explicit semantics exist; nothing is
+  // moved or deleted silently, and the rows keep their owner - the source
+  // account continues to exist with its inbox. The mutation surface these
+  // tables are written through carries the IPE-005 classified-mutation guard
+  // (server/notifications/inboxDataStore.ts), so a guarded source cannot gain
+  // more inbox state while a merge is being prepared, either.
+  "notificationEvents",
+  "notificationRecipients",
+  "notificationPreferences",
+  "notificationBulkOperations",
 ] as const;
 
 export const IPE007_HANDLED_INDIRECT_TABLES = ["cartItems"] as const;
@@ -85,6 +110,16 @@ export const IPE007_PRESERVED_VIA_ORDER_TABLES = [
   "orderItems",
   "payments",
   "orderHistory",
+  // IPE-NOTIFICATIONS: children that follow their classified parent by
+  // eventId exactly like these order children follow orderId -
+  // notificationOutbox is UNIQUE(eventId) (1:1 with its event) and
+  // notificationDigestEpisodes hangs off the event's episode list. With the
+  // direct notification domain failed closed above, the parent (and with it
+  // the whole event identity) stays with its owner, so these children never
+  // move today; when notification merge semantics are designed, they follow
+  // the re-parented events the same way.
+  "notificationOutbox",
+  "notificationDigestEpisodes",
 ] as const;
 
 type DataFaultPoint =

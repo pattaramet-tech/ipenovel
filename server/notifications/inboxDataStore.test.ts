@@ -10,6 +10,18 @@ function sqlHarness(options: { missingSequence?: boolean; affected?: unknown } =
   const trace: string[] = [];
   let operation: PersistedBulkOperation | null = null;
   const tx = {
+    // The IPE-005 classified-mutation guard (users-row FOR UPDATE, the
+    // account's merge cases, historical compensations). The fixture actor has
+    // no merge case, so the guard passes: the users lock resolves one row,
+    // the case/compensation reads come back empty.
+    execute: async (query: unknown) => {
+      const text = JSON.stringify((query as any)?.queryChunks ?? "");
+      if (text.includes("FROM users")) {
+        trace.push("merge-guard");
+        return [{ id: 7 }];
+      }
+      return [];
+    },
     select: () => ({
       from: (table: unknown) => ({
         where: () => ({
@@ -69,8 +81,8 @@ describe("notification SQL bulk adapter (mocked SQL; not a DB integration)", () 
     const first = await executeInboxBulkOperation(store.bulk, 7, key, "mark_all_read", now);
     expect(first).toMatchObject({ affected: 2, replay: false, cutoffSequence: 10n });
     expect(h.trace).toEqual([
-      "sequence-lock", "operation-lock", "insert-operation",
-      "update-recipients", "complete-operation",
+      "sequence-lock", "merge-guard", "operation-lock", "insert-operation",
+      "merge-guard", "update-recipients", "complete-operation",
     ]);
     expect(h.getOperation()).toMatchObject({ state: "completed", cutoffSequence: 10n, affected: 2 });
     const second = await executeInboxBulkOperation(store.bulk, 7, key, "mark_all_read", now);
@@ -99,6 +111,14 @@ describe("notification SQL bulk adapter (mocked SQL; not a DB integration)", () 
   it("serializes preference changes behind the shared delivery sequence lock", async () => {
     const trace:string[]=[];
     const tx:any={
+      execute: async (query: unknown) => {
+        const text = JSON.stringify((query as any)?.queryChunks ?? "");
+        if (text.includes("FROM users")) {
+          trace.push("merge-guard");
+          return [{ id: 7 }];
+        }
+        return [];
+      },
       select:()=>({from:(table:unknown)=>({where:()=>({limit:()=>({
         for:async()=>{expect(table).toBe(notificationSequence);trace.push("sequence-lock");return [{next:11n}];},
       })})})}),
@@ -106,7 +126,7 @@ describe("notification SQL bulk adapter (mocked SQL; not a DB integration)", () 
     };
     const store=createInboxDataStore({transaction:async(fn:any)=>fn(tx)});
     await store.setOwnPreference(7,"order_completed",false);
-    expect(trace).toEqual(["sequence-lock","write-pref"]);
+    expect(trace).toEqual(["sequence-lock","merge-guard","write-pref"]);
   });
 
   it("fails closed without the sequence seed before changing consent", async () => {
