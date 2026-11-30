@@ -23,6 +23,10 @@ function fakeDb(selectionRows: any[][] = [], writeCount = 1) {
   };
   const db: any = {
     select: vi.fn(makeQuery),
+    // The shared-locking revalidation reads (users/novels/wishlists) run as
+    // raw parameterized SQL through execute - same queue, same order as the
+    // drizzle selects they replaced.
+    execute: vi.fn(async () => queue.shift() ?? []),
     insert: vi.fn((table: any) => ({
       values: async (values: any) => { inserts.push({ table, values }); return [{ insertId: 1 }]; },
     })),
@@ -195,7 +199,7 @@ describe("isolated fenced SQL notification delivery adapter", () => {
       [{ id: 1n }], [{ next: 7n }],
       [{ kind: novel.kind, sourceId: "5", targetUserId: null, occurredAt: new Date("2026-10-25T00:00:00Z") }],
       [], [{ id: 2, role: "user" }],
-      [{ authorUserId: 99, status: "published" }], [],
+      [{ authorUserId: 99, publicationStatus: "published" }], [],
     ]);
     const store = createSqlNotificationDeliveryStore(f.db, reader, {
       catalogFanoutEnabled: true, checkinRemindersEnabled: false,
@@ -210,7 +214,7 @@ describe("isolated fenced SQL notification delivery adapter", () => {
       [{ id: 1n }], [{ next: 7n }],
       [{ kind: novelEvent.kind, sourceId: "5", targetUserId: null, occurredAt: new Date("2026-10-25T00:00:00Z") }],
       [], [{ id: 2, role: "user" }],
-      [{ authorUserId: 99, status: "archived" }], [],
+      [{ authorUserId: 99, publicationStatus: "archived" }], [],
     ]);
     const store = createSqlNotificationDeliveryStore(f.db, reader, {
       catalogFanoutEnabled: true, checkinRemindersEnabled: false,
@@ -225,7 +229,7 @@ describe("isolated fenced SQL notification delivery adapter", () => {
       [{ id: 1n }], [{ next: 7n }],
       [{ kind: novelEvent.kind, sourceId: "5", targetUserId: null, occurredAt: new Date("2026-10-25T00:00:00Z") }],
       [], [{ id: 2, role: "user" }],
-      [{ authorUserId: 2, status: "published" }],
+      [{ authorUserId: 2, publicationStatus: "published" }],
     ]);
     const store = createSqlNotificationDeliveryStore(f.db, reader, {
       catalogFanoutEnabled: true, checkinRemindersEnabled: false,
@@ -240,7 +244,7 @@ describe("isolated fenced SQL notification delivery adapter", () => {
       [{ id: 1n }], [{ next: 7n }],
       [{ kind: digest.kind, sourceId: "5_ep7_0", targetUserId: null, occurredAt: new Date("2026-10-25T00:00:00Z") }],
       [], [{ id: 2, role: "user" }],
-      [{ authorUserId: 99, status: "published" }], [],
+      [{ authorUserId: 99, publicationStatus: "published" }], [],
     ]);
     const store = createSqlNotificationDeliveryStore(f.db, reader, {
       catalogFanoutEnabled: true, checkinRemindersEnabled: false,
@@ -256,7 +260,7 @@ describe("isolated fenced SQL notification delivery adapter", () => {
       [{ id: 1n }], [{ next: 7n }],
       [{ kind: digest.kind, sourceId: "5_ep7_0", targetUserId: null, occurredAt: eventAt }],
       [], [{ id: 2, role: "user" }],
-      [{ authorUserId: 99, status: "published" }],
+      [{ authorUserId: 99, publicationStatus: "published" }],
       [{ createdAt: new Date("2026-10-25T00:00:00Z") }],
     ]);
     const store = createSqlNotificationDeliveryStore(f.db, reader, {
@@ -272,7 +276,7 @@ describe("isolated fenced SQL notification delivery adapter", () => {
       [{ id: 1n }], [{ next: 7n }],
       [{ kind: digest.kind, sourceId: "5_ep7_0", targetUserId: null, occurredAt: new Date("2026-10-25T00:00:00Z") }],
       [], [{ id: 2, role: "user" }],
-      [{ authorUserId: 99, status: "published" }],
+      [{ authorUserId: 99, publicationStatus: "published" }],
       [{ createdAt: new Date("2026-10-24T00:00:00Z") }],
       [{ enabled: true, updatedAt: new Date("2026-10-24T00:00:00Z") }],
     ]);

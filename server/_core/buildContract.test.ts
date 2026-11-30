@@ -456,12 +456,19 @@ describe("build pipeline wiring", () => {
   });
 
   it("F02 - `pnpm build` with an unknown target exits 1 before Vite starts and leaves the existing dist/ byte-identical", () => {
-    // The real pipeline entry, exactly as a build job runs it.
+    // The real pipeline entry, exactly as a build job runs it: `pnpm build`.
     const dist = path.join(repoRoot, "dist");
     const before = snapshotDirectory(dist);
     const env: Record<string, string | undefined> = { ...process.env, CI: "1" };
     delete env.IPE_BUILD_TARGET;
-    const pnpmEntry = process.env.npm_execpath;
+    // npm_execpath points at the pnpm entry ONLY when this suite itself was
+    // launched by a pnpm run script (`pnpm test`). Through other launchers it
+    // points at npm's own CLI - release-gate-check.mjs spawns the suite via
+    // `npx vitest run`, and `node <npm-cli> build` answers "Unknown command:
+    // build" instead of running the repo build. Only trust it when it really
+    // is pnpm; otherwise run `pnpm` from PATH, exactly as a build job does.
+    const npmExecpath = process.env.npm_execpath ?? "";
+    const pnpmEntry = /pnpm\.(?:cjs|mjs|js)$/i.test(npmExecpath) ? npmExecpath : "";
     const result = pnpmEntry
       ? spawnSync(process.execPath, [pnpmEntry, "build"], { cwd: repoRoot, env: { ...env, IPE_BUILD_TARGET: "not-a-known-target" }, encoding: "utf8", timeout: 240_000 })
       : spawnSync("pnpm", ["build"], { cwd: repoRoot, env: { ...env, IPE_BUILD_TARGET: "not-a-known-target" }, encoding: "utf8", timeout: 240_000, shell: true });

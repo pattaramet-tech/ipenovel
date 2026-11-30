@@ -44,6 +44,18 @@ const pluginStoreSource = fs.readFileSync(
   path.join(root, "plugin", "store.ts"),
   "utf8"
 );
+// IPE-NOTIFICATIONS: the notifications module owns the mutation surface of
+// its classified tables - the inbox data store is the only place user-owned
+// notification rows mutate, and the event-outbox adapter is the only place
+// events/outbox/digest rows are written.
+const notificationsInboxStoreSource = fs.readFileSync(
+  path.join(root, "notifications", "inboxDataStore.ts"),
+  "utf8"
+);
+const notificationsEventOutboxSource = fs.readFileSync(
+  path.join(root, "notifications", "eventOutboxStore.ts"),
+  "utf8"
+);
 
 /**
  * IPE-005 reflection coverage.
@@ -162,6 +174,42 @@ const productionGuardEvidence: Record<string, string[]> = {
     "assertAccountMergeClassifiedMutationAllowed(userId, tx)",
     ".insert(packageUpgradeCreditItems)",
   ],
+  // IPE-NOTIFICATIONS (migration 0067): every write to the notification
+  // tables flows through two narrow production boundaries. User-owned inbox
+  // mutations (bulk mark-read/dismiss, single mark-read, preference
+  // opt-in/out) run inside server/notifications/inboxDataStore.ts under the
+  // classified-mutation guard for the acting account. Event ingress (events,
+  // their 1:1 outbox row, and the digest episode list) runs inside
+  // server/notifications/eventOutboxStore.ts within the producing domain
+  // transaction - order completion, wallet approval and episode purchase all
+  // already assert the classified user those rows belong to (see
+  // routers.ts/approvalService), and fan-out rows carry targetUserId NULL,
+  // which the classification deliberately does not attribute to any account.
+  // The delivery runtime only ever INSERTS new recipient rows for the
+  // targeted or fanned-out users; under the fail-closed merge partition
+  // (IPE007_UNSUPPORTED_DIRECT_TABLES in
+  // accountMergeDataReconciliationService.ts) a merge is refused whenever
+  // the source holds any notification row, so such late insertions cannot
+  // move data across accounts either way.
+  notificationEvents: [
+    "tx.insert(notificationEvents)",
+    "assertAccountMergeClassifiedMutationAllowed(userId, tx)",
+  ],
+  notificationOutbox: ["tx.insert(notificationOutbox)"],
+  notificationDigestEpisodes: ["tx.insert(notificationDigestEpisodes)"],
+  notificationRecipients: [
+    "tx.update(recipients)",
+    "assertAccountMergeClassifiedMutationAllowed(op.actorUserId,tx)",
+    "assertAccountMergeClassifiedMutationAllowed(userId, tx)",
+  ],
+  notificationPreferences: [
+    "tx.insert(prefs)",
+    "assertAccountMergeClassifiedMutationAllowed(userId, tx)",
+  ],
+  notificationBulkOperations: [
+    "tx.insert(ops)",
+    "assertAccountMergeClassifiedMutationAllowed(userId, tx)",
+  ],
 };
 
 const allProductionSources = [
@@ -180,6 +228,11 @@ const allProductionSources = [
   // IPE-PLUGIN-001B: the plugin namespace owns the mutation surface for its
   // classified tables - its store is the production guard site.
   pluginStoreSource,
+  // IPE-NOTIFICATIONS: same pattern - the inbox data store and the event
+  // outbox adapter own the mutation surface for the classified notification
+  // tables.
+  notificationsInboxStoreSource,
+  notificationsEventOutboxSource,
 ].join("\n");
 
 function classifiedTableSet(): Set<string> {
