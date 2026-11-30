@@ -23,7 +23,7 @@
  * and then sees the committed merge and skips - never a stranded row.
  */
 import { afterEach, describe, expect, it } from "vitest";
-import { count, eq, sql } from "drizzle-orm";
+import { count, eq, inArray, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import mysql from "mysql2/promise";
 import {
@@ -91,7 +91,7 @@ async function cleanup() {
   const t = requireTestDb();
   const keyRows = tracked.eventKeys.length > 0
     ? await t.select({ id: notificationEvents.id }).from(notificationEvents)
-        .where(eq(notificationEvents.eventKey, tracked.eventKeys[0])).catch(() => [])
+        .where(inArray(notificationEvents.eventKey, tracked.eventKeys)).catch(() => [])
     : [];
   for (const row of keyRows) {
     await t.delete(notificationRecipients).where(eq(notificationRecipients.eventId, row.id)).catch(() => {});
