@@ -8,7 +8,15 @@ const claimed: ClaimedEvent = {
   kind: "order_completed", leaseToken: "fenced-token", attempt: 1, audienceCursor: null,
 };
 
-function fakeDb(selectionRows: any[][] = [], writeCount = 1) {
+function fakeDb(
+  selectionRows: any[][] = [],
+  writeCount = 1,
+  shared: {
+    /** rows for the LOCK IN SHARE MODE users re-check (IPE-RELEASE-R02). */
+    mergeCases?: any[] | null;
+    donorCompensations?: any[] | null;
+  } = {}
+) {
   const queue = [...selectionRows];
   const inserts: Array<{ table: any; values: any }> = [];
   const updates: Array<{ table: any; values: any }> = [];
@@ -23,10 +31,19 @@ function fakeDb(selectionRows: any[][] = [], writeCount = 1) {
   };
   const db: any = {
     select: vi.fn(makeQuery),
-    // The shared-locking revalidation reads (users/novels/wishlists) run as
-    // raw parameterized SQL through execute - same queue, same order as the
-    // drizzle selects they replaced.
-    execute: vi.fn(async () => queue.shift() ?? []),
+    // The shared-locking revalidation reads (users/novels/wishlists) and the
+    // IPE-RELEASE-R02 merge-block assessment (accountMergeCases +
+    // accountMergeCompensations) run as raw parameterized SQL through
+    // execute, dispatched by the table each query names.
+    execute: vi.fn(async (query: unknown) => {
+      const text = JSON.stringify((query as any)?.queryChunks ?? "");
+      if (text.includes("FROM accountMergeCases")) return shared.mergeCases ?? [];
+      if (text.includes("FROM accountMergeCompensations")) return shared.donorCompensations ?? [];
+      if (text.includes("FROM users") || text.includes("FROM novels") || text.includes("FROM wishlists")) {
+        return queue.shift() ?? [];
+      }
+      throw Error("Unexpected raw notification query: " + text.slice(0, 120));
+    }),
     insert: vi.fn((table: any) => ({
       values: async (values: any) => { inserts.push({ table, values }); return [{ insertId: 1 }]; },
     })),
@@ -325,5 +342,72 @@ describe("isolated fenced SQL notification delivery adapter", () => {
     await expect(store.deadLetter({ ...claimed, eventId: "1 OR 1=1" }, "DELIVERY_ERROR"))
       .rejects.toThrow("event ID");
     expect(f.updates).toHaveLength(0);
+  });
+
+  // IPE-RELEASE-R02: the delivery runtime must not create recipient rows for
+  // accounts whose notification life is closed (active merge source,
+  // completed merge without a valid historical-compensation release,
+  // historical compensation donor). "ineligible" completes the delivery -
+  // never a permanent retry loop.
+  it("IPE-RELEASE-R02: an active merge source is never inserted - reported ineligible", async () => {
+    const f = fakeDb([
+      [{ id: BigInt("1") }], [{ next: BigInt("7") }],
+      [{ kind: claimed.kind, targetUserId: 2, occurredAt: new Date("2026-10-25T00:00:00Z") }], [],
+      [{ id: 2, role: "user" }],
+    ], 1, { mergeCases: [[{ id: 9, status: "in_progress" }]] });
+    const store = createSqlNotificationDeliveryStore(f.db, reader);
+    expect(await store.insertRecipientIfAbsent(claimed, 2)).toBe("ineligible");
+    expect(f.inserts).toHaveLength(0);
+    expect(f.updates).toHaveLength(0);
+  });
+
+  it("IPE-RELEASE-R02: a completed merge without a compensation release is never inserted", async () => {
+    const f = fakeDb([
+      [{ id: BigInt("1") }], [{ next: BigInt("7") }],
+      [{ kind: claimed.kind, targetUserId: 2, occurredAt: new Date("2026-10-25T00:00:00Z") }], [],
+      [{ id: 2, role: "user" }],
+    ], 1, { mergeCases: [[{ id: 9, status: "completed" }]] });
+    const store = createSqlNotificationDeliveryStore(f.db, reader);
+    expect(await store.insertRecipientIfAbsent(claimed, 2)).toBe("ineligible");
+    expect(f.inserts).toHaveLength(0);
+  });
+
+  it("IPE-RELEASE-R02: a historical compensation donor is never inserted", async () => {
+    const f = fakeDb([
+      [{ id: BigInt("1") }], [{ next: BigInt("7") }],
+      [{ kind: claimed.kind, targetUserId: 2, occurredAt: new Date("2026-10-25T00:00:00Z") }], [],
+      [{ id: 2, role: "user" }],
+    ], 1, { donorCompensations: [[{ id: 3, historicalMergeCaseId: 2, status: "completed" }]] });
+    const store = createSqlNotificationDeliveryStore(f.db, reader);
+    expect(await store.insertRecipientIfAbsent(claimed, 2)).toBe("ineligible");
+    expect(f.inserts).toHaveLength(0);
+  });
+
+  it("IPE-RELEASE-R02: a cancelled merge does not block delivery", async () => {
+    const f = fakeDb([
+      [{ id: BigInt("1") }], [{ next: BigInt("7") }],
+      [{ kind: claimed.kind, targetUserId: 2, occurredAt: new Date("2026-10-25T00:00:00Z") }], [],
+      [{ id: 2, role: "user" }],
+    ], 1, { mergeCases: [[{ id: 9, status: "cancelled" }]] });
+    const store = createSqlNotificationDeliveryStore(f.db, reader);
+    expect(await store.insertRecipientIfAbsent(claimed, 2)).toBe("created");
+    expect(f.inserts).toHaveLength(1);
+  });
+
+  it("IPE-RELEASE-R02: a completed merge WITH a valid compensation release still delivers", async () => {
+    const f = fakeDb([
+      [{ id: BigInt("1") }], [{ next: BigInt("7") }],
+      [{ kind: claimed.kind, targetUserId: 2, occurredAt: new Date("2026-10-25T00:00:00Z") }], [],
+      [{ id: 2, role: "user" }],
+      [{ compensationId: 1, historicalMergeCaseId: 9, receiptHistoricalMergeCaseId: 9,
+         recoveryRequestId: 4, receiptRecoveryRequestId: 4, survivorUserId: 2,
+         receiptSurvivorUserId: 2, donorUserId: 3, receiptDonorUserId: 3,
+         googleIdentityId: 8, receiptGoogleIdentityId: 8,
+         expectedSnapshotDigest: "digest", receiptExpectedSnapshotDigest: "digest" }],
+      [{ enabled: true, updatedAt: new Date("2026-10-24T00:00:00Z") }],
+    ], 1, { mergeCases: [[{ id: 9, status: "completed" }]] });
+    const store = createSqlNotificationDeliveryStore(f.db, reader);
+    expect(await store.insertRecipientIfAbsent(claimed, 2)).toBe("created");
+    expect(f.inserts).toHaveLength(1);
   });
 });

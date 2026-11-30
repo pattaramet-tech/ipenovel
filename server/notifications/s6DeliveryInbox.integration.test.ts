@@ -677,7 +677,16 @@ describe("S6 gates fail closed before any delivery SQL (D17-D19)", () => {
     const eventKey = `notification:v1:wallet_topup_approved:wallet_topups:${topupId}:credited`;
     tracked.eventKeys.push(eventKey);
     const t = requireTestDb();
-    const before = (await t.select().from(notificationOutbox))[0];
+    // Read THIS event's outbox row: a table-wide unfiltered read can
+    // return a row another test deliberately left leased, which says
+    // nothing about the gates under test here.
+    const ownOutboxRow = async () => {
+      const event = (await t.select({ id: notificationEvents.id }).from(notificationEvents)
+        .where(eq(notificationEvents.eventKey, eventKey)))[0];
+      return (await t.select().from(notificationOutbox)
+        .where(eq(notificationOutbox.eventId, event.id)))[0];
+    };
+    const before = await ownOutboxRow();
 
     const masterOff = createNotificationDeliveryRunner(makeStore(), {
       notificationsEnabled: false, deliveryEnabled: true,
@@ -691,7 +700,7 @@ describe("S6 gates fail closed before any delivery SQL (D17-D19)", () => {
     });
     await expect(deliveryOff()).resolves.toEqual({ status: "disabled" });
 
-    const after = (await t.select().from(notificationOutbox))[0];
+    const after = await ownOutboxRow();
     expect(after.attempt).toBe(before.attempt);
     expect(after.state).toBe(before.state);
     expect(after.leaseToken).toBeNull();

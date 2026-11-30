@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, lte, or, sql } from "drizzle-orm";
 import { novels, users, wishlists } from "../../drizzle/schema";
+import { readAccountMergeDeliveryBlock } from "../db";
 import { NOTIFICATION_KINDS, NOTIFICATION_PREFERENCE_DESCRIPTIONS } from "@shared/notificationKindCatalog";
 import type { NotificationKind } from "./contract";
 import { isEligibleNotificationPreference } from "./audiencePolicy";
@@ -252,6 +253,13 @@ export function createSqlNotificationDeliveryStore(
           sql`SELECT id, role FROM users WHERE id = ${userId} LIMIT 1 LOCK IN SHARE MODE`
         ));
         if (accountRows.length === 0) return "ineligible";
+        // IPE-RELEASE-R02: a recipient row is a classified mutation of the
+        // acting account. Active merge sources, completed merges without a
+        // valid historical-compensation release, and historical compensation
+        // donors must not gain inbox rows. "ineligible" is counted by the
+        // tick and completes the delivery - never a permanent retry loop.
+        const mergeBlock = await readAccountMergeDeliveryBlock(userId, tx);
+        if (mergeBlock.blocked) return "ineligible";
         const account = [{ id: Number(accountRows[0].id), role: String(accountRows[0].role) }];
         if (isPublicFanout && account[0].role === "author") {
           // A role flip to author between paging and insertion re-applies
