@@ -38,7 +38,13 @@ function fakeDb(
     execute: vi.fn(async (query: unknown) => {
       const text = JSON.stringify((query as any)?.queryChunks ?? "");
       if (text.includes("FROM accountMergeCases")) return shared.mergeCases ?? [];
-      if (text.includes("FROM accountMergeCompensations")) return shared.donorCompensations ?? [];
+      if (text.includes("FROM accountMergeCompensations")) {
+        // The release check JOINs the receipts table: its rows are fed
+        // through the same ordered queue as the drizzle selects. The donor
+        // read has no join and answers from its own fixture.
+        if (text.includes("INNER JOIN")) return queue.shift() ?? [];
+        return shared.donorCompensations ?? [];
+      }
       if (text.includes("FROM users") || text.includes("FROM novels") || text.includes("FROM wishlists")) {
         return queue.shift() ?? [];
       }

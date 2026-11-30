@@ -24,6 +24,8 @@
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { count, eq, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/mysql2";
+import mysql from "mysql2/promise";
 import {
   accountMergeCases,
   accountMergeCompensations,
@@ -32,10 +34,13 @@ import {
   notificationOutbox,
   notificationPreferences,
   notificationRecipients,
+  topupLogs,
   users,
+  walletTopups,
 } from "../../drizzle/schema";
 import * as db from "../db";
 import { IPE007_UNSUPPORTED_DIRECT_TABLES } from "../services/accountMergeDataReconciliationService";
+import { buildTestDbConnectionOptions, parseTestDbTransportMode } from "../test-helpers/testDbConnectionOptions";
 import { createSqlNotificationDeliveryStore } from "./sqlDeliveryStore";
 import { createQualifiedSqlAudienceReader } from "./sqlAudienceReader";
 import { runInAppDeliveryTick, DEFAULT_DELIVERY_LIMITS, type DeliveryLimits } from "./deliveryPolicy";
@@ -356,5 +361,105 @@ describe("S6 delivery merge boundary (IPE-RELEASE-R02)", () => {
     expect(preferenceRow).toBeDefined();
     expect(preferenceRow!.targetCount).toBeGreaterThanOrEqual(1);
     expect(inventory.length).toBeGreaterThan(0);
+  });
+
+  it("MG8 (tick): an ineligible-only event is COMPLETED by one tick - never retried, no recipient", async () => {
+    const user = trackUser(await createTestUser());
+    await approvedTopupEvent(user.id);
+    await mergeCaseFor(user.id, user.id + 1_000_000, "in_progress");
+    const store = makeStore();
+    const t = requireTestDb();
+
+    const result = await runInAppDeliveryTick(store, tickNowFn(), TICK_LIMITS);
+    expect(result.ineligible).toBe(1);
+    expect(result.created).toBe(0);
+    expect(result.completed).toBe(1);
+    expect(result.retried).toBe(0);
+    expect(result.deadLettered).toBe(0);
+    expect(await t.select({ c: count() }).from(notificationRecipients).where(eq(notificationRecipients.userId, user.id)))
+      .toMatchObject([{ c: 0 }]);
+    const event = (await t.select().from(notificationEvents)
+      .where(eq(notificationEvents.targetUserId, user.id)))[0];
+    const outboxRow = (await t.select().from(notificationOutbox).where(eq(notificationOutbox.eventId, event.id)))[0];
+    // state "completed" + fencedUpdate clears the lease: the claim query only
+    // ever picks state "pending" rows, so this delivery cannot be retried.
+    expect(outboxRow.state).toBe("completed");
+    expect(outboxRow.leaseToken).toBeNull();
+    // Idempotent: a follow-up tick claims nothing.
+    const second = await runInAppDeliveryTick(store, tickNowFn(), TICK_LIMITS);
+    expect(second.claimed).toBe(0);
+  });
+
+  it("MG9 (producer path): rejectWalletTopup refuses a guarded merge source - no status change, no event", async () => {
+    const payer = trackUser(await createTestUser());
+    const topup = (await db.createWalletTopup(payer.id, "50.00", `https://example.test/slips/${uniqueTestTag()}.jpg`)) as { id: number };
+    tracked.topupIds.push(topup.id);
+    await mergeCaseFor(payer.id, payer.id + 1_000_000, "in_progress");
+    const t = requireTestDb();
+
+    await expect(db.rejectWalletTopup(topup.id, 9001, "review rejection"))
+      .rejects.toMatchObject({ code: "ACCOUNT_MERGE_SOURCE_GUARDED" });
+    const topupRow = (await t.select().from(walletTopups).where(eq(walletTopups.id, topup.id)))[0];
+    expect(topupRow.status).toBe("pending");
+    expect(topupRow.reviewedByUserId).toBeNull();
+    expect(await t.select({ c: count() }).from(notificationEvents)
+      .where(eq(notificationEvents.eventKey, `notification:v1:wallet_topup_rejected:wallet_topups:${topup.id}:rejected`)))
+      .toMatchObject([{ c: 0 }]);
+    expect(await t.select({ c: count() }).from(topupLogs).where(eq(topupLogs.userId, payer.id)))
+      .toMatchObject([{ c: 0 }]);
+  });
+});
+
+describe("S6 delivery merge boundary: current-read release semantics (IPE-RELEASE-R02)", () => {
+  // A historical compensation completing CONCURRENTLY with a delivery
+  // assessment must be SEEN: under REPEATABLE READ a plain read would return
+  // the transaction's pre-commit snapshot, the release would read as absent,
+  // and the delivery would wrongly skip a notification the reviewed
+  // compensation says must still reach its recipient.
+  it("MG10 (current read): a historical-compensation release committing during the delivery assessment is honored - the notification is not wrongly skipped", async () => {
+    const source = trackUser(await createTestUser());
+    const donor = trackUser(await createTestUser());
+    const caseId = await mergeCaseFor(source.id, source.id + 1_000_000, "completed");
+    const t = requireTestDb();
+
+    // A dedicated connection whose transaction snapshot predates the
+    // compensation commit - exactly what a delivery transaction that started
+    // earlier holds under REPEATABLE READ. The assessment below mirrors that
+    // transaction.
+    const options = buildTestDbConnectionOptions(
+      process.env.TEST_DATABASE_URL,
+      parseTestDbTransportMode(process.env.TEST_DATABASE_TRANSPORT)
+    );
+    const connection = await mysql.createConnection(options as any);
+    try {
+      await connection.beginTransaction();
+      // First plain read establishes the REPEATABLE READ snapshot - BEFORE
+      // the compensation exists (sequential code: the commit below cannot
+      // race ahead of this read).
+      const [_preRows] = await connection.query(
+        "SELECT id FROM accountMergeCases WHERE sourceUserId = ?",
+        [source.id]
+      );
+      // The compensation + receipt now commit on the pool (autocommit per
+      // statement) - concurrently with this still-open transaction.
+      await compensationWithRelease(caseId, donor.id, source.id, 900_100);
+
+      // Control: a plain (snapshot) read on this connection still sees the
+      // pre-commit state - proving the staleness the fix protects against.
+      const [staleRows] = await connection.query(
+        "SELECT id FROM accountMergeCompensations WHERE historicalMergeCaseId = ?",
+        [caseId]
+      );
+      expect((staleRows as any[]).length).toBe(0);
+
+      // The delivery assessment's release check is a CURRENT read (LOCK IN
+      // SHARE MODE): it sees the committed compensation + receipt and honors
+      // the release instead of skipping the notification.
+      const snapshotDrizzle = drizzle(connection as any);
+      const assessment = await db.readAccountMergeDeliveryBlock(source.id, snapshotDrizzle);
+      expect(assessment.blocked).toBe(false);
+    } finally {
+      await connection.end();
+    }
   });
 });

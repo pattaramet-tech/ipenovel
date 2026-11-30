@@ -9998,37 +9998,20 @@ export async function getCompletedHistoricalMergeCompensationForCase(mergeCaseId
 }
 
 async function hasValidCompletedHistoricalCompensationRelease(sourceUserId: number, mergeCaseId: number, tx: any): Promise<boolean> {
-  const rows = await tx
-    .select({
-      compensationId: accountMergeCompensations.id,
-      historicalMergeCaseId: accountMergeCompensations.historicalMergeCaseId,
-      donorUserId: accountMergeCompensations.donorUserId,
-      survivorUserId: accountMergeCompensations.survivorUserId,
-      googleIdentityId: accountMergeCompensations.googleIdentityId,
-      recoveryRequestId: accountMergeCompensations.recoveryRequestId,
-      expectedSnapshotDigest: accountMergeCompensations.expectedSnapshotDigest,
-      status: accountMergeCompensations.status,
-      receiptId: accountMergeCompensationReceipts.id,
-      receiptHistoricalMergeCaseId: accountMergeCompensationReceipts.historicalMergeCaseId,
-      receiptRecoveryRequestId: accountMergeCompensationReceipts.recoveryRequestId,
-      receiptDonorUserId: accountMergeCompensationReceipts.donorUserId,
-      receiptSurvivorUserId: accountMergeCompensationReceipts.survivorUserId,
-      receiptGoogleIdentityId: accountMergeCompensationReceipts.googleIdentityId,
-      receiptExpectedSnapshotDigest: accountMergeCompensationReceipts.expectedSnapshotDigest,
-    })
-    .from(accountMergeCompensations)
-    .innerJoin(
-      accountMergeCompensationReceipts,
-      eq(accountMergeCompensationReceipts.compensationId, accountMergeCompensations.id)
+  // IPE-RELEASE-R02: LOCKING CURRENT read (LOCK IN SHARE MODE after LIMIT -
+  // the one locking form MySQL 8 AND MariaDB 11.4 both accept at this
+  // position). Under REPEATABLE READ a plain SELECT would read this
+  // transaction's snapshot: a historical compensation completing CONCURRENTLY
+  // with a delivery assessment would be invisible, the release would read as
+  // absent, and the delivery would wrongly skip a notification the reviewed
+  // compensation says must still reach its recipient. The shared lock also
+  // holds to commit, serializing against the compensation completion's own
+  // FOR UPDATE writes (no snapshot, no race, both engines).
+  const rows = unwrapAccountMergeMysqlRows(
+    await tx.execute(
+      sql`SELECT c.id AS compensationId, c.historicalMergeCaseId AS historicalMergeCaseId, c.recoveryRequestId AS recoveryRequestId, c.donorUserId AS donorUserId, c.survivorUserId AS survivorUserId, c.googleIdentityId AS googleIdentityId, c.expectedSnapshotDigest AS expectedSnapshotDigest, r.historicalMergeCaseId AS receiptHistoricalMergeCaseId, r.recoveryRequestId AS receiptRecoveryRequestId, r.donorUserId AS receiptDonorUserId, r.survivorUserId AS receiptSurvivorUserId, r.googleIdentityId AS receiptGoogleIdentityId, r.expectedSnapshotDigest AS receiptExpectedSnapshotDigest FROM accountMergeCompensations c INNER JOIN accountMergeCompensationReceipts r ON r.compensationId = c.id WHERE c.historicalMergeCaseId = ${mergeCaseId} AND c.survivorUserId = ${sourceUserId} AND c.status = 'completed' LIMIT 2 LOCK IN SHARE MODE`
     )
-    .where(
-      and(
-        eq(accountMergeCompensations.historicalMergeCaseId, mergeCaseId),
-        eq(accountMergeCompensations.survivorUserId, sourceUserId),
-        eq(accountMergeCompensations.status, "completed")
-      )
-    )
-    .limit(2);
+  );
   if (rows.length !== 1) return false;
   const row = rows[0];
   return (
