@@ -24,6 +24,11 @@ jobs:
       TEST_DATABASE_URL: mysql://root:root@127.0.0.1:3306/ipenovel_test
       DATABASE_URL: mysql://root:root@127.0.0.1:3306/ipenovel_test
       VITE_PAYMENT_QR_IMAGE_URL: https://pub-example.r2.dev/payment/qr.jpg
+      # IPE-140-R02: baked into the client bundle by "Production build" so the
+      # E2E session matrix can serve that bundle from a local production
+      # server. Throwaway values; no real endpoint or account is involved.
+      VITE_APP_ID: ci-e2e-session-matrix
+      VITE_OAUTH_PORTAL_URL: https://oauth.example.invalid
     services:
       mysql:
         image: mysql:8.0
@@ -57,6 +62,20 @@ jobs:
 
       - name: Prepare disposable test database and apply migrations
         run: pnpm test:db:prepare
+
+      # IPE-140-R02/R04: the staging auth gates - session verification (valid,
+      # expired, anonymous, wrong role), the staging gate process itself with
+      # the network blocked, the capture target policy, the secure session
+      # handoff, and the rule that no trace or video of a session-bearing
+      # context is kept as evidence.
+      - name: Authentication session, staging gate and safe-evidence regression
+        run: >-
+          pnpm exec vitest run -c vitest.config.ts
+          server/e2eStagingAuthSession.test.ts
+          server/e2eSafeArtifacts.test.ts
+          server/e2eSessionHandoff.test.ts
+          server/productionStagingReleaseGate.static.test.ts
+          server/previewDeployRegressionGate.static.test.ts
 
       # IPE-135-R34A (F03): the REAL migration artifact against real MySQL.
       # The PR #135 preview guard only accepts its dedicated database, so the
@@ -160,6 +179,21 @@ jobs:
 
       - name: Production build
         run: pnpm build
+
+      # IPE-140-R02/R04: the authentication sessions on a real server. A
+      # production server is started from dist/ against the disposable test
+      # database, two throwaway sessions are seeded, and Playwright must pass
+      # the valid ones and reject expired, anonymous and wrong-role ones - the
+      # class of state the old `body` assertions let through. The real handoff
+      # extension is paired with the tool and hands the throwaway sessions
+      # over; wrong codes, fake receivers and wrong roles must be refused. No
+      # real account, no Google page and no remote host is involved; nothing
+      # is recorded that could carry the throwaway session cookies.
+      - name: Install Chromium (E2E session matrix)
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: E2E authentication session matrix (local production server)
+        run: node scripts/e2e-local-session-matrix.mjs
 
       # IPE-135-R33/R34A artifact contract, through the real pipeline: the
       # preview target must stamp dist/build-target.json and build its own
@@ -280,6 +314,17 @@ jobs:
 
       - name: Prepare disposable MariaDB test database and apply migrations
         run: pnpm test:db:prepare
+
+      # IPE-140-R02: same session/gate/safe-evidence regression as the MySQL
+      # job (database-independent; here to keep both engines on one bar).
+      - name: Authentication session, staging gate and safe-evidence regression (MariaDB)
+        run: >-
+          pnpm exec vitest run -c vitest.config.ts
+          server/e2eStagingAuthSession.test.ts
+          server/e2eSafeArtifacts.test.ts
+          server/e2eSessionHandoff.test.ts
+          server/productionStagingReleaseGate.static.test.ts
+          server/previewDeployRegressionGate.static.test.ts
 
       - name: Package Split bounded inventory integration qualification (MariaDB)
         run: >-

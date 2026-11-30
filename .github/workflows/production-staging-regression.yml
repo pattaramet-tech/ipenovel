@@ -69,16 +69,29 @@ jobs:
       - name: Run isolated Production staging Full Gate
         run: node scripts/e2e-production-staging-gate.mjs
 
-      - name: Upload Playwright failure artifacts
+      # IPE-140-R02: a Playwright trace or video of a context that carries a
+      # staging session is a credential artifact. The gate records neither
+      # (E2E_SAFE_ARTIFACTS, forced for the staging host in
+      # playwright.config.ts), and this step copies only failure screenshots
+      # and ARIA snapshots - after scanning them for session secrets - into a
+      # dedicated folder. The upload below takes that folder and nothing
+      # else: never the HTML report directory and never the raw Playwright
+      # output directory.
+      - name: Collect safe Playwright evidence
+        if: ${{ failure() }}
+        run: >-
+          node scripts/e2e-safe-evidence.mjs
+          --from test-results/playwright
+          --to staging-evidence
+
+      - name: Upload safe Playwright evidence
         if: ${{ failure() }}
         uses: actions/upload-artifact@v7
         with:
           name: production-staging-playwright-${{ github.run_id }}
           retention-days: 14
           if-no-files-found: ignore
-          path: |
-            playwright-report/
-            test-results/playwright/
+          path: staging-evidence/
 
   record:
     name: Record Production staging eligibility
