@@ -3,7 +3,7 @@ import { and, eq, gt, inArray, lte, or, sql } from "drizzle-orm";
 import { novels, users, wishlists } from "../../drizzle/schema";
 import { readAccountMergeDeliveryBlock } from "../db";
 import { NOTIFICATION_KINDS, NOTIFICATION_PREFERENCE_DESCRIPTIONS } from "@shared/notificationKindCatalog";
-import type { NotificationKind } from "./contract";
+import { bangkokDayKey, type NotificationKind } from "./contract";
 import { isEligibleNotificationPreference } from "./audiencePolicy";
 import type {
   AudiencePage, ClaimedEvent, NotificationDeliveryStore, RecipientInsert,
@@ -54,6 +54,22 @@ function affectedRows(result: any): number {
 function unwrapMysql2Rows(raw: any): any[] {
   const rows = Array.isArray(raw?.[0]) ? raw[0] : raw;
   return Array.isArray(rows) ? rows : [];
+}
+/**
+ * Parses a MySQL/MariaDB TIMESTAMP returned by a raw `tx.execute` query using
+ * the exact same UTC convention as Drizzle's `MySqlTimestamp.mapFromDriverValue`:
+ * naive `"YYYY-MM-DD HH:MM:SS[.fff]"` strings are UTC, never local host time.
+ */
+export function parseMysqlUtcTimestamp(value: unknown): Date {
+  if (value instanceof Date) return value;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$/.test(trimmed)) {
+      return new Date(trimmed.replace(" ", "T") + "Z");
+    }
+    return new Date(trimmed);
+  }
+  return new Date(NaN);
 }
 function checkedSequence(value: unknown): bigint {
   if (typeof value === "number" && (!Number.isSafeInteger(value) || value < 1)) {
@@ -291,13 +307,25 @@ export function createSqlNotificationDeliveryStore(
               sql`SELECT createdAt FROM wishlists WHERE userId = ${userId} AND novelId = ${fanoutNovelId} LIMIT 1 LOCK IN SHARE MODE`
             ));
             const membership = membershipRows.map((row: any) => ({
-              createdAt: new Date(row.createdAt),
+              createdAt: parseMysqlUtcTimestamp(row.createdAt),
             }));
-            if (membership.length === 0) return "ineligible";
+            if (membership.length === 0 || Number.isNaN(membership[0].createdAt.getTime())) {
+              return "ineligible";
+            }
             if (!(membership[0].createdAt.getTime() < identity[0].occurredAt.getTime())) {
               return "ineligible";
             }
           }
+        }
+        if (kind === "daily_checkin_reminder") {
+          // Current-read revalidation: if the user already checked in for this
+          // campaign and Bangkok calendar day after the reminder event was
+          // queued, suppress delivery so checked-in users are never nagged.
+          const checkinDay = bangkokDayKey(identity[0].occurredAt);
+          const checkinRows = unwrapMysql2Rows(await tx.execute(
+            sql`SELECT id FROM dailyCheckins WHERE userId = ${userId} AND campaignKey = ${identity[0].sourceId} AND checkinDate = ${checkinDay} LIMIT 1 LOCK IN SHARE MODE`
+          ));
+          if (checkinRows.length > 0) return "ineligible";
         }
         // This is a locking CURRENT read, not the stale audience snapshot.
         // setOwnPreference acquires the same sequence lock before its write,

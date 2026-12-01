@@ -1,6 +1,8 @@
+import { QueryClient } from "@tanstack/react-query";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { isNotificationQueryKey } from "./NotificationBellContainer";
 import { NotificationCenter, filterNotifications, safeNotificationItems, unreadBadgeText } from "./NotificationCenter";
 const items = [
   {id:"a",category:"finance" as const,title:"เติมเงินสำเร็จ",summary:"เติมเงิน",createdAt:"2026-10-24T00:00:00Z",readAt:null},
@@ -40,5 +42,22 @@ describe("NotificationCenter presentation contract",()=>{
     const html=renderToStaticMarkup(createElement(NotificationCenter,{...handlers,unreadCount:120}));
     expect(html).toContain("99+");
     expect(html).toContain("120 รายการยังไม่อ่าน");
+  });
+  it("purges tRPC v11 nested notification queries on account switch without touching unrelated cache entries",()=>{
+    const qc=new QueryClient();
+    qc.setQueryData([["notifications","unreadCount"],{type:"query"}],{count:3});
+    qc.setQueryData([["notifications","list"],{input:{category:"all",limit:20},type:"infinite"}],{pages:[]});
+    qc.setQueryData([["notifications","preferences"],{type:"query"}],{order_completed:true});
+    qc.setQueryData(["notifications","legacyFlatKey"],{count:1});
+    qc.setQueryData([["auth","me"],{type:"query"}],{id:42});
+
+    expect(isNotificationQueryKey([["notifications","list"]])).toBe(true);
+    expect(isNotificationQueryKey(["notifications","legacyFlatKey"])).toBe(true);
+    expect(isNotificationQueryKey([["auth","me"]])).toBe(false);
+    expect(isNotificationQueryKey([])).toBe(false);
+
+    qc.removeQueries({predicate:q=>isNotificationQueryKey(q.queryKey)});
+    const remainingKeys=qc.getQueryCache().getAll().map(q=>q.queryKey);
+    expect(remainingKeys).toEqual([[["auth","me"],{type:"query"}]]);
   });
 });

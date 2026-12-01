@@ -1,11 +1,12 @@
 # IpeNovel Notifications — External One-Shot Scheduler (Candidate Contract)
 
-Status: **PROPOSED / NOT IMPLEMENTED IN ANY DEPLOYED ENVIRONMENT**. This
-document is the activation contract for the R40R59 recommendation
-(external one-shot scheduler). The CLI binary IS implemented and
-qualified locally (R40R66); **no cron entry, Coolify scheduled task or
-deployment change exists anywhere** and none may be created without
-Owner approval.
+Status: **READY FOR OWNER-AUTHORIZED ACTIVATION (NOT ENABLED IN PRODUCTION)**.
+The CLI binary (`dist/notifications-tick.js`) supports `production`,
+`production-staging`, and `local-test` channels with fail-closed Database
+Fingerprint and Deployment Identity guards (R40R66 + IPE-NOTIFICATION-R01).
+**No Production flag flip, Coolify Scheduled Task creation, or Production
+deployment is performed by code changes alone** — each activation step
+requires explicit Owner authorization.
 
 ## Command
 
@@ -40,8 +41,19 @@ the other channel's database.
 - Kill switch evaluated BEFORE any database access:
   `NOTIFICATIONS_ENABLED=true` AND `NOTIFICATIONS_DELIVERY_ENABLED=true`
   are both required; anything else exits 0 `{status:"disabled"}`.
-- Deployment identity gate (R40R66R2) — runs after the kill switch, before
-  any database access, ONLY when delivery is enabled:
+- Deployment identity gate (R40R66R2 + IPE-NOTIFICATION-R01) — runs after
+  the kill switch, before any database access, ONLY when delivery is enabled:
+  - `DEPLOYMENT_ENVIRONMENT=production` (exact literal — `"Production"` or
+    whitespace variants fail closed):
+    - Requires `DATABASE_URL` and a valid 64-hex `PRODUCTION_DB_FINGERPRINT`
+      (generated via `pnpm database:identity` in a trusted environment).
+    - Requires `databaseIdentityFingerprint(DATABASE_URL) === PRODUCTION_DB_FINGERPRINT`.
+    - Refuses contracted preview artifacts (`__IPE_BUILD_TARGET__`) or any
+      set `PREVIEW_DB_FINGERPRINT`.
+    - When `PRODUCTION_STAGING_DB_FINGERPRINT` is also present, enforces that
+      it is valid 64-hex, differs from `PRODUCTION_DB_FINGERPRINT`, and does
+      not match `DATABASE_URL`.
+    - Routes strictly to `getDb()` (`DATABASE_URL`).
   - `DEPLOYMENT_ENVIRONMENT=production-staging` routes through the repo's
     own `assertProductionStagingDatabaseIsolation()` — `DATABASE_URL` must
     resolve to the approved staging identity and differ from Production
@@ -52,11 +64,68 @@ the other channel's database.
     `DATABASE_URL` is IGNORED on this channel — there is no
     `DATABASE_URL` fallback (R40R66R3).
   - A missing or unknown deployment context FAILS the run (exit 1) — a
-    missing context never skips the check. `production` as a channel is
-    deliberately unreachable today (staging-first rollout).
+    missing context never skips the check.
 - Catalog fanout and check-in reminders remain independently default-OFF
   (`NOTIFICATIONS_CATALOG_FANOUT_ENABLED`,
   `NOTIFICATIONS_CHECKIN_REMINDERS_ENABLED`).
+
+## Coolify Scheduled Task Configuration (Production & Staging)
+
+Create ONE Coolify **Scheduled Task** inside the target application resource
+(Staging first; Production only after Owner sign-off and Staging observation):
+
+| Coolify Field | Value | Notes |
+|---|---|---|
+| **Name** | `notifications-delivery-tick` | One-shot bounded delivery tick |
+| **Command** | `node dist/notifications-tick.js` | Built artifact from `pnpm build` (never `npx tsx` in production) |
+| **Frequency (Cron)** | `*/1 * * * *` (or `*/2 * * * *` during pilot) | Bounded per tick (≤10 events, ≤100 recipients/event); `FOR UPDATE SKIP LOCKED` prevents overlap |
+| **Container** | Application container (inherits runtime ENV) | Must share exact `DATABASE_URL`, `DEPLOYMENT_ENVIRONMENT`, `PRODUCTION_DB_FINGERPRINT`, and notification flags |
+| **Timeout** | `60` seconds | Single tick finishes in single-digit seconds; SIGTERM exits `130` with lease protection |
+| **Expected Output** | Single-line JSON on stdout | `{"status":"completed","claimed":...}` or `{"status":"disabled",...}`; failures log sanitized JSON on stderr and exit `1` |
+
+## Synchronized Environment Variable Activation Matrix
+
+All variables below MUST be coordinated together per environment. **Never
+copy or share `NOTIFICATIONS_CURSOR_SIGNING_KEY` between `production-staging`
+and `production`.** Generate an independent key per environment:
+
+```bash
+openssl rand -hex 32   # 64 hex chars = 32 random bytes (generate separately for staging & production)
+```
+
+| Variable | Scope | Staging (Pilot) | Production (Initial Activation) | Notes / Safety Rule |
+|---|---|---|---|---|
+| `DEPLOYMENT_ENVIRONMENT` | Runtime | `production-staging` | `production` (exact literal) | Checked by scheduler & `/readyz` |
+| `PRODUCTION_DB_FINGERPRINT` | Runtime | Prod 64-hex SHA-256 | Prod 64-hex SHA-256 | Compute via `pnpm database:identity` |
+| `PRODUCTION_STAGING_DB_FINGERPRINT` | Runtime | Staging 64-hex SHA-256 | Staging 64-hex SHA-256 (recommended cross-check) | Must differ from `PRODUCTION_DB_FINGERPRINT` |
+| `NOTIFICATIONS_CURSOR_SIGNING_KEY` | Runtime (**Secret**) | Unique 64+ even-hex key for Staging | Unique 64+ even-hex key for Production | **Separate per environment**; never commit or log; rotating invalidates in-flight pagination cursors (10-min TTL) |
+| `NOTIFICATIONS_ACTIVATION_AT` | Runtime | UTC ISO-8601 cutover timestamp (`YYYY-MM-DDTHH:MM:SS.000Z`) | UTC ISO-8601 cutover timestamp (`YYYY-MM-DDTHH:MM:SS.000Z`) | Pin to activation instant to block historical backfill |
+| `NOTIFICATIONS_ENABLED` | Runtime | `true` | `true` | Master API + producer gate (exact `"true"`) |
+| `NOTIFICATIONS_DELIVERY_ENABLED` | Runtime | `true` | `true` | Scheduler delivery gate (exact `"true"`); set `false` for instant kill-switch |
+| `NOTIFICATIONS_CATALOG_FANOUT_ENABLED` | Runtime | `false` → `true` after finance verified | `false` initially (`true` in Phase 2) | Gates `novel_published` & `wishlist_episodes_published` |
+| `NOTIFICATIONS_CHECKIN_REMINDERS_ENABLED` | Runtime | `false` | `false` | **Keep `false`**: delivery-time revalidation exists, but no reminder producer is wired yet |
+| `VITE_NOTIFICATIONS_UI_ENABLED` | **Build-time** | `true` (requires rebuild) | `true` (requires rebuild) | Baked into client bundle by `vite build`; coordinate build with runtime activation |
+
+### Coordinated Activation Sequence (Owner-Authorized)
+
+1. Verify migrations through `0070_engagement_foundation` are applied to the
+   target DB BEFORE deploying application code that queries the engagement
+   lifecycle registries (additive tables `0067`–`0070`).
+2. Generate a fresh, environment-unique `NOTIFICATIONS_CURSOR_SIGNING_KEY`
+   (`openssl rand -hex 32`) and configure it in Coolify (never reuse Staging's
+   key in Production).
+3. Verify `PRODUCTION_DB_FINGERPRINT` (and `PRODUCTION_STAGING_DB_FINGERPRINT`)
+   in Coolify match `pnpm database:identity`.
+4. Set `NOTIFICATIONS_ACTIVATION_AT` to the exact UTC cutover instant,
+   `NOTIFICATIONS_ENABLED=true`, `NOTIFICATIONS_DELIVERY_ENABLED=true`,
+   `NOTIFICATIONS_CATALOG_FANOUT_ENABLED=false` (Phase 1 finance-first) or
+   `true` (Phase 2), `NOTIFICATIONS_CHECKIN_REMINDERS_ENABLED=false`, and
+   build-time `VITE_NOTIFICATIONS_UI_ENABLED=true`.
+5. Rebuild & deploy the container so build-time `VITE_NOTIFICATIONS_UI_ENABLED`
+   and runtime flags activate together.
+6. Create/enable the Coolify Scheduled Task `node dist/notifications-tick.js`
+   (`*/1 * * * *`) and verify the first tick logs `{"status":"completed",...}`
+   with exit code `0`.
 
 ## Staging activation plan (requires Owner approval per step)
 

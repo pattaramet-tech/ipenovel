@@ -277,9 +277,25 @@ export const ADMIN_USER_DELETION_CLASSIFICATION: AdminUserDeletionColumnClassifi
     table: "packageUpgradeExecLocks",
     column: "userId",
     category: "never_blocks",
-    reference: "Upgrade execution mutex rows (migration 0069)",
-    reason: "Pure infrastructure mutex handles (one row per user, re-created on demand) for the P3 upgrade execution lock - they carry no user content whatsoever, have no FK constraint, and deleting them with the users row (or leaving them) is equally harmless; nothing recoverable, exportable, or third-party.",
+    reference: "Chapter-to-Package Upgrade execution lock (migration 0069)",
+    reason: "The per-user execution mutex row of the upgrade pipeline (P3, migration 0069) - pure infrastructure state holding no user data at all, no FK, recreated on demand; deleting a user must never be blocked by an idle mutex row.",
   },
+
+  // ---- IPE-ENGAGEMENT (P2R3B-R8A, migration 0070_engagement_foundation): user-owned
+  // engagement content must block deletion; admin/staff actor stamps must
+  // also block (audit_or_actor) so who-did-what evidence survives.
+  { table: "engagementFeedback", column: "userId", category: "user_owned", reference: "Feedback Submissions", reason: "The account's own one-way feedback submissions - durable user-authored content." },
+  { table: "supportTickets", column: "ownerUserId", category: "user_owned", reference: "Support Tickets", reason: "Tickets the account opened with support - durable private conversation ownership." },
+  { table: "supportTicketMessages", column: "actorUserId", category: "user_owned", reference: "Support Ticket Messages", reason: "Authorship of durable conversation content (customer requests and staff-authored work records alike) - deletion would destroy who-said-what inside support history." },
+  { table: "contentReports", column: "reporterUserId", category: "user_owned", reference: "Content Reports", reason: "Reports the account filed, including confidential details - durable reporter-owned records." },
+  { table: "novelComments", column: "authorUserId", category: "user_owned", reference: "Novel Comments", reason: "Authorship of public UGC comments - deletion would orphan or anonymously erase public speech attribution." },
+  { table: "novelRatings", column: "userId", category: "user_owned", reference: "Novel Ratings", reason: "The account's own star ratings feeding the public aggregate - deletion would corrupt novelRatingAggregates sums/counts." },
+  { table: "engagementIdempotencyRecords", column: "userId", category: "user_owned", reference: "Engagement Idempotency Records", reason: "The account's own client retry tokens and stored replay results - per-user operational state." },
+  { table: "supportTickets", column: "assignedAdminId", category: "audit_or_actor", reference: "Ticket Assignment", reason: "The account (as staff) claimed assignment on a third party's ticket - deleting it would orphan the assignment reference." },
+  { table: "supportTicketStatusEvents", column: "actorUserId", category: "audit_or_actor", reference: "Ticket Status Events", reason: "The account (as staff/customer actor) performed recorded transitions inside append-only audit history." },
+  { table: "supportTicketMessageRedactions", column: "redactedByAdminUserId", category: "audit_or_actor", reference: "Ticket Message Redactions", reason: "The account (as admin) performed recorded redactions inside append-only audit history." },
+  { table: "contentReportDecisions", column: "adminUserId", category: "audit_or_actor", reference: "Content Report Decisions", reason: "The account (as admin) issued resolution/dismissal decisions - append-only audit evidence that must keep its actor." },
+  { table: "novelCommentModerationAudit", column: "actorUserId", category: "audit_or_actor", reference: "Comment Moderation Audit", reason: "The account (as moderator) performed recorded hide/restore actions - append-only audit evidence." },
 ];
 
 /**

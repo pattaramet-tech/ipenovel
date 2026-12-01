@@ -313,6 +313,95 @@ test.describe("@local-fixture C. authentication and privacy", () => {
     await expect(page.locator(BELL)).toHaveCount(0);
     await shot(page, "C3-logged-out.png");
   });
+
+  test("C4: F01 in-SPA A->B account switch isolates inbox, unread count, preferences, late responses, and logout/login", async ({ page }) => {
+    test.setTimeout(60_000);
+    // Step 1: Account A (isoA: 2 unread finance notifications) loads /profile where BOTH
+    // NotificationBellContainer (Navbar) and NotificationPreferencesContainer (/profile)
+    // are mounted simultaneously.
+    await loginAs(page.context(), fixtures!.isoAToken);
+    await page.goto("/profile");
+    const bell = page.locator(BELL).first();
+    await expect(bell).toHaveAttribute("aria-label", /มี 2 รายการยังไม่อ่าน/, { timeout: 15_000 });
+    await openNotificationCenter(page);
+    await expect(page.getByText("เติมเงินสำเร็จ").first()).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    // Toggle novel_published ON for Account A and confirm persistence.
+    const novelPref = page.locator('input[name="novel_published"]');
+    await expect(novelPref).toBeEnabled({ timeout: 15_000 });
+    if (!(await novelPref.isChecked())) {
+      await novelPref.click();
+      await expect(novelPref).toBeChecked({ timeout: 10_000 });
+    }
+    await shot(page, "C4-account-a-profile.png");
+
+    // Step 2: Put Account A's preference refresh in flight (held via route),
+    // then swap the session cookie to Account B (emptyToken: 0 unread, empty inbox,
+    // novel_published default OFF) and trigger an in-SPA auth.me refetch via
+    // window focus (NO page reload).
+    let releaseDelayedA: (() => void) | null = null;
+    const delayedAPromise = new Promise<void>(resolve => {
+      releaseDelayedA = resolve;
+    });
+    let interceptedA = false;
+    await page.route(/\/api\/trpc\/notifications\.preferences/, async route => {
+      if (!interceptedA) {
+        interceptedA = true;
+        await delayedAPromise;
+        try {
+          await route.continue();
+        } catch {
+          // Request was already aborted by AbortSignal on account switch — expected.
+        }
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.locator('section[aria-labelledby="notification-preferences-title"] button', { hasText: "รีเฟรช" }).click();
+    await expect.poll(() => interceptedA, { timeout: 10_000 }).toBe(true);
+
+    // Swap cookie to Account B (0 unread, empty inbox, novel_published = false) and switch in-SPA
+    // via onlineManager reconnect (auth.me has refetchOnReconnect: true, NO page reload).
+    await loginAs(page.context(), fixtures!.emptyToken);
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("offline"));
+      window.dispatchEvent(new Event("online"));
+    });
+
+    // Account B's unread badge (0) and preference (novel_published = false) MUST take over cleanly.
+    await expect(bell).toHaveAttribute("aria-label", /มี 0 รายการยังไม่อ่าน/, { timeout: 15_000 });
+    await expect(novelPref).toBeEnabled({ timeout: 15_000 });
+    await expect(novelPref).not.toBeChecked();
+
+    // Release Account A's held late response and verify Account B's UI is NEVER overwritten.
+    releaseDelayedA?.();
+    await page.waitForTimeout(500);
+    await expect(bell).toHaveAttribute("aria-label", /มี 0 รายการยังไม่อ่าน/);
+    await expect(novelPref).not.toBeChecked();
+    await openNotificationCenter(page);
+    await expect(page.getByText("ไม่มีรายการในหมวดนี้")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText("เติมเงินสำเร็จ")).toHaveCount(0);
+    await shot(page, "C4-account-b-in-spa-switch.png");
+    await page.keyboard.press("Escape");
+    await page.unroute(/\/api\/trpc\/notifications\.preferences/);
+
+    // Step 3: Real Logout clears bell & preferences and API returns 401.
+    await page.locator('button[data-ipe-nav-toggle][aria-controls="ipe-account-menu"]').first().click();
+    await page.getByRole("button", { name: /ออกจากระบบ|logout/i }).first().click();
+    await expect(page.locator(BELL)).toHaveCount(0, { timeout: 15_000 });
+    await expect(page.locator('input[name="novel_published"]')).toHaveCount(0);
+    const guestStatus = await page.evaluate(async () => (await fetch("/api/trpc/notifications.unreadCount")).status);
+    expect(guestStatus).toBe(401);
+
+    // Step 4: Log back in as Account A and confirm Account A's own exact state returns cleanly.
+    await loginAs(page.context(), fixtures!.isoAToken);
+    await page.goto("/profile");
+    await expect(page.locator(BELL).first()).toHaveAttribute("aria-label", /มี 2 รายการยังไม่อ่าน/, { timeout: 15_000 });
+    await expect(page.locator('input[name="novel_published"]')).toBeChecked({ timeout: 15_000 });
+    await shot(page, "C4-account-a-relogin.png");
+  });
 });
 
 test.describe("@local-fixture D. responsive, keyboard and locale", () => {

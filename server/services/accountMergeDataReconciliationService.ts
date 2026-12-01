@@ -103,6 +103,23 @@ export const IPE007_UNSUPPORTED_DIRECT_TABLES = [
   "notificationRecipients",
   "notificationPreferences",
   "notificationBulkOperations",
+  // IPE-ENGAGEMENT (P2R3B-R8A, migration 0070_engagement_foundation):
+  // user-authored feedback, private support tickets/messages, confidential
+  // content reports, public novel comments, per-novel ratings (with UNIQUE
+  // userId+novelId and aggregate coupling), and per-user idempotency replay
+  // records. Merge execution semantics and actorUserId attribution policy are
+  // deliberately NOT designed yet: silently re-parenting comments, ratings, or
+  // staff/customer support messages would rewrite public/conversation
+  // attribution or corrupt novelRatingAggregates. Fail-closed: an account
+  // holding ANY engagement row refuses the merge (UNSUPPORTED_OWNERSHIP_DOMAIN)
+  // until explicit merge semantics are approved and qualified.
+  "engagementFeedback",
+  "supportTickets",
+  "supportTicketMessages",
+  "contentReports",
+  "novelComments",
+  "novelRatings",
+  "engagementIdempotencyRecords",
 ] as const;
 
 export const IPE007_HANDLED_INDIRECT_TABLES = ["cartItems"] as const;
