@@ -23,6 +23,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { databaseIdentityFingerprint } from "../../scripts/lib/databaseIdentity.mjs";
 import {
+  assertSchedulerDeliveryEnvironment,
   runNotificationsTickCli,
   TICK_EXIT_CODES,
   type TickCliIo,
@@ -135,6 +136,14 @@ const ENABLED_STAGING_ENV = {
   NOTIFICATIONS_DELIVERY_ENABLED: "true",
 };
 
+const ENABLED_PRODUCTION_ENV = {
+  DATABASE_URL: PRODUCTION_DATABASE_URL,
+  DEPLOYMENT_ENVIRONMENT: "production",
+  PRODUCTION_DB_FINGERPRINT: PRODUCTION_FINGERPRINT,
+  NOTIFICATIONS_ENABLED: "true",
+  NOTIFICATIONS_DELIVERY_ENABLED: "true",
+};
+
 beforeEach(() => {
   runtimeOptionsCaptured.length = 0;
   tickMock.mockReset();
@@ -207,6 +216,26 @@ describe("R40R66R3 channel routing", () => {
     expect(ensureVerifiedTestDbMock).not.toHaveBeenCalled();
     expect(io.logs.join(" ")).toContain('"status":"completed"');
   });
+
+  it("production routes to getDb after exact DEPLOYMENT_ENVIRONMENT and PRODUCTION_DB_FINGERPRINT match", async () => {
+    const io = makeIo();
+    const productionDatabase = fakeDatabase();
+    tickMock.mockResolvedValue(completedOutcome({ claimed: 1, created: 1, completed: 1 }));
+    getDbMock.mockReturnValue(productionDatabase);
+    await io.run({
+      env: {
+        ...ENABLED_PRODUCTION_ENV,
+        PRODUCTION_STAGING_DB_FINGERPRINT: STAGING_FINGERPRINT,
+      },
+      io: io.io,
+    });
+    const database = await runtimeOptionsCaptured[0].loadDatabase();
+    expect(database).toBe(productionDatabase);
+    expect(getDbMock).toHaveBeenCalledTimes(1);
+    expect(ensureVerifiedTestDbMock).not.toHaveBeenCalled();
+    expect(io.exitCodes).toEqual([TICK_EXIT_CODES.OK]);
+    expect(io.logs.join(" ")).toContain('"status":"completed"');
+  });
 });
 
 describe("R40R66 one-shot invocation semantics", () => {
@@ -267,11 +296,103 @@ describe("R40R66R2 scheduler deployment-identity gate (negative matrix)", () => 
     );
   });
 
-  it("a production channel is deliberately unreachable today (staging-first policy)", async () => {
+  it("production channel requires exact-literal lowercase DEPLOYMENT_ENVIRONMENT (rejects case/whitespace drift)", async () => {
+    for (const variant of ["Production", "PRODUCTION", " production", "production "]) {
+      await expectEnvFailure(
+        { ...ENABLED_PRODUCTION_ENV, DEPLOYMENT_ENVIRONMENT: variant },
+        /unknown DEPLOYMENT_ENVIRONMENT/
+      );
+    }
+  });
+
+  it("production channel without PRODUCTION_DB_FINGERPRINT -> refuse before any database access", async () => {
+    const env = { ...ENABLED_PRODUCTION_ENV };
+    delete (env as Record<string, unknown>).PRODUCTION_DB_FINGERPRINT;
+    await expectEnvFailure(env, /PRODUCTION_DB_FINGERPRINT is missing or invalid/);
+  });
+
+  it("production channel with malformed PRODUCTION_DB_FINGERPRINT -> refuse", async () => {
     await expectEnvFailure(
-      { ...ENABLED_LOCAL_TEST_ENV, DEPLOYMENT_ENVIRONMENT: "production" },
-      /unknown DEPLOYMENT_ENVIRONMENT/
+      { ...ENABLED_PRODUCTION_ENV, PRODUCTION_DB_FINGERPRINT: "not-a-64-hex-sha256" },
+      /PRODUCTION_DB_FINGERPRINT is missing or invalid/
     );
+  });
+
+  it("production channel without DATABASE_URL -> refuse", async () => {
+    const env = { ...ENABLED_PRODUCTION_ENV };
+    delete (env as Record<string, unknown>).DATABASE_URL;
+    await expectEnvFailure(env, /DATABASE_URL is required for the production channel/);
+  });
+
+  it("production channel with unparseable DATABASE_URL -> refuse without leaking credentials", async () => {
+    const io = makeIo();
+    await io.run({
+      env: { ...ENABLED_PRODUCTION_ENV, DATABASE_URL: "not-a-url://secretUser:S3cr3tPw@host" },
+      io: io.io,
+    });
+    expect(getDbMock).not.toHaveBeenCalled();
+    expect(io.exitCodes).toEqual([TICK_EXIT_CODES.FAILURE]);
+    expect(io.errors.join(" ")).toMatch(/could not derive a safe database identity/);
+    expect(io.errors.join(" ")).not.toContain("S3cr3tPw");
+  });
+
+  it("production channel whose DATABASE_URL does not match PRODUCTION_DB_FINGERPRINT -> refuse", async () => {
+    await expectEnvFailure(
+      {
+        ...ENABLED_PRODUCTION_ENV,
+        DATABASE_URL: "mysql://other:pw@otherdb.internal:3306/other_db",
+      },
+      /does not match the approved production database identity/
+    );
+  });
+
+  it("production channel whose DATABASE_URL resolves to PRODUCTION_STAGING_DB_FINGERPRINT -> refuse", async () => {
+    await expectEnvFailure(
+      {
+        ...ENABLED_PRODUCTION_ENV,
+        DATABASE_URL: STAGING_DATABASE_URL,
+        PRODUCTION_STAGING_DB_FINGERPRINT: STAGING_FINGERPRINT,
+      },
+      /resolves to the production-staging database identity/
+    );
+  });
+
+  it("production channel with identical production and staging fingerprints -> refuse (collision)", async () => {
+    await expectEnvFailure(
+      {
+        ...ENABLED_PRODUCTION_ENV,
+        PRODUCTION_STAGING_DB_FINGERPRINT: PRODUCTION_FINGERPRINT,
+      },
+      /must differ/
+    );
+  });
+
+  it("production channel with malformed optional PRODUCTION_STAGING_DB_FINGERPRINT -> refuse", async () => {
+    await expectEnvFailure(
+      {
+        ...ENABLED_PRODUCTION_ENV,
+        PRODUCTION_STAGING_DB_FINGERPRINT: "corrupted-hash",
+      },
+      /PRODUCTION_STAGING_DB_FINGERPRINT is invalid/
+    );
+  });
+
+  it("production channel with PREVIEW_DB_FINGERPRINT set -> refuse", async () => {
+    await expectEnvFailure(
+      {
+        ...ENABLED_PRODUCTION_ENV,
+        PREVIEW_DB_FINGERPRINT: STAGING_FINGERPRINT,
+      },
+      /PREVIEW_DB_FINGERPRINT is set in production channel/
+    );
+  });
+
+  it("production channel on a contracted preview build artifact -> refuse", () => {
+    expect(() =>
+      assertSchedulerDeliveryEnvironment(ENABLED_PRODUCTION_ENV, {
+        compiledBuildTarget: "preview-pr135",
+      })
+    ).toThrow(/contracted build target "preview-pr135"/);
   });
 
   it("local-test channel without TEST_DATABASE_URL -> refuse before any database access", async () => {

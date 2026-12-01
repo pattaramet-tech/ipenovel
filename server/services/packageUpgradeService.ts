@@ -61,6 +61,10 @@ import { normalizeMoneyAmount, formatMoney } from "../helpers/moneyNormalizer";
 import { createOrderFromCart, finalizeOrderCompletion, quoteCartPricing } from "./orderService";
 import { assertSlipCheckoutAvailable } from "./checkoutMaintenanceService";
 import { ApprovalService } from "./approvalService";
+import { recordOrderCompletionIfEnabled } from "../notifications/orderCompletionProducer";
+import { readNotificationRuntimeFlags } from "../notifications/runtimeGate";
+
+const NOTIFICATION_RUNTIME_FLAGS = readNotificationRuntimeFlags(process.env);
 
 type Db = NonNullable<Awaited<ReturnType<typeof getDb>>>;
 // A tx from db.transaction() is NOT the db instance type (MySqlTransaction) -
@@ -1234,6 +1238,15 @@ export async function executePackageUpgrade(userId: number, input: ExecuteUpgrad
         await ApprovalService.approvePaymentWithSource(payment.id, "wallet", {}, tx);
       }
       await finalizeOrderCompletion(order.id, userId, tx);
+      // IPE-NOTIFICATIONS: emit order_completed inside THIS same guarded
+      // transaction after wallet-paid package upgrade finalization succeeded
+      // (slip-paid upgrades emit through approvePaymentInTx / slipSubmissionService).
+      await recordOrderCompletionIfEnabled(tx, {
+        orderId: order.id,
+        userId,
+        flags: NOTIFICATION_RUNTIME_FLAGS,
+        env: process.env,
+      });
     }
     // slip: the order stays pending + payment pending - settled through the
     // EXISTING slip upload -> approval pipeline (idempotent finalize).

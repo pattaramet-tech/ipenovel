@@ -14,6 +14,10 @@ import * as orderService from "./orderService";
 import { sendOCRReviewNotification } from "./discordNotificationService";
 import { R2PrivateStorageError } from "./r2PrivateStorage";
 import { prepareSlipImageForOcr } from "./ocrImageInputService";
+import { recordOrderCompletionIfEnabled } from "../notifications/orderCompletionProducer";
+import { readNotificationRuntimeFlags } from "../notifications/runtimeGate";
+
+const NOTIFICATION_RUNTIME_FLAGS = readNotificationRuntimeFlags(process.env);
 
 export interface SlipSubmissionInput {
   orderId: number;
@@ -274,6 +278,15 @@ export async function submitPaymentSlip(input: SlipSubmissionInput): Promise<Sli
       }, tx);
       // Finalize order: create purchase records, award loyalty points, record coupon usage
       await orderService.finalizeOrderCompletion(order.id, input.userId, tx);
+      // IPE-NOTIFICATIONS: emit order_completed inside THIS same transaction
+      // after OCR auto-approval finalization succeeded. UNIQUE event key makes
+      // any replay a dedupe no-op; gate OFF performs zero notification SQL.
+      await recordOrderCompletionIfEnabled(tx, {
+        orderId: order.id,
+        userId: input.userId,
+        flags: NOTIFICATION_RUNTIME_FLAGS,
+        env: process.env,
+      });
     });
   } else {
     // Pending review: update payment record with OCR metadata

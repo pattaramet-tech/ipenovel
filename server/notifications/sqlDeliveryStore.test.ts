@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { drizzle } from "drizzle-orm/mysql2";
-import { buildNotificationClaimQuery, createSqlNotificationDeliveryStore } from "./sqlDeliveryStore";
+import {
+  buildNotificationClaimQuery,
+  createSqlNotificationDeliveryStore,
+  parseMysqlUtcTimestamp,
+} from "./sqlDeliveryStore";
 import type { ClaimedEvent } from "./deliveryPolicy";
 
 const claimed: ClaimedEvent = {
@@ -45,7 +49,12 @@ function fakeDb(
         if (text.includes("INNER JOIN")) return queue.shift() ?? [];
         return shared.donorCompensations ?? [];
       }
-      if (text.includes("FROM users") || text.includes("FROM novels") || text.includes("FROM wishlists")) {
+      if (
+        text.includes("FROM users") ||
+        text.includes("FROM novels") ||
+        text.includes("FROM wishlists") ||
+        text.includes("FROM dailyCheckins")
+      ) {
         return queue.shift() ?? [];
       }
       throw Error("Unexpected raw notification query: " + text.slice(0, 120));
@@ -415,5 +424,82 @@ describe("isolated fenced SQL notification delivery adapter", () => {
     const store = createSqlNotificationDeliveryStore(f.db, reader);
     expect(await store.insertRecipientIfAbsent(claimed, 2)).toBe("created");
     expect(f.inserts).toHaveLength(1);
+  });
+
+  it("IPE-NOTIFICATION-R01: daily_checkin_reminder suppresses delivery if the user already checked in today", async () => {
+    const checkinClaimed: ClaimedEvent = {
+      ...claimed,
+      kind: "daily_checkin_reminder",
+      eventKey: "notification:v1:daily_checkin_reminder:checkin_campaign:default:2_20261025",
+    };
+    const f = fakeDb([
+      [{ id: BigInt("1") }],
+      [{ next: BigInt("7") }],
+      [{ kind: "daily_checkin_reminder", sourceId: "default", targetUserId: 2, occurredAt: new Date("2026-10-25T03:00:00Z") }],
+      [],
+      [{ id: 2, role: "user" }],
+      [{ id: 99 }], // dailyCheckins row exists for today -> already checked in
+    ]);
+    const store = createSqlNotificationDeliveryStore(f.db, reader, {
+      catalogFanoutEnabled: false,
+      checkinRemindersEnabled: true,
+    });
+    expect(await store.insertRecipientIfAbsent(checkinClaimed, 2)).toBe("ineligible");
+    expect(f.inserts).toHaveLength(0);
+    expect(f.updates).toHaveLength(0);
+  });
+
+  it("IPE-NOTIFICATION-R01: daily_checkin_reminder delivers when opted-in user has not checked in today", async () => {
+    const checkinClaimed: ClaimedEvent = {
+      ...claimed,
+      kind: "daily_checkin_reminder",
+      eventKey: "notification:v1:daily_checkin_reminder:checkin_campaign:default:2_20261025",
+    };
+    const f = fakeDb([
+      [{ id: BigInt("1") }],
+      [{ next: BigInt("7") }],
+      [{ kind: "daily_checkin_reminder", sourceId: "default", targetUserId: 2, occurredAt: new Date("2026-10-25T03:00:00Z") }],
+      [],
+      [{ id: 2, role: "user" }],
+      [], // dailyCheckins row absent -> eligible to remind
+      [{ enabled: true, updatedAt: new Date("2026-10-24T00:00:00Z") }],
+    ]);
+    const store = createSqlNotificationDeliveryStore(f.db, reader, {
+      catalogFanoutEnabled: false,
+      checkinRemindersEnabled: true,
+    });
+    expect(await store.insertRecipientIfAbsent(checkinClaimed, 2)).toBe("created");
+    expect(f.inserts).toHaveLength(1);
+    expect(f.inserts[0].values).toMatchObject({ userId: 2, category: "engagement" });
+  });
+
+  it("IPE-NOTIFICATION-R01: raw MySQL naive UTC wishlist timestamp never shifts into local timezone", async () => {
+    expect(parseMysqlUtcTimestamp("2026-10-25 00:01:00").toISOString()).toBe("2026-10-25T00:01:00.000Z");
+    const wishlistClaimed: ClaimedEvent = {
+      ...claimed,
+      kind: "wishlist_episodes_published",
+      eventKey: "notification:v1:wishlist_episodes_published:novel_publish_batches:42_ep7_0:first_public",
+    };
+    const f = fakeDb([
+      [{ id: BigInt("1") }],
+      [{ next: BigInt("7") }],
+      [{
+        kind: "wishlist_episodes_published",
+        sourceId: "42_ep7_0",
+        targetUserId: null,
+        occurredAt: new Date("2026-10-25T00:00:00Z"),
+      }],
+      [],
+      [{ id: 2, role: "user" }],
+      [{ authorUserId: 99, publicationStatus: "published" }],
+      // Raw mysql2 naive UTC string 60s AFTER occurredAt: must be rejected as late follow in ANY host TZ.
+      [{ createdAt: "2026-10-25 00:01:00" }],
+    ]);
+    const store = createSqlNotificationDeliveryStore(f.db, reader, {
+      catalogFanoutEnabled: true,
+      checkinRemindersEnabled: false,
+    });
+    expect(await store.insertRecipientIfAbsent(wishlistClaimed, 2)).toBe("ineligible");
+    expect(f.inserts).toHaveLength(0);
   });
 });

@@ -174,6 +174,20 @@ Because `VITE_AUTH_PROVIDER` is baked into the client bundle at build time, swit
 | `VITE_ANALYTICS_ENDPOINT` | **Build** (`index.html` `%VAR%` substitution, not `import.meta.env`) | Public | Optional | `client/index.html:39` | Umami analytics script base URL | Same as current production, or omit if analytics isn't carried over | Manual: view page source for the substituted value |
 | `VITE_ANALYTICS_WEBSITE_ID` | **Build** | Public | Optional | `client/index.html:40` | Umami analytics website ID | Same as current production | Manual: view page source |
 
+## Notifications & External One-Shot Scheduler (IPE-NOTIFICATION-R01)
+
+| Variable | Build/Runtime | Secret/Public | Required/Optional | Used by | Description | VPS value source | Verification method |
+|---|---|---|---|---|---|---|---|
+| `NOTIFICATIONS_ENABLED` | Runtime | Public (exact `"true"`) | Optional (default `false`) | `server/notifications/runtimeGate.ts`, `server/routers.ts`, producers, `tickCli.ts` | Master switch for notifications API, producers, and delivery. Fail-closed unless exact `"true"`. | `false` until Owner-authorized activation; `true` when active | Unit/E2E tests + `/api/trpc/notifications.*` gate |
+| `NOTIFICATIONS_DELIVERY_ENABLED` | Runtime | Public (exact `"true"`) | Optional (default `false`) | `server/notifications/runtimeGate.ts`, `server/notifications/tickCli.ts` | Enables one-shot scheduler delivery (`node dist/notifications-tick.js`). Independent kill switch without removing Coolify cron. | `false` until activation; `true` with Coolify Scheduled Task | Scheduler CLI exit `0` JSON output |
+| `NOTIFICATIONS_CURSOR_SIGNING_KEY` | Runtime | **Secret** | **Required when `NOTIFICATIONS_ENABLED=true`** | `server/notifications/appWiring.ts`, `server/notifications/inboxCursor.ts` | Even-length hex string decoding to ≥32 random bytes (`openssl rand -hex 32`) for HMAC-SHA256 inbox pagination cursors. | **Generate independently per environment** (Staging and Production MUST use distinct keys); store only in Coolify secrets | Configured/format-only check — never logged |
+| `NOTIFICATIONS_ACTIVATION_AT` | Runtime | Public (strict UTC ISO-8601) | Optional (defaults to event instant) | `server/notifications/novelPublicationProducer.ts` (shared by all producers) | Historical-backfill cutoff (`YYYY-MM-DDTHH:MM:SS.000Z`). Rejects non-UTC or nonexistent dates. | Pin to exact UTC cutover instant per environment | Producer unit tests |
+| `NOTIFICATIONS_CATALOG_FANOUT_ENABLED` | Runtime | Public (exact `"true"`) | Optional (default `false`) | `server/notifications/runtimeGate.ts`, `novelPublicationProducer.ts`, `episodePublicationProducer.ts`, `sqlDeliveryStore.ts` | Independent gate for `novel_published` and `wishlist_episodes_published` fan-out capture and delivery. | `false` in Phase 1 (finance-first), `true` in Phase 2 | Producer & delivery store tests |
+| `NOTIFICATIONS_CHECKIN_REMINDERS_ENABLED` | Runtime | Public (exact `"true"`) | Optional (default `false`) | `server/notifications/runtimeGate.ts`, `server/notifications/sqlDeliveryStore.ts` | Independent gate for `daily_checkin_reminder` delivery. Keep `false` until a reminder producer is wired. | `false` in both Staging and Production | Delivery store tests |
+| `VITE_NOTIFICATIONS_UI_ENABLED` | **Build** (client bundle) | Public (exact `"true"`) | Optional (default `false`) | `client/src/components/NotificationBellContainer.tsx` | UX gate controlling whether the notification bell and preferences UI render. Requires rebuild to change; coordinate with `NOTIFICATIONS_ENABLED`. | `false` until activation; `true` on coordinated rebuild | Client build + browser verification |
+
+See `docs/IPE-NOTIFICATIONS-SCHEDULER.md` for the exact Coolify Scheduled Task specification and synchronized activation sequence.
+
 ## Misc / feature flags / vestigial
 
 | Variable | Build/Runtime | Secret/Public | Required/Optional | Used by | Description | VPS value source | Verification method |

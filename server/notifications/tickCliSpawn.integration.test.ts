@@ -26,6 +26,7 @@ import {
   users,
 } from "../../drizzle/schema";
 import { createTransactionalEventOutboxAdapter } from "../notifications/eventOutboxStore";
+import { databaseIdentityFingerprint } from "../../scripts/lib/databaseIdentity.mjs";
 import { getTestDb } from "../test-helpers/testDb";
 import { createTestUser, deleteFixtures } from "../test-helpers/fixtures";
 
@@ -38,8 +39,8 @@ function requireTestDb() {
 
 const SCRIPT = "scripts/notifications-tick.ts";
 
-function spawnTick(extraEnv: Record<string, string>): { code: number; stdout: string } {
-  const env = {
+function spawnTick(extraEnv: Record<string, string | undefined>): { code: number; stdout: string; stderr: string } {
+  const env: Record<string, string | undefined> = {
     ...process.env,
     DATABASE_URL: process.env.TEST_DATABASE_URL!,
     DEPLOYMENT_ENVIRONMENT: "local-test",
@@ -47,6 +48,9 @@ function spawnTick(extraEnv: Record<string, string>): { code: number; stdout: st
     NOTIFICATIONS_ACTIVATION_AT: "2026-10-01T00:00:00.000Z",
     ...extraEnv,
   };
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined) delete env[k];
+  }
   try {
     const stdout = execFileSync(process.execPath, ["--import", "tsx", SCRIPT], {
       env,
@@ -169,6 +173,49 @@ describe("R40R66 tick CLI spawn E2E (real command, disposable MySQL)", () => {
     expect(stdout).not.toContain("prod-should-not-be-used");
     expect(stderr).not.toContain("prod-should-not-be-used");
     // The ONLY write landed in the disposable test database.
+    expect(await recipientsForEvent(trackedEventKeys[0])).toBe(1);
+  });
+
+  it("IPE-NOTIFICATION-R01: production channel refuses mismatched PRODUCTION_DB_FINGERPRINT before touching DB", async () => {
+    const user = await createTestUser();
+    trackedUserIds.push(user.id);
+    await seedEligibleEvent(user.id);
+
+    const { code, stdout, stderr } = spawnTick({
+      DEPLOYMENT_ENVIRONMENT: "production",
+      DATABASE_URL: process.env.TEST_DATABASE_URL!,
+      PRODUCTION_DB_FINGERPRINT: "0".repeat(64),
+      PREVIEW_DB_FINGERPRINT: undefined,
+      PRODUCTION_STAGING_DB_FINGERPRINT: undefined,
+      NOTIFICATIONS_ENABLED: "true",
+      NOTIFICATIONS_DELIVERY_ENABLED: "true",
+    });
+
+    expect(code).toBe(1);
+    expect(stderr).toContain('"status":"failed"');
+    expect(stderr).toContain("does not match the approved production database identity");
+    expect(stdout + stderr).not.toContain(process.env.TEST_DATABASE_URL!);
+    expect(await recipientsForEvent(trackedEventKeys[0])).toBe(0);
+  });
+
+  it("IPE-NOTIFICATION-R01: production channel with matching PRODUCTION_DB_FINGERPRINT delivers one-shot and exits 0", async () => {
+    const user = await createTestUser();
+    trackedUserIds.push(user.id);
+    await seedEligibleEvent(user.id);
+    const matchingFingerprint = databaseIdentityFingerprint(process.env.TEST_DATABASE_URL!);
+
+    const { code, stdout } = spawnTick({
+      DEPLOYMENT_ENVIRONMENT: "production",
+      DATABASE_URL: process.env.TEST_DATABASE_URL!,
+      PRODUCTION_DB_FINGERPRINT: matchingFingerprint,
+      PRODUCTION_STAGING_DB_FINGERPRINT: "f".repeat(64),
+      PREVIEW_DB_FINGERPRINT: undefined,
+      NOTIFICATIONS_ENABLED: "true",
+      NOTIFICATIONS_DELIVERY_ENABLED: "true",
+    });
+
+    expect(code).toBe(0);
+    expect(stdout).toContain('"status":"completed"');
     expect(await recipientsForEvent(trackedEventKeys[0])).toBe(1);
   });
 });

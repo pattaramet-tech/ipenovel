@@ -10,8 +10,11 @@
 //   NOTIFICATIONS_ENABLED=true                - master gate (default OFF)
 //   NOTIFICATIONS_DELIVERY_ENABLED=true       - delivery gate (default OFF)
 //   DEPLOYMENT_ENVIRONMENT                    - deployment-identity gate
-//     (R40R66R2): missing/unknown contexts refuse to run - a missing
-//     context never skips the check.
+//     (R40R66R2 + IPE-NOTIFICATION-R01): missing/unknown contexts refuse to
+//     run - a missing context never skips the check.
+//     - "production" (exact literal): requires DATABASE_URL matching
+//       PRODUCTION_DB_FINGERPRINT, refuses preview artifacts/fingerprints, and
+//       if PRODUCTION_STAGING_DB_FINGERPRINT is present enforces distinctness.
 //     - "production-staging": the repo staging-isolation gate
 //       (assertProductionStagingDatabaseIsolation) requires DATABASE_URL
 //       plus PRODUCTION_STAGING_DB_FINGERPRINT / PRODUCTION_DB_FINGERPRINT

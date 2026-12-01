@@ -30,6 +30,19 @@ const UI_GATE = import.meta.env.VITE_NOTIFICATIONS_UI_ENABLED === "true";
 const PAGE_SIZE = 20;
 
 /**
+ * Matches both tRPC v11 nested query keys (`[["notifications", "list"], ...]`)
+ * and flat keys (`["notifications", ...]`) so identity changes (login, logout,
+ * account switch) genuinely purge every cached notification query instead of
+ * silently leaving stale inbox/preference rows in TanStack Query's cache.
+ */
+export function isNotificationQueryKey(queryKey: readonly unknown[]): boolean {
+  if (queryKey.length === 0) return false;
+  const first = queryKey[0];
+  if (first === "notifications") return true;
+  return Array.isArray(first) && first[0] === "notifications";
+}
+
+/**
  * Stable operation key for the mark-all/delete-all bulk API contract
  * (^[A-Za-z0-9_-]{8,96}$). Minted once per logical user action; a server
  * retry of the same operation reuses the key so a replay can never sweep a
@@ -71,7 +84,7 @@ export function NotificationBellContainer() {
   // notification query AND every pending bulk operation key so no account
   // ever replays another account's operation.
   useEffect(() => {
-    queryClient.removeQueries({ queryKey: ["notifications"] });
+    queryClient.removeQueries({ predicate: query => isNotificationQueryKey(query.queryKey) });
     keyManager.reset();
   }, [identityKey, queryClient, keyManager]);
 
@@ -182,7 +195,7 @@ export function NotificationPreferencesContainer() {
   const identityKey = isAuthenticated ? `u${user?.id ?? "?"}` : "guest";
 
   useEffect(() => {
-    queryClient.removeQueries({ queryKey: ["notifications"] });
+    queryClient.removeQueries({ predicate: query => isNotificationQueryKey(query.queryKey) });
   }, [identityKey, queryClient]);
 
   const enabled = UI_GATE && isAuthenticated;

@@ -23,6 +23,16 @@ const routersSource = readFileSync(
   "utf8",
 );
 
+const slipSubmissionSource = readFileSync(
+  fileURLToPath(new URL("../services/slipSubmissionService.ts", import.meta.url)),
+  "utf8",
+);
+
+const packageUpgradeSource = readFileSync(
+  fileURLToPath(new URL("../services/packageUpgradeService.ts", import.meta.url)),
+  "utf8",
+);
+
 function sectionBetween(source: string, startMarker: string, endMarker: string): string {
   const start = source.indexOf(startMarker);
   const end = source.indexOf(endMarker, start);
@@ -78,5 +88,39 @@ describe("R40R53 order_completed wiring (static source-order)", () => {
     expect(tail).toContain("orderId: newOrder.id");
     expect(tail).toContain("userId: ctx.user.id");
     expect(tail).toContain("flags: notificationFlags");
+  });
+
+  it("OCR auto-approved slip submission emits order_completed inside the auto-approval transaction after finalizeOrderCompletion", () => {
+    const autoApproveSection = sectionBetween(
+      slipSubmissionSource,
+      "await dbConnection.transaction(async (tx: any) => {",
+      "// Pending review: update payment record with OCR metadata",
+    );
+    const finalizeIdx = autoApproveSection.indexOf("await orderService.finalizeOrderCompletion(order.id, input.userId, tx);");
+    const wireIdx = autoApproveSection.indexOf("await recordOrderCompletionIfEnabled(tx,");
+    expect(finalizeIdx).toBeGreaterThan(-1);
+    expect(wireIdx).toBeGreaterThan(finalizeIdx);
+    const tail = autoApproveSection.slice(wireIdx, wireIdx + 300);
+    expect(tail).toContain("orderId: order.id");
+    expect(tail).toContain("userId: input.userId");
+    expect(tail).toContain("flags: NOTIFICATION_RUNTIME_FLAGS");
+  });
+
+  it("wallet-paid package upgrade emits order_completed inside the guarded upgrade transaction after finalizeOrderCompletion", () => {
+    const walletUpgradeSection = sectionBetween(
+      packageUpgradeSource,
+      'if (input.method === "wallet") {',
+      "// slip: the order stays pending + payment pending",
+    );
+    const guardIdx = walletUpgradeSection.indexOf("await assertAccountMergeClassifiedMutationAllowed(userId, tx);");
+    const finalizeIdx = walletUpgradeSection.indexOf("await finalizeOrderCompletion(order.id, userId, tx);");
+    const wireIdx = walletUpgradeSection.indexOf("await recordOrderCompletionIfEnabled(tx,");
+    expect(guardIdx).toBeGreaterThan(-1);
+    expect(finalizeIdx).toBeGreaterThan(guardIdx);
+    expect(wireIdx).toBeGreaterThan(finalizeIdx);
+    const tail = walletUpgradeSection.slice(wireIdx, wireIdx + 300);
+    expect(tail).toContain("orderId: order.id");
+    expect(tail).toContain("userId,");
+    expect(tail).toContain("flags: NOTIFICATION_RUNTIME_FLAGS");
   });
 });
