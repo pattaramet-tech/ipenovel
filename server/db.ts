@@ -76,6 +76,8 @@ import {
   workspaceKanbanTransitions,
   workspacePublishOwnershipTransitions,
   adminGiftEntitlements,
+  packageUpgrades,
+  packageUpgradeCreditItems,
   adminGiftWalletAdjustments,
   adminUserAuditLogs,
   notificationEvents,
@@ -106,6 +108,7 @@ import {
   pluginRefreshGrants,
 } from "../drizzle/schema";
 import { ENV } from "./_core/env";
+import { resolveNovelDisplayUpdatedAt } from "./novelDisplayTimestamp";
 import { recordNovelFirstPublicationIfEnabled } from "./notifications/novelPublicationProducer";
 import { readNotificationRuntimeFlags } from "./notifications/runtimeGate";
 import { recordWalletTopupOutcomeIfEnabled } from "./notifications/walletTopupProducer";
@@ -671,6 +674,60 @@ export async function searchNovelsForAdmin(query?: string, limit: number = 30, o
   return results.map((n: any) => ({
     ...n,
     episodeCount: countByNovelId.get(n.id) ?? 0,
+  }));
+}
+
+/**
+ * Effective novel update time = newest published episode activity, falling
+ * back to novel creation when no published episode exists. A metadata-only
+ * update to the novel row must not advance the public display time.
+ * Grouped on requested novel IDs to avoid per-card N+1
+ * queries. No schema mutation or changes to createdAt-based sort order.
+ */
+export async function withPublishedEpisodeUpdateTime<T extends { id: number; createdAt: Date; updatedAt: Date }>(
+  rows: T[],
+  asOf: Date = new Date()
+): Promise<Array<T & { displayUpdatedAt: Date }>> {
+  if (rows.length === 0) return [];
+  // One cutoff for every batch; compare epoch seconds to avoid session TZ drift.
+  const asOfEpoch = Math.floor(asOf.getTime() / 1000);
+  const database = await getDb();
+  if (!database) return rows.map(row => ({ ...row, displayUpdatedAt: row.createdAt }));
+
+  // The admin page can request every novel; keep SQL IN lists bounded.
+  const latestByNovel = new Map<number, Date | null>();
+  const ids = Array.from(new Set(rows.map(row => row.id)));
+  for (let offset = 0; offset < ids.length; offset += 200) {
+    const updates = await database
+      .select({
+        novelId: episodes.novelId,
+        // Ignore future edits rather than clamping them to the request time.
+        // A future publication is not activity yet, even if isPublished is true.
+        latestUpdatedEpoch: sql<number>`MAX(UNIX_TIMESTAMP(GREATEST(
+          COALESCE(${episodes.publishedAt}, ${episodes.createdAt}),
+          CASE WHEN UNIX_TIMESTAMP(${episodes.updatedAt}) <= ${asOfEpoch}
+            THEN ${episodes.updatedAt}
+            ELSE COALESCE(${episodes.publishedAt}, ${episodes.createdAt})
+          END
+        )))`,
+      })
+      .from(episodes)
+      .where(and(
+        inArray(episodes.novelId, ids.slice(offset, offset + 200)),
+        eq(episodes.isPublished, true),
+        sql`UNIX_TIMESTAMP(COALESCE(${episodes.publishedAt}, ${episodes.createdAt})) <= ${asOfEpoch}`
+      ))
+      .groupBy(episodes.novelId);
+    for (const row of updates) {
+      const epoch = Number(row.latestUpdatedEpoch);
+      if (Number.isFinite(epoch) && epoch > 0) {
+        latestByNovel.set(row.novelId, new Date(epoch * 1000));
+      }
+    }
+  }
+  return rows.map(row => ({
+    ...row,
+    displayUpdatedAt: resolveNovelDisplayUpdatedAt(row.createdAt, latestByNovel.get(row.id), asOf),
   }));
 }
 
@@ -3887,6 +3944,8 @@ export async function getLatestEpisodes(limit: number = 4) {
       episodeTitle: episodes.title,
       isFree: episodes.isFree,
       createdAt: episodes.createdAt,
+      publishedAt: episodes.publishedAt,
+      updatedAt: episodes.updatedAt,
     })
     .from(episodes)
     .innerJoin(novels, eq(episodes.novelId, novels.id))
@@ -3913,6 +3972,8 @@ export interface BrowseCatalogNovel {
   coverImageUrl: string | null;
   storyStatus: string;
   createdAt: Date;
+  updatedAt: Date;
+  displayUpdatedAt: Date;
   freeEpisodeCount: number;
 }
 
@@ -4012,6 +4073,7 @@ export async function getBrowseCatalog(params: {
         coverImageUrl: novels.coverImageUrl,
         storyStatus: novels.storyStatus,
         createdAt: novels.createdAt,
+        updatedAt: novels.updatedAt,
         freeEpisodeCount: hasFreeEpisodeSql(),
       })
       .from(novels)
@@ -4037,6 +4099,7 @@ export async function getBrowseCatalog(params: {
         coverImageUrl: novels.coverImageUrl,
         storyStatus: novels.storyStatus,
         createdAt: novels.createdAt,
+        updatedAt: novels.updatedAt,
         freeEpisodeCount: hasFreeEpisodeSql(),
       })
       .from(novels)
@@ -4052,7 +4115,7 @@ export async function getBrowseCatalog(params: {
     freeEpisodeCount: Number(row.freeEpisodeCount) || 0,
   }));
 
-  return { items, hasNextPage };
+  return { items: await withPublishedEpisodeUpdateTime(items), hasNextPage };
 }
 
 
@@ -5480,7 +5543,12 @@ export async function rejectWalletTopup(topupId: number, adminUserId: number, re
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  return await db.transaction(async (tx) => {
+  // IPE-RELEASE-R02: the rejection emits the TARGETED wallet_topup_rejected
+  // notification for the payer, so the whole transaction runs under the same
+  // account-merge subject guard as the approval paths - a guarded merge
+  // source (active merge, completed merge without release, compensation
+  // donor) must not gain inbox rows from a top-up outcome.
+  return await withAccountMergeWalletTopupMutationGuard(topupId, undefined, async (tx) => {
     const topup = await tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1);
     if (!topup || topup.length === 0) throw new Error("Wallet top-up not found");
 
@@ -5540,7 +5608,7 @@ export async function rejectWalletTopup(topupId: number, adminUserId: number, re
       env: process.env,
     });
 
-    return tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1).then(r => r[0]);
+    return tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1).then((r: any[]) => r[0]);
   });
 }
 
@@ -8454,6 +8522,8 @@ const ACCOUNT_RECOVERY_ECONOMIC_DATA_CHECKS: Array<{
   { table: "orders", check: async (userId, db) => (await db.select({ id: orders.id }).from(orders).where(eq(orders.userId, userId)).limit(1)).length },
   { table: "purchases", check: async (userId, db) => (await db.select({ id: purchases.id }).from(purchases).where(eq(purchases.userId, userId)).limit(1)).length },
   { table: "episodePurchases", check: async (userId, db) => (await db.select({ id: episodePurchases.id }).from(episodePurchases).where(eq(episodePurchases.userId, userId)).limit(1)).length },
+  { table: "packageUpgrades", check: async (userId, db) => (await db.select({ id: packageUpgrades.id }).from(packageUpgrades).where(eq(packageUpgrades.userId, userId)).limit(1)).length },
+  { table: "packageUpgradeCreditItems", check: async (userId, db) => (await db.select({ id: packageUpgradeCreditItems.id }).from(packageUpgradeCreditItems).where(eq(packageUpgradeCreditItems.userId, userId)).limit(1)).length },
   { table: "walletAccounts", check: async (userId, db) => (await db.select({ id: walletAccounts.id }).from(walletAccounts).where(eq(walletAccounts.userId, userId)).limit(1)).length },
   { table: "walletTransactions", check: async (userId, db) => (await db.select({ id: walletTransactions.id }).from(walletTransactions).where(eq(walletTransactions.userId, userId)).limit(1)).length },
   { table: "walletTopups", check: async (userId, db) => (await db.select({ id: walletTopups.id }).from(walletTopups).where(eq(walletTopups.userId, userId)).limit(1)).length },
@@ -8826,6 +8896,24 @@ const ACCOUNT_MERGE_TABLE_CHECKS: AccountMergeTableCheck[] = [
     userIdColumnName: "userId",
     countFor: plainUserIdCount(adminGiftEntitlements, adminGiftEntitlements.userId),
     conflictKeyColumns: ["episodeId"],
+  },
+  {
+    // P3 chapter-to-package upgrade receipts - per-user financial evidence
+    // (price/credit/payable snapshots + orderId), re-parented with the
+    // account like the purchases they culminate in.
+    table: "packageUpgrades",
+    category: "economic",
+    userIdColumnName: "userId",
+    countFor: plainUserIdCount(packageUpgrades, packageUpgrades.userId),
+    conflictKeyColumns: ["packageEpisodeId"],
+  },
+  {
+    // P3 per-chapter credit breakdown of an upgrade receipt - financial
+    // evidence bound to the receipt's owner, moved with the account.
+    table: "packageUpgradeCreditItems",
+    category: "economic",
+    userIdColumnName: "userId",
+    countFor: plainUserIdCount(packageUpgradeCreditItems, packageUpgradeCreditItems.userId),
   },
   {
     table: "adminGiftWalletAdjustments",
@@ -10013,37 +10101,20 @@ export async function getCompletedHistoricalMergeCompensationForCase(mergeCaseId
 }
 
 async function hasValidCompletedHistoricalCompensationRelease(sourceUserId: number, mergeCaseId: number, tx: any): Promise<boolean> {
-  const rows = await tx
-    .select({
-      compensationId: accountMergeCompensations.id,
-      historicalMergeCaseId: accountMergeCompensations.historicalMergeCaseId,
-      donorUserId: accountMergeCompensations.donorUserId,
-      survivorUserId: accountMergeCompensations.survivorUserId,
-      googleIdentityId: accountMergeCompensations.googleIdentityId,
-      recoveryRequestId: accountMergeCompensations.recoveryRequestId,
-      expectedSnapshotDigest: accountMergeCompensations.expectedSnapshotDigest,
-      status: accountMergeCompensations.status,
-      receiptId: accountMergeCompensationReceipts.id,
-      receiptHistoricalMergeCaseId: accountMergeCompensationReceipts.historicalMergeCaseId,
-      receiptRecoveryRequestId: accountMergeCompensationReceipts.recoveryRequestId,
-      receiptDonorUserId: accountMergeCompensationReceipts.donorUserId,
-      receiptSurvivorUserId: accountMergeCompensationReceipts.survivorUserId,
-      receiptGoogleIdentityId: accountMergeCompensationReceipts.googleIdentityId,
-      receiptExpectedSnapshotDigest: accountMergeCompensationReceipts.expectedSnapshotDigest,
-    })
-    .from(accountMergeCompensations)
-    .innerJoin(
-      accountMergeCompensationReceipts,
-      eq(accountMergeCompensationReceipts.compensationId, accountMergeCompensations.id)
+  // IPE-RELEASE-R02: LOCKING CURRENT read (LOCK IN SHARE MODE after LIMIT -
+  // the one locking form MySQL 8 AND MariaDB 11.4 both accept at this
+  // position). Under REPEATABLE READ a plain SELECT would read this
+  // transaction's snapshot: a historical compensation completing CONCURRENTLY
+  // with a delivery assessment would be invisible, the release would read as
+  // absent, and the delivery would wrongly skip a notification the reviewed
+  // compensation says must still reach its recipient. The shared lock also
+  // holds to commit, serializing against the compensation completion's own
+  // FOR UPDATE writes (no snapshot, no race, both engines).
+  const rows = unwrapAccountMergeMysqlRows(
+    await tx.execute(
+      sql`SELECT c.id AS compensationId, c.historicalMergeCaseId AS historicalMergeCaseId, c.recoveryRequestId AS recoveryRequestId, c.donorUserId AS donorUserId, c.survivorUserId AS survivorUserId, c.googleIdentityId AS googleIdentityId, c.expectedSnapshotDigest AS expectedSnapshotDigest, r.historicalMergeCaseId AS receiptHistoricalMergeCaseId, r.recoveryRequestId AS receiptRecoveryRequestId, r.donorUserId AS receiptDonorUserId, r.survivorUserId AS receiptSurvivorUserId, r.googleIdentityId AS receiptGoogleIdentityId, r.expectedSnapshotDigest AS receiptExpectedSnapshotDigest FROM accountMergeCompensations c INNER JOIN accountMergeCompensationReceipts r ON r.compensationId = c.id WHERE c.historicalMergeCaseId = ${mergeCaseId} AND c.survivorUserId = ${sourceUserId} AND c.status = 'completed' LIMIT 2 LOCK IN SHARE MODE`
     )
-    .where(
-      and(
-        eq(accountMergeCompensations.historicalMergeCaseId, mergeCaseId),
-        eq(accountMergeCompensations.survivorUserId, sourceUserId),
-        eq(accountMergeCompensations.status, "completed")
-      )
-    )
-    .limit(2);
+  );
   if (rows.length !== 1) return false;
   const row = rows[0];
   return (
@@ -10103,6 +10174,88 @@ export async function assertAccountMergeClassifiedMutationsAllowed(userIds: numb
 
 export async function assertAccountMergeClassifiedMutationAllowed(userId: number, tx: any): Promise<void> {
   return assertAccountMergeClassifiedMutationsAllowed([userId], tx);
+}
+
+export type AccountMergeDeliveryBlock =
+  | { blocked: false; reason: null }
+  | {
+      blocked: true;
+      reason: "active_merge" | "completed_merge_without_release" | "compensation_donor";
+      detail: string;
+    };
+
+/**
+ * IPE-RELEASE-R02 - read-only delivery eligibility for one classified
+ * account. The notification delivery runtime must not create recipient rows
+ * for accounts whose notification life is closed: an active merge source, a
+ * completed merge without a valid historical-compensation release, or a
+ * historical compensation donor. Mirrors
+ * `assertAccountMergeClassifiedMutationsAllowed` (same cases/compensations
+ * rules, cancelled cases excluded) without throwing or taking FOR UPDATE
+ * locks: the caller reports "ineligible" and the tick completes the delivery
+ * instead of retrying it forever.
+ *
+ * Lock contract: the caller holds the account's users row FOR SHARE (the
+ * R40R56R1 contact point). A merge transaction locks that same row FOR
+ * UPDATE as its first statement, so it cannot commit while this assessment
+ * is in flight - the LOCK IN SHARE MODE reads below see deterministic
+ * current state on both MySQL 8 and MariaDB 11.4.
+ */
+export async function readAccountMergeDeliveryBlock(
+  sourceUserId: number,
+  tx: any
+): Promise<AccountMergeDeliveryBlock> {
+  const cases = unwrapAccountMergeMysqlRows(
+    await tx.execute(
+      sql`SELECT id, status FROM accountMergeCases WHERE sourceUserId = ${sourceUserId} ORDER BY id LOCK IN SHARE MODE`
+    )
+  );
+  const nonCancelled = cases.filter((row: any) => String(row.status) !== "cancelled");
+  if (nonCancelled.length > 1) {
+    throw new Error(`Inconsistent account-merge guard state for source ${sourceUserId}`);
+  }
+  const active = nonCancelled[0];
+  if (active) {
+    const status = String(active.status);
+    if (!(ACCOUNT_MERGE_GUARDED_STATUSES as readonly string[]).includes(status)) {
+      throw new Error(`Unknown account-merge guard state '${status}' for source ${sourceUserId}`);
+    }
+    if (status !== "completed") {
+      return {
+        blocked: true,
+        reason: "active_merge",
+        detail: `merge case ${Number(active.id)} (${status})`,
+      };
+    }
+    const release = await hasValidCompletedHistoricalCompensationRelease(
+      sourceUserId,
+      Number(active.id),
+      tx
+    );
+    if (!release) {
+      return {
+        blocked: true,
+        reason: "completed_merge_without_release",
+        detail: `merge case ${Number(active.id)}`,
+      };
+    }
+  }
+  const donors = unwrapAccountMergeMysqlRows(
+    await tx.execute(
+      sql`SELECT id, historicalMergeCaseId, status FROM accountMergeCompensations WHERE donorUserId = ${sourceUserId} AND status = 'completed' ORDER BY id LOCK IN SHARE MODE`
+    )
+  );
+  if (donors.length > 1) {
+    throw new Error(`Inconsistent historical-compensation donor guard state for user ${sourceUserId}`);
+  }
+  if (donors[0]) {
+    return {
+      blocked: true,
+      reason: "compensation_donor",
+      detail: `compensation ${Number(donors[0].id)}`,
+    };
+  }
+  return { blocked: false, reason: null };
 }
 
 /**

@@ -2,6 +2,7 @@ import { and, count, desc, eq, isNull, lt, lte } from "drizzle-orm";
 import { notificationBulkOperations as ops, notificationEvents as events,
   notificationPreferences as prefs, notificationRecipients as recipients,
   notificationSequence as sequence } from "./tables";
+import { assertAccountMergeClassifiedMutationAllowed } from "../db";
 import type { InboxQuery, InboxView, NotificationApiStore } from "./api";
 import type { InboxBulkTransaction, PersistedBulkOperation } from "./bulkOperations";
 import { NOTIFICATION_KINDS } from "@shared/notificationKindCatalog";
@@ -42,6 +43,13 @@ export function createInboxDataStore(database:any):NotificationApiStore {
         const rows=await tx.select({next:sequence.nextSequence}).from(sequence)
           .where(eq(sequence.id,1)).limit(1).for("update");
         if(rows.length!==1||rows[0].next<BigInt(1))throw Error("Notification sequence not initialized");
+        // IPE-005: the actor's classified rows (bulk operation + every
+        // recipient row this operation is about to touch) must not mutate
+        // while the account is a guarded merge source. The assert runs AFTER
+        // the sequence lock on purpose - every notification writer (bulk,
+        // preference, delivery) takes this same sequence lock first, so the
+        // users-row lock can never cross-lock against it.
+        await assertAccountMergeClassifiedMutationAllowed(userId,tx);
         const old=await tx.select().from(ops)
           .where(and(eq(ops.actorUserId,userId),eq(ops.operationKey,key))).limit(1).for("update");
         if(old.length)return old[0] as PersistedBulkOperation;
@@ -53,6 +61,9 @@ export function createInboxDataStore(database:any):NotificationApiStore {
       return fn({
         lockOrCreateOperation,
         async applyToRecipients(op,now){
+          // IPE-005: the recipient rows carry the actor's userId - the same
+          // classified boundary as the operation record above.
+          await assertAccountMergeClassifiedMutationAllowed(op.actorUserId,tx);
           const constraints=[eq(recipients.userId,op.actorUserId),
             lte(recipients.receivedSequence,op.cutoffSequence),isNull(recipients.dismissedAt)];
           const result=op.kind==="mark_all_read"
@@ -103,15 +114,20 @@ export function createInboxDataStore(database:any):NotificationApiStore {
     async markOwnRead(userId:number,notificationId:string){
       actor(userId);
       const id=BigInt(notificationId);
-      const where=and(eq(recipients.id,id),eq(recipients.userId,userId),isNull(recipients.dismissedAt));
-      const found=await database.select({readAt:recipients.readAt}).from(recipients).where(where).limit(1);
-      if(found.length===0)return false;
-      if(found[0].readAt!==null)return true;
-      await database.update(recipients).set({readAt:new Date()})
-        .where(and(where,isNull(recipients.readAt)));
-      // Recheck in case a simultaneous delete-all dismissed this recipient.
-      const current=await database.select({id:recipients.id}).from(recipients).where(where).limit(1);
-      return current.length===1;
+      // IPE-005: the read tombstone is a classified mutation of the actor's
+      // own recipient row - run it inside the account-merge barrier.
+      return database.transaction(async (tx:any) => {
+        await assertAccountMergeClassifiedMutationAllowed(userId, tx);
+        const where=and(eq(recipients.id,id),eq(recipients.userId,userId),isNull(recipients.dismissedAt));
+        const found=await tx.select({readAt:recipients.readAt}).from(recipients).where(where).limit(1);
+        if(found.length===0)return false;
+        if(found[0].readAt!==null)return true;
+        await tx.update(recipients).set({readAt:new Date()})
+          .where(and(where,isNull(recipients.readAt)));
+        // Recheck in case a simultaneous delete-all dismissed this recipient.
+        const current=await tx.select({id:recipients.id}).from(recipients).where(where).limit(1);
+        return current.length===1;
+      });
     },
     async getOwnPreferences(userId:number){
       actor(userId);
@@ -132,6 +148,9 @@ export function createInboxDataStore(database:any):NotificationApiStore {
           .where(eq(sequence.id,1)).limit(1).for("update");
         if(lock.length!==1||BigInt(lock[0].next)<BigInt(1))
           throw Error("Notification sequence not initialized");
+        // IPE-005: preferences are the actor's classified settings - a
+        // guarded merge source must not gain or change them mid-merge.
+        await assertAccountMergeClassifiedMutationAllowed(userId, tx);
         await tx.insert(prefs).values({userId,kind,enabled})
           .onDuplicateKeyUpdate({set:{enabled,updatedAt:new Date()}});
       });

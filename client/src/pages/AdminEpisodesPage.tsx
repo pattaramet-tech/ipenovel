@@ -16,6 +16,7 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
+import { formatContentTimestamp } from "@/lib/formatContentTimestamp";
 
 interface AdminEpisodesPageProps {
   params?: {
@@ -62,7 +63,7 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
     // "package" = multi-chapter bundle, sold via cart/checkout, web-read only.
     saleMode: "chapter" as "chapter" | "package",
     isPublished: true,
-    publishedAt: new Date(),
+    publishedAt: new Date() as Date | undefined,
     sortOrder: 0,
   });
 
@@ -123,7 +124,8 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
       contentFormat: (episodeDetail.contentFormat as "plain_text" | "markdown" | "html") || "plain_text",
       saleMode: episodeDetail.saleMode === "package" ? "package" : "chapter",
       isPublished: episodeDetail.isPublished !== false,
-      publishedAt: episodeDetail.publishedAt ? new Date(episodeDetail.publishedAt) : new Date(),
+      // Omit an absent legacy value on update instead of inventing a publish date.
+      publishedAt: episodeDetail.publishedAt ? new Date(episodeDetail.publishedAt) : undefined,
       sortOrder: episodeDetail.sortOrder || 0,
     });
   }, [episodeDetail]);
@@ -555,6 +557,9 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
                     {episode.description && (
                       <p className="text-sm mt-1 text-slate-600">{episode.description}</p>
                     )}
+                    <p className="text-xs text-muted-foreground mt-2">
+                      สร้าง: {formatContentTimestamp(episode.createdAt) ?? "—"} · อัปเดต: {formatContentTimestamp(episode.updatedAt) ?? "—"}
+                    </p>
                   </div>
                   <div className="flex shrink-0 gap-2 self-end sm:self-start">
                     <Button

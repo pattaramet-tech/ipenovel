@@ -1,7 +1,10 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import { buildBanner, BUNDLED_MIGRATION_RUNNER_NAME } from "../../scripts/lib/buildContract.mjs";
 import {
   StartupMigrationError,
   shouldRunStartupMigrations,
@@ -21,6 +24,12 @@ import {
  * injected spawn so no real child process, database, or network is used.
  * See startupFailClosed.subprocess.test.ts for the real built-executable
  * version of the same guarantees.
+ *
+ * IPE-135-R34A (F01): the lower half covers which runner a BUILT artifact may
+ * execute - only migrate.mjs built with it, recognized by the banner the build
+ * stamps into it - with real files in a temporary directory and an injected
+ * spawn. The same rules against really built artifacts live in
+ * artifactContract.subprocess.test.ts.
  */
 
 const repoRoot = path.resolve(__dirname, "..", "..");
@@ -92,6 +101,157 @@ describe("migration script discovery", () => {
       expect(error.message).toContain("Could not locate scripts/migrate.mjs");
       expect(error.message).toContain("refusing to start");
     }
+  });
+});
+
+describe("migration script discovery - a BUILT artifact (IPE-135-R34A)", () => {
+  it("offers exactly one candidate: the migration runner next to the server executable", () => {
+    expect(migrationScriptCandidates("/app/dist", "/somewhere/else", { bundledRunnerOnly: true })).toEqual([
+      path.resolve("/app/dist", BUNDLED_MIGRATION_RUNNER_NAME),
+    ]);
+  });
+
+  it("never offers scripts/migrate.mjs - neither from the repository layout nor from the working directory", () => {
+    const candidates = migrationScriptCandidates(path.join(repoRoot, "dist"), repoRoot, { bundledRunnerOnly: true });
+    expect(candidates).toEqual([path.join(repoRoot, "dist", BUNDLED_MIGRATION_RUNNER_NAME)]);
+    expect(candidates.some((candidate) => path.basename(path.dirname(candidate)) === "scripts")).toBe(false);
+  });
+
+  it("Test 4 for a built artifact: the missing runner is reported as exactly that, never as a missing script", () => {
+    // A location that cannot exist, whatever the developer has built.
+    const missing = path.join(tmpdir(), `ipe-no-such-build-${process.pid}`, BUNDLED_MIGRATION_RUNNER_NAME);
+    expect(fs.existsSync(missing)).toBe(false);
+    try {
+      resolveMigrationScriptPath([missing], true);
+      throw new Error("expected a rejection");
+    } catch (error: any) {
+      expect(error).toBeInstanceOf(StartupMigrationError);
+      expect(error.message).toContain("Could not locate the migration runner built with this artifact");
+      expect(error.message).toContain(`(${BUNDLED_MIGRATION_RUNNER_NAME} next to the server executable)`);
+      expect(error.message).toContain(
+        "A built artifact never migrates through scripts/migrate.mjs - refusing to start the server"
+      );
+    }
+  });
+
+  it("a directory or anything else that is not a file is not a runner", () => {
+    expect(() => resolveMigrationScriptPath([path.join(repoRoot, "dist", "..")], true)).toThrow(StartupMigrationError);
+  });
+
+  it("in TypeScript source (no build) the source candidates are offered as before", () => {
+    expect(migrationScriptCandidates(path.join(repoRoot, "server", "_core"), repoRoot)).toContain(
+      path.join(repoRoot, "scripts", "migrate.mjs")
+    );
+  });
+});
+
+describe("runStartupMigrations - the runner must be the one built with this executable (IPE-135-R34A)", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(tmpdir(), "ipe-startup-runner-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const writeRunner = (content: string) => {
+    const file = path.join(dir, BUNDLED_MIGRATION_RUNNER_NAME);
+    writeFileSync(file, content);
+    return file;
+  };
+
+  // Under vitest this module carries no compiled identity, which counts as
+  // "built without a target": a runner with the generic banner is its own.
+  const OWN_RUNNER = `${buildBanner("migration-runner", "")}\nconsole.log("runner");\n`;
+  const NOT_INTACT = /is not intact\. Refusing to start the server on the assumption that it migrated/;
+
+  /** A spawn that records what it was asked to launch and reports exit 0. */
+  function recordingSpawn() {
+    const launched: string[][] = [];
+    const spawnFn = ((...args: any[]) => {
+      launched.push(args[1]);
+      return fakeSpawn({ code: 0 })(...args);
+    }) as any;
+    return { launched, spawnFn };
+  }
+
+  it("spawns the runner that carries this build's banner", async () => {
+    const { launched, spawnFn } = recordingSpawn();
+    const file = writeRunner(OWN_RUNNER);
+    await expect(
+      runStartupMigrations({ env: VALID_ENV, bundledRunnerOnly: true, candidates: [file], spawnFn })
+    ).resolves.toBeUndefined();
+    expect(launched).toEqual([[file]]);
+  });
+
+  it.each([
+    ["empty", ""],
+    ["truncated inside its banner", "/* ipenovel-build component=migration-ru"],
+    ["a plain script without a banner", "console.log('migrated');\n"],
+    ["carrying the SERVER executable's banner", `${buildBanner("server", "")}\nconsole.log("server");\n`],
+    ["carrying a banner for an unknown build target", "/* ipenovel-build component=migration-runner build-target=preview-pr999 */\n"],
+  ])("refuses a runner that is %s, and launches nothing", async (_label, content) => {
+    const { launched, spawnFn } = recordingSpawn();
+    const file = writeRunner(content);
+    await expect(
+      runStartupMigrations({ env: VALID_ENV, bundledRunnerOnly: true, candidates: [file], spawnFn })
+    ).rejects.toThrow(NOT_INTACT);
+    expect(launched).toEqual([]);
+  });
+
+  it("NEGATIVE - refuses a runner built for ANOTHER build target (a contracted runner next to a generic executable)", async () => {
+    const { launched, spawnFn } = recordingSpawn();
+    const file = writeRunner(`${buildBanner("migration-runner", "preview-pr135")}\n`);
+    await expect(
+      runStartupMigrations({ env: VALID_ENV, bundledRunnerOnly: true, candidates: [file], spawnFn })
+    ).rejects.toThrow(
+      /was built for build target "preview-pr135" but this server executable was built for "none" - they were not built together\. Refusing to start the server - rebuild the artifact\./
+    );
+    expect(launched).toEqual([]);
+  });
+
+  it("the check cannot be skipped: an explicitly given runner is verified just the same", async () => {
+    const { launched, spawnFn } = recordingSpawn();
+    await expect(
+      runStartupMigrations({ env: VALID_ENV, bundledRunnerOnly: true, scriptPath: writeRunner(""), spawnFn })
+    ).rejects.toThrow(NOT_INTACT);
+    expect(launched).toEqual([]);
+  });
+
+  it("nothing announces a migration until the runner has been verified", async () => {
+    // The announcement is what an operator reads as "migrations are running";
+    // it must not precede the verification that can still refuse the runner.
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const { spawnFn } = recordingSpawn();
+      await expect(
+        runStartupMigrations({ env: VALID_ENV, bundledRunnerOnly: true, candidates: [writeRunner("")], spawnFn })
+      ).rejects.toThrow(NOT_INTACT);
+      expect(log.mock.calls.some((call) => String(call[0]).includes("Running database migrations"))).toBe(false);
+
+      // ...and once the runner is verified, the announcement is the first thing printed.
+      log.mockClear();
+      await expect(
+        runStartupMigrations({ env: VALID_ENV, bundledRunnerOnly: true, candidates: [writeRunner(OWN_RUNNER)], spawnFn })
+      ).resolves.toBeUndefined();
+      expect(String(log.mock.calls[0][0])).toContain("[startup] Running database migrations before opening any port");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("with no database configured nothing is read from disk and nothing is launched", async () => {
+    const { launched, spawnFn } = recordingSpawn();
+    await expect(
+      runStartupMigrations({ env: {}, bundledRunnerOnly: true, candidates: [writeRunner("")], spawnFn })
+    ).rejects.toThrow(/DATABASE_URL is not set/);
+    expect(launched).toEqual([]);
+  });
+
+  it("in TypeScript source (bundledRunnerOnly off) the runner is not required to carry a banner", async () => {
+    const { launched, spawnFn } = recordingSpawn();
+    const file = writeRunner("console.log('scripts/migrate.mjs, run by tsx');\n");
+    await expect(runStartupMigrations({ env: VALID_ENV, scriptPath: file, spawnFn })).resolves.toBeUndefined();
+    expect(launched).toEqual([[file]]);
   });
 });
 
@@ -189,6 +349,36 @@ describe("the built server bootstrap wires migrations before listen()", () => {
     expect(indexSource).not.toContain("startServer().catch(console.error)");
     expect(indexSource).toMatch(/process\.exitCode\s*=\s*1/);
     expect(indexSource).toContain("safeErrorSummary(error)");
+  });
+
+  it("prints the bootstrap's own sanitized reasons in full (IPE-135-R34A)", () => {
+    // StartupMigrationError messages are fixed text plus validated
+    // identifiers. Through the generic sanitizer they were cut to 200
+    // characters and lost the file names an operator needs ("they were not
+    // built together" arrived as "they were not").
+    expect(indexSource).toContain('import { ensureDatabaseMigrated, StartupMigrationError } from "./startupMigrations";');
+    expect(indexSource).toMatch(
+      /error instanceof PreviewIdentityGuardError \|\| error instanceof StartupMigrationError\s*\? error\.message\s*: safeErrorSummary\(error\)/
+    );
+  });
+
+  it("a built executable may only run the migration runner built with it (IPE-135-R34A)", () => {
+    const helper = fs
+      .readFileSync(path.join(repoRoot, "server", "_core", "startupMigrations.ts"), "utf8")
+      .replace(/\r\n/g, "\n");
+    const code = helper
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .split("\n")
+      .map((line) => line.replace(/\/\/.*$/, ""))
+      .join("\n");
+    // The restriction is the default inside a bundle produced by the build.
+    expect(code).toContain("options.bundledRunnerOnly ?? isCompiledArtifact()");
+    expect(code).toMatch(/if \(options\.bundledRunnerOnly\) \{\s*return \[path\.resolve\(moduleDir, BUNDLED_MIGRATION_RUNNER_NAME\)\];\s*\}/);
+    // And the runner's banner is checked before anything is spawned.
+    const verifyAt = code.indexOf("if (bundledRunnerOnly) assertRunnerBelongsToThisArtifact(scriptPath);");
+    const spawnAt = code.indexOf("spawnFn(process.execPath, [scriptPath]");
+    expect(verifyAt).toBeGreaterThan(-1);
+    expect(spawnAt).toBeGreaterThan(verifyAt);
   });
 
   it("does not reimplement drizzle migration logic in the server bootstrap", () => {

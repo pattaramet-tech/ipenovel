@@ -1,4 +1,5 @@
 import { defineConfig, devices } from "@playwright/test";
+import { sessionArtifactsMustBeSafe } from "./e2e/support/artifacts";
 import {
   adminAuthStatePath,
   assertSafeE2ETarget,
@@ -10,12 +11,23 @@ import {
 
 assertSafeE2ETarget();
 
+// IPE-140-R02: on the Production staging target (and whenever
+// E2E_SAFE_ARTIFACTS is set) no trace and no video is recorded, because a
+// context that carries a session cookie must never leave a credential
+// artifact behind. Screenshots and ARIA snapshots stay as evidence.
+const safeArtifacts = sessionArtifactsMustBeSafe(
+  e2eBaseUrl,
+  process.env.E2E_SAFE_ARTIFACTS
+);
+const recording = safeArtifacts
+  ? { trace: "off" as const, video: "off" as const }
+  : { trace: "retain-on-failure" as const, video: "retain-on-failure" as const };
+
 const sharedUse = {
   ...devices["Desktop Chrome"],
   baseURL: e2eBaseUrl,
-  trace: "retain-on-failure" as const,
   screenshot: "only-on-failure" as const,
-  video: "retain-on-failure" as const,
+  ...recording,
 };
 
 export default defineConfig({

@@ -45,6 +45,14 @@ export const IPE007_HANDLED_DIRECT_TABLES = [
 ] as const;
 
 export const IPE007_UNSUPPORTED_DIRECT_TABLES = [
+  // P3 chapter-to-package upgrade receipts and their per-chapter credit
+  // ledger (migration 0067) - append-only FINANCIAL EVIDENCE whose merge
+  // reconciliation semantics are deliberately NOT designed yet (a receipt
+  // references orderItems/episodePurchases provenance on BOTH sides of a
+  // merge). Fail-closed: an account holding one of these receipts cannot be
+  // merged until explicit semantics exist; nothing is moved silently.
+  "packageUpgrades",
+  "packageUpgradeCreditItems",
   "workspaceWorkspaces",
   "workspaceMembers",
   "workspaceGoogleConsentAttempts",
@@ -70,6 +78,48 @@ export const IPE007_UNSUPPORTED_DIRECT_TABLES = [
   "pluginOAuthAuthorizationCodes",
   "pluginAccessGrants",
   "pluginRefreshGrants",
+  // IPE-NOTIFICATIONS (migration 0067): the account's notification life is
+  // per-user delivery state whose cross-table consolidation semantics are
+  // deliberately NOT designed yet. Each table fails closed on its own domain
+  // contract, for the Source AND the Target:
+  //   - notificationPreferences carries UNIQUE(userId, kind): a merge would
+  //     have to decide whose opt-in/opt-out wins - a product decision about
+  //     the target's experience, not a mechanical re-parent;
+  //   - notificationRecipients carries UNIQUE(eventId, userId): both sides of
+  //     a merge routinely hold rows for the SAME fan-out event, so a move
+  //     collides and needs read-state consolidation rules;
+  //   - notificationEvents (targeted rows) and notificationBulkOperations
+  //     (UNIQUE(actorUserId, operationKey)) are the inbox's own history and
+  //     bulk-audit records - moving them would rewrite which account
+  //     performed and received what.
+  // Fail-closed: an account holding ANY notification row refuses the merge
+  // (UNSUPPORTED_OWNERSHIP_DOMAIN) until explicit semantics exist; nothing is
+  // moved or deleted silently, and the rows keep their owner - the source
+  // account continues to exist with its inbox. The mutation surface these
+  // tables are written through carries the IPE-005 classified-mutation guard
+  // (server/notifications/inboxDataStore.ts), so a guarded source cannot gain
+  // more inbox state while a merge is being prepared, either.
+  "notificationEvents",
+  "notificationRecipients",
+  "notificationPreferences",
+  "notificationBulkOperations",
+  // IPE-ENGAGEMENT (P2R3B-R8A, migration 0070_engagement_foundation):
+  // user-authored feedback, private support tickets/messages, confidential
+  // content reports, public novel comments, per-novel ratings (with UNIQUE
+  // userId+novelId and aggregate coupling), and per-user idempotency replay
+  // records. Merge execution semantics and actorUserId attribution policy are
+  // deliberately NOT designed yet: silently re-parenting comments, ratings, or
+  // staff/customer support messages would rewrite public/conversation
+  // attribution or corrupt novelRatingAggregates. Fail-closed: an account
+  // holding ANY engagement row refuses the merge (UNSUPPORTED_OWNERSHIP_DOMAIN)
+  // until explicit merge semantics are approved and qualified.
+  "engagementFeedback",
+  "supportTickets",
+  "supportTicketMessages",
+  "contentReports",
+  "novelComments",
+  "novelRatings",
+  "engagementIdempotencyRecords",
 ] as const;
 
 export const IPE007_HANDLED_INDIRECT_TABLES = ["cartItems"] as const;
@@ -77,6 +127,16 @@ export const IPE007_PRESERVED_VIA_ORDER_TABLES = [
   "orderItems",
   "payments",
   "orderHistory",
+  // IPE-NOTIFICATIONS: children that follow their classified parent by
+  // eventId exactly like these order children follow orderId -
+  // notificationOutbox is UNIQUE(eventId) (1:1 with its event) and
+  // notificationDigestEpisodes hangs off the event's episode list. With the
+  // direct notification domain failed closed above, the parent (and with it
+  // the whole event identity) stays with its owner, so these children never
+  // move today; when notification merge semantics are designed, they follow
+  // the re-parented events the same way.
+  "notificationOutbox",
+  "notificationDigestEpisodes",
 ] as const;
 
 type DataFaultPoint =

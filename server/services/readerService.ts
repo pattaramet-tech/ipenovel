@@ -19,7 +19,10 @@ export interface ReaderEpisodeData {
 
 export type EpisodeSaleMode = "chapter" | "package";
 
-const RANGE_EPISODE_NUMBER_PATTERN = /^\s*\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?\s*$/;
+// Exported (IPE-R4R3R3) as the JS source of truth for the bounded-inventory
+// superset tests: the SQL legacy-range predicate in packageChapterSplit
+// must accept every string this regex accepts (BOM-padded ranges included).
+export const RANGE_EPISODE_NUMBER_PATTERN = /^\s*\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?\s*$/;
 
 /**
  * Normalize an episode number string into a canonical range identity for
@@ -228,7 +231,13 @@ export async function canReadEpisode(userId: number | undefined, episodeId: numb
   // Free episodes are readable by everyone
   if (episode[0].isFree) return true;
 
-  return hasPurchasedEpisode(userId, episodeId);
+  if (await hasPurchasedEpisode(userId, episodeId)) return true;
+
+  // A chapter split out of a package the user owns is readable through that
+  // package's PERSISTED mapping (never a guessed range). Lazy import: the
+  // ownership module itself depends on this module's helpers.
+  const { isChapterCoveredByOwnedPackage } = await import("./packageOwnershipService");
+  return isChapterCoveredByOwnedPackage(userId, episodeId);
 }
 
 /**

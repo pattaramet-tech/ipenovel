@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "IpeNovel Session Handoff",
+  "version": "1.0.0",
+  "description": "Hands one cookie - the IpeNovel staging session - from this browser to the capture tool running on this computer (scripts/e2e-capture-auth.mjs). It has no access to any other site's cookies.",
+  "minimum_chrome_version": "110",
+  "permissions": ["cookies", "storage"],
+  "host_permissions": [
+    "https://production-staging.ipenovel.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "IpeNovel Session Handoff",
+    "default_popup": "popup.html"
+  }
+}

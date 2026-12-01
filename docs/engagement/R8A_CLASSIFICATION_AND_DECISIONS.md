@@ -1,8 +1,8 @@
 # P2R3B-R8A — Engagement Foundation: Classification Matrix & Decisions
 
 **Status:** CANDIDATE (uncommitted, worktree `engagement-integration`, branch `feat/ipe-engagement-integration` @ `8ce45eb`)
-**Migration candidate:** `drizzle/0068_engagement_foundation.sql` — **NOT applied to any database**
-**Journal:** idx 68, tag `0068_engagement_foundation`, when 1794400000000 (after idx 67 notifications)
+**Migration candidate:** `drizzle/0070_engagement_foundation.sql` — **NOT applied to any database**
+**Journal:** idx 70, tag `0070_engagement_foundation`, when 1794400000000 (after idx 69 `0069_package_upgrade_exec_lock`; renumbered from idx 68/`0068_engagement_foundation` after main merged P3 migrations 0068–0069)
 
 ## Owner Decisions applied (approved in R8A work order)
 

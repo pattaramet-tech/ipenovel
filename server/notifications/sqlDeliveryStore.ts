@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, gt, inArray, lte, or } from "drizzle-orm";
+import { and, eq, gt, inArray, lte, or, sql } from "drizzle-orm";
 import { novels, users, wishlists } from "../../drizzle/schema";
+import { readAccountMergeDeliveryBlock } from "../db";
 import { NOTIFICATION_KINDS, NOTIFICATION_PREFERENCE_DESCRIPTIONS } from "@shared/notificationKindCatalog";
 import type { NotificationKind } from "./contract";
 import { isEligibleNotificationPreference } from "./audiencePolicy";
@@ -47,6 +48,12 @@ function affectedRows(result: any): number {
     throw new Error("Invalid notification write result");
   }
   return header.affectedRows;
+}
+/** mysql2 answers `SELECT`s as `[rows, fields]`; the plain-rows form is
+ *  what the shared-locking reads below consume. */
+function unwrapMysql2Rows(raw: any): any[] {
+  const rows = Array.isArray(raw?.[0]) ? raw[0] : raw;
+  return Array.isArray(rows) ? rows : [];
 }
 function checkedSequence(value: unknown): bigint {
   if (typeof value === "number" && (!Number.isSafeInteger(value) || value < 1)) {
@@ -233,9 +240,27 @@ export function createSqlNotificationDeliveryStore(
         // locks this transaction holds, so no cycle can form.
         const isPublicFanout = identity[0].targetUserId === null &&
           (kind === "novel_published" || kind === "wishlist_episodes_published");
-        const account = await tx.select({ id: users.id, role: users.role })
-          .from(users).where(eq(users.id, userId)).limit(1).for("share");
-        if (account.length === 0) return "ineligible";
+        // Shared-locking CURRENT reads. `drizzle .for("share")` emits
+        // "LIMIT 1 FOR SHARE", which is MySQL-8-only syntax: MariaDB parses
+        // locking clauses only in the LOCK IN SHARE MODE position
+        // (IPE-RELEASE-R01: the promotion qualification runs this suite on
+        // MariaDB 11.4 too). "LOCK IN SHARE MODE" is the shared-lock form
+        // both engines accept, and it keeps the exact semantics the R40R56R1
+        // comments below describe: a locking CURRENT read that holds a
+        // shared lock to commit, serialized against the same external
+        // writers' own rows.
+        const accountRows = unwrapMysql2Rows(await tx.execute(
+          sql`SELECT id, role FROM users WHERE id = ${userId} LIMIT 1 LOCK IN SHARE MODE`
+        ));
+        if (accountRows.length === 0) return "ineligible";
+        // IPE-RELEASE-R02: a recipient row is a classified mutation of the
+        // acting account. Active merge sources, completed merges without a
+        // valid historical-compensation release, and historical compensation
+        // donors must not gain inbox rows. "ineligible" is counted by the
+        // tick and completes the delivery - never a permanent retry loop.
+        const mergeBlock = await readAccountMergeDeliveryBlock(userId, tx);
+        if (mergeBlock.blocked) return "ineligible";
+        const account = [{ id: Number(accountRows[0].id), role: String(accountRows[0].role) }];
         if (isPublicFanout && account[0].role === "author") {
           // A role flip to author between paging and insertion re-applies
           // the fanout exclusion at the only write point.
@@ -247,9 +272,13 @@ export function createSqlNotificationDeliveryStore(
           // and the novel's own author never receives its fanout even if
           // their role is not "author".
           const fanoutNovelId = parseFanoutNovelId(identity[0].sourceId, kind);
-          const novelRows = await tx
-            .select({ authorUserId: novels.authorUserId, status: novels.publicationStatus })
-            .from(novels).where(eq(novels.id, fanoutNovelId)).limit(1).for("share");
+          const novelRowsRaw = unwrapMysql2Rows(await tx.execute(
+            sql`SELECT authorUserId, publicationStatus FROM novels WHERE id = ${fanoutNovelId} LIMIT 1 LOCK IN SHARE MODE`
+          ));
+          const novelRows = novelRowsRaw.map((row: any) => ({
+            authorUserId: row.authorUserId === null ? null : Number(row.authorUserId),
+            status: String(row.publicationStatus),
+          }));
           if (novelRows.length === 0 || novelRows[0].status !== "published") {
             return "ineligible";
           }
@@ -258,10 +287,12 @@ export function createSqlNotificationDeliveryStore(
             // Membership must exist NOW and must predate the immutable event
             // time: an unfollow before delivery suppresses, a late follow is
             // never backfilled.
-            const membership = await tx.select({ createdAt: wishlists.createdAt })
-              .from(wishlists)
-              .where(and(eq(wishlists.userId, userId), eq(wishlists.novelId, fanoutNovelId)))
-              .limit(1).for("share");
+            const membershipRows = unwrapMysql2Rows(await tx.execute(
+              sql`SELECT createdAt FROM wishlists WHERE userId = ${userId} AND novelId = ${fanoutNovelId} LIMIT 1 LOCK IN SHARE MODE`
+            ));
+            const membership = membershipRows.map((row: any) => ({
+              createdAt: new Date(row.createdAt),
+            }));
             if (membership.length === 0) return "ineligible";
             if (!(membership[0].createdAt.getTime() < identity[0].occurredAt.getTime())) {
               return "ineligible";

@@ -23,6 +23,19 @@
 #      scheduler commit is an ancestor of the PR base (post-merge). This
 #      keeps future dependency-less PRs green while any OTHER package.json
 #      change still requires its own separate approval.
+#   4. PR #135 build-script exception (IPE-135-R36) — scoped to the head
+#      branch of PR #135 and to the lineage of its reviewed candidate
+#      commit: the base must carry the approved previous package.json, the
+#      head exactly the approved candidate blob, the head must descend from
+#      the reviewed candidate commit, the synthetic merge must carry the
+#      same blobs, the lockfile is frozen, and the delta between the
+#      previous and the candidate blob must be confined to scripts.build.
+#   5. Post-PR-#135 baseline — once main carries the approved PR #135 build
+#      script, by a merge commit (the reviewed candidate is an ancestor of
+#      the base) or by a squash/rebase merge (the base holds exactly the
+#      approved candidate blob), that blob becomes the baseline for every
+#      later PR; any further package.json change still needs its own
+#      separate approval.
 #
 # Constants are overridable by environment ONLY so disposable local
 # fixtures can substitute their own analog commits; CI never sets them.
@@ -41,6 +54,13 @@ POLICY_BAKED_R5_COMMIT="7e7fb0f0be5004f306767fdb55b49a4c4ff44ec9"
 POLICY_BAKED_SCHED_COMMIT="6810540ebcad1bb38d59d393dc204dca4f4b50e9"
 POLICY_BAKED_SCHED_PKG_BLOB="461d1592cf54c86910095af62497e6ccfb444906"
 POLICY_BAKED_REPOSITORY="pattaramet-tech/ipenovel"
+# IPE-135-R36: the reviewed PR #135 candidate. HEAD_REF is the PR's head branch,
+# RC_COMMIT the commit whose content passed review, PKG_BLOB the package.json it
+# carries (its previous is the approved scheduler blob above; the lockfile stays
+# the frozen APPROVED_LOCK_BLOB).
+POLICY_BAKED_PR135_HEAD_REF="feat/ipe-timestamp-published-episodes"
+POLICY_BAKED_PR135_RC_COMMIT="a07aebac4bced03c5398d00afea0c0997645dcb9"
+POLICY_BAKED_PR135_PKG_BLOB="76ceeb02a41e32f5ade55a12ca386cd9b3b1902d"
 
 # R40R69R2: the CI production invocation carries an explicit --production
 # ARGUMENT on the workflow line. Arguments cannot be injected through the
@@ -64,6 +84,9 @@ if [ "$POLICY_PRODUCTION" = "1" ]; then
   SCHED_COMMIT="$POLICY_BAKED_SCHED_COMMIT"
   SCHED_PKG_BLOB="$POLICY_BAKED_SCHED_PKG_BLOB"
   APPROVED_REPOSITORY="$POLICY_BAKED_REPOSITORY"
+  PR135_HEAD_REF="$POLICY_BAKED_PR135_HEAD_REF"
+  PR135_RC_COMMIT="$POLICY_BAKED_PR135_RC_COMMIT"
+  PR135_PKG_BLOB="$POLICY_BAKED_PR135_PKG_BLOB"
 elif [ "${DEP_FREEZE_POLICY_ALLOW_ENV_OVERRIDES:-0}" = "1" ]; then
   APPROVED_PKG_BLOB="${APPROVED_PKG_BLOB:-$POLICY_BAKED_PKG_BLOB}"
   APPROVED_LOCK_BLOB="${APPROVED_LOCK_BLOB:-$POLICY_BAKED_LOCK_BLOB}"
@@ -72,6 +95,9 @@ elif [ "${DEP_FREEZE_POLICY_ALLOW_ENV_OVERRIDES:-0}" = "1" ]; then
   SCHED_COMMIT="${SCHED_COMMIT:-$POLICY_BAKED_SCHED_COMMIT}"
   SCHED_PKG_BLOB="${SCHED_PKG_BLOB:-$POLICY_BAKED_SCHED_PKG_BLOB}"
   APPROVED_REPOSITORY="${APPROVED_REPOSITORY:-$POLICY_BAKED_REPOSITORY}"
+  PR135_HEAD_REF="${PR135_HEAD_REF:-$POLICY_BAKED_PR135_HEAD_REF}"
+  PR135_RC_COMMIT="${PR135_RC_COMMIT:-$POLICY_BAKED_PR135_RC_COMMIT}"
+  PR135_PKG_BLOB="${PR135_PKG_BLOB:-$POLICY_BAKED_PR135_PKG_BLOB}"
   echo "DEP_FREEZE_POLICY: fixture override mode active (never used in CI production)"
 else
   APPROVED_PKG_BLOB="$POLICY_BAKED_PKG_BLOB"
@@ -81,6 +107,9 @@ else
   SCHED_COMMIT="$POLICY_BAKED_SCHED_COMMIT"
   SCHED_PKG_BLOB="$POLICY_BAKED_SCHED_PKG_BLOB"
   APPROVED_REPOSITORY="$POLICY_BAKED_REPOSITORY"
+  PR135_HEAD_REF="$POLICY_BAKED_PR135_HEAD_REF"
+  PR135_RC_COMMIT="$POLICY_BAKED_PR135_RC_COMMIT"
+  PR135_PKG_BLOB="$POLICY_BAKED_PR135_PKG_BLOB"
 fi
 
 # Read a dotted path out of the GitHub event JSON. jq on CI; a python
@@ -103,6 +132,20 @@ event_field() {
     fi
   done
   if [ -z "$py" ]; then
+    # Last resort: node (developer machines without jq or python). CI runners
+    # have jq and never reach this branch.
+    if command -v node >/dev/null 2>&1; then
+      EVENT_JSON="$GITHUB_EVENT_PATH" EVENT_SPEC="$spec" node -e '
+        const data = JSON.parse(require("node:fs").readFileSync(process.env.EVENT_JSON, "utf8"));
+        let cur = data;
+        for (const part of process.env.EVENT_SPEC.replace(/^\.|\/\/.*$|\s/g, "").split(".").filter(Boolean)) {
+          cur = cur && typeof cur === "object" && part in cur ? cur[part] : "";
+          if (cur === "") break;
+        }
+        process.stdout.write(cur === null || cur === undefined ? "" : String(cur) + "\n");
+      '
+      return 0
+    fi
     printf ''
     return 0
   fi
@@ -118,6 +161,41 @@ for part in os.environ["EVENT_SPEC"].lstrip(".").split("."):
         break
 print("" if cur is None else cur)
 PYEOF
+}
+
+# IPE-135-R36 helpers for the PR #135 build-script exception. Both compare two
+# package.json BLOBS (content-addressed), so they check the approved constants
+# against each other and never read a working-tree file.
+
+# True when every changed line between the two package.json blobs is a "build" script line.
+build_line_only_delta() { # $1=previous blob  $2=candidate blob
+  local dir changed non_build
+  dir="$(mktemp -d)"
+  git cat-file blob "$1" > "$dir/previous.json"
+  git cat-file blob "$2" > "$dir/candidate.json"
+  changed="$(git diff --unified=0 --no-index "$dir/previous.json" "$dir/candidate.json" | grep -E '^[+-][^+-]' || true)"
+  rm -rf "$dir"
+  [ -n "$changed" ] || return 1
+  non_build="$(printf '%s\n' "$changed" | grep -cvE '^[+-][[:space:]]*"build":' || true)"
+  [ "$non_build" = "0" ]
+}
+
+# True when the two package.json blobs are the same JSON object except for
+# scripts.build, which must differ. Needs node; without node it fails closed.
+same_package_except_build_script() { # $1=previous blob  $2=candidate blob
+  command -v node >/dev/null 2>&1 || return 1
+  node -e '
+    const { execFileSync } = require("node:child_process");
+    const load = (blob) => JSON.parse(execFileSync("git", ["cat-file", "blob", blob], { encoding: "utf8" }));
+    const [previous, candidate] = [load(process.argv[1]), load(process.argv[2])];
+    const withoutBuild = (pkg) => {
+      const copy = JSON.parse(JSON.stringify(pkg));
+      if (copy && copy.scripts) delete copy.scripts.build;
+      return JSON.stringify(copy);
+    };
+    const buildOf = (pkg) => (pkg && pkg.scripts && pkg.scripts.build) || "";
+    process.exit(withoutBuild(previous) === withoutBuild(candidate) && buildOf(previous) !== buildOf(candidate) ? 0 : 1);
+  ' "$1" "$2"
 }
 
 RSC_EXCEPTION=0
@@ -207,6 +285,44 @@ elif [ "${GITHUB_REPOSITORY:-}" = "$APPROVED_REPOSITORY" ] && [ "${GITHUB_EVENT_
     fi
     RSC_EXCEPTION=1
     echo "Scheduler build-script exception verified: exact reviewed head ${SCHED_COMMIT:0:8}, package.json delta confined to the build script line, pnpm-lock.yaml identical to the approved baseline."
+  elif [ "$GITHUB_HEAD_REF" = "$PR135_HEAD_REF" ] && [ "$(git rev-parse "$EVENT_BASE_SHA:package.json")" = "$SCHED_PKG_BLOB" ]; then
+    # IPE-135-R36 PR #135 build-script exception. Reached only for the PR #135
+    # head branch while the base still carries the approved previous
+    # package.json (the scheduler blob). Scoped by content AND lineage: the
+    # reviewed candidate commit must itself carry the approved blobs, the PR
+    # head must descend from it and hold exactly the approved package.json,
+    # the synthetic merge must carry the same blobs, the lockfile is frozen,
+    # and previous -> candidate must differ in scripts.build only.
+    if [ "$(git rev-parse "$PR135_RC_COMMIT:package.json")" != "$PR135_PKG_BLOB" ] || [ "$(git rev-parse "$PR135_RC_COMMIT:pnpm-lock.yaml")" != "$APPROVED_LOCK_BLOB" ]; then
+      echo "PR #135 build-script exception denied: the reviewed candidate commit does not carry the approved package.json and the frozen lockfile"
+      exit 1
+    fi
+    if [ "$(git rev-parse "$EVENT_BASE_SHA:pnpm-lock.yaml")" != "$APPROVED_LOCK_BLOB" ]; then
+      echo "PR #135 build-script exception denied: base pnpm-lock.yaml is not the frozen lockfile"
+      exit 1
+    fi
+    if ! git merge-base --is-ancestor "$PR135_RC_COMMIT" "$EVENT_HEAD_SHA"; then
+      echo "PR #135 build-script exception denied: head is not a descendant of the reviewed candidate commit"
+      exit 1
+    fi
+    if [ "$(git rev-parse "$EVENT_HEAD_SHA:package.json")" != "$PR135_PKG_BLOB" ] || [ "$(git rev-parse "$EVENT_HEAD_SHA:pnpm-lock.yaml")" != "$APPROVED_LOCK_BLOB" ]; then
+      echo "PR #135 build-script exception denied: head package.json is not the approved candidate blob or the lockfile changed"
+      exit 1
+    fi
+    if [ "$(git rev-parse HEAD:package.json)" != "$PR135_PKG_BLOB" ] || [ "$(git rev-parse HEAD:pnpm-lock.yaml)" != "$APPROVED_LOCK_BLOB" ]; then
+      echo "PR #135 build-script exception denied: synthetic merge dependency blobs do not match the approved candidate blobs"
+      exit 1
+    fi
+    if ! build_line_only_delta "$SCHED_PKG_BLOB" "$PR135_PKG_BLOB" || ! same_package_except_build_script "$SCHED_PKG_BLOB" "$PR135_PKG_BLOB"; then
+      echo "PR #135 build-script exception denied: the package.json delta from the approved previous blob is not confined to the build script line"
+      exit 1
+    fi
+    if [ -n "$(git diff --name-only "$EVENT_BASE_SHA" "$EVENT_HEAD_SHA" -- pnpm-lock.yaml)" ]; then
+      echo "PR #135 build-script exception denied: this PR changes pnpm-lock.yaml (lockfile is frozen)"
+      exit 1
+    fi
+    RSC_EXCEPTION=1
+    echo "PR #135 build-script exception verified: head branch ${PR135_HEAD_REF}, head descends from the reviewed candidate ${PR135_RC_COMMIT:0:8}, package.json delta confined to the build script line, pnpm-lock.yaml identical to the frozen blob."
   else
     EFFECTIVE_PKG_BLOB="$APPROVED_PKG_BLOB"
     if git merge-base --is-ancestor "$SCHED_COMMIT" "$EVENT_BASE_SHA" 2>/dev/null; then
@@ -214,6 +330,14 @@ elif [ "${GITHUB_REPOSITORY:-}" = "$APPROVED_REPOSITORY" ] && [ "${GITHUB_EVENT_
       # the reviewed scheduler blob; every OTHER delta still requires its own
       # separate approval.
       EFFECTIVE_PKG_BLOB="$SCHED_PKG_BLOB"
+    fi
+    # IPE-135-R36 post-PR-#135 baseline: once main carries the approved PR #135
+    # build script - through a merge commit (the reviewed candidate is an
+    # ancestor of the base) or a squash/rebase merge (the base holds exactly
+    # the approved candidate blob) - that blob is the baseline for later PRs.
+    if git merge-base --is-ancestor "$PR135_RC_COMMIT" "$EVENT_BASE_SHA" 2>/dev/null \
+       || [ "$(git rev-parse "$EVENT_BASE_SHA:package.json")" = "$PR135_PKG_BLOB" ]; then
+      EFFECTIVE_PKG_BLOB="$PR135_PKG_BLOB"
     fi
     if [ "$(git rev-parse "$EVENT_BASE_SHA:package.json")" != "$EFFECTIVE_PKG_BLOB" ] || [ "$(git rev-parse "$EVENT_BASE_SHA:pnpm-lock.yaml")" != "$APPROVED_LOCK_BLOB" ] || [ "$(git rev-parse "HEAD:package.json")" != "$EFFECTIVE_PKG_BLOB" ] || [ "$(git rev-parse "HEAD:pnpm-lock.yaml")" != "$APPROVED_LOCK_BLOB" ] || [ "$(git rev-parse "$EVENT_HEAD_SHA:package.json")" != "$EFFECTIVE_PKG_BLOB" ] || [ "$(git rev-parse "$EVENT_HEAD_SHA:pnpm-lock.yaml")" != "$APPROVED_LOCK_BLOB" ]; then
       echo "Post-merge compatibility check denied: dependency blob changed after the approved Reader Session Controls merge (pending its own separate approval)"
@@ -230,6 +354,11 @@ elif [ "${GITHUB_REPOSITORY:-}" = "$APPROVED_REPOSITORY" ] && [ "${GITHUB_EVENT_
   EFFECTIVE_PKG_BLOB="$APPROVED_PKG_BLOB"
   if git merge-base --is-ancestor "$SCHED_COMMIT" HEAD 2>/dev/null; then
     EFFECTIVE_PKG_BLOB="$SCHED_PKG_BLOB"
+  fi
+  # IPE-135-R36 post-PR-#135 baseline (merge commit or squash/rebase merge).
+  if git merge-base --is-ancestor "$PR135_RC_COMMIT" HEAD 2>/dev/null \
+     || [ "$(git rev-parse HEAD:package.json)" = "$PR135_PKG_BLOB" ]; then
+    EFFECTIVE_PKG_BLOB="$PR135_PKG_BLOB"
   fi
   if [ "$(git rev-parse HEAD:package.json)" != "$EFFECTIVE_PKG_BLOB" ] || [ "$(git rev-parse HEAD:pnpm-lock.yaml)" != "$APPROVED_LOCK_BLOB" ]; then
     echo "Post-merge main dispatch denied: dependency blob changed after the approved Reader Session Controls merge"

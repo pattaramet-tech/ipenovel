@@ -8,7 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
-import { useState, useMemo, useEffect } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
 import { BookOpen, Search, ChevronDown, ChevronUp } from "lucide-react";
 import {
   formatEpisodeLabel,
@@ -19,6 +19,7 @@ import {
 } from "@/utils/episodeUtils";
 import { useDocumentHead } from "@/hooks/useDocumentHead";
 import { buildCanonicalUrl, buildNovelMetaDescription, SITE_NAME } from "@/lib/seo";
+import { formatContentTimestamp } from "@/lib/formatContentTimestamp";
 import { usePublicStorefrontPageThemeProps } from "@/contexts/PublicThemeContext";
 
 export default function NovelDetailPage() {
@@ -43,6 +44,31 @@ export default function NovelDetailPage() {
   // the chapter and file sections track expansion independently. Absent keys
   // fall back to isGroupExpanded()'s default (first group open, rest closed).
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  // P3: chapter-to-package upgrade dialog (quote shows package price /
+  // chapter credit / payable BEFORE any confirmation - server-computed).
+  const [upgradeDialogEpisode, setUpgradeDialogEpisode] = useState<any>(null);
+  const [upgradeQuote, setUpgradeQuote] = useState<any>(null);
+  const [upgradeIdempotencyKey, setUpgradeIdempotencyKey] = useState("");
+  const [upgradeCoupon, setUpgradeCoupon] = useState("");
+  const [upgradePoints, setUpgradePoints] = useState("");
+  // R6-2: the coupon/points the CURRENT quote was priced with - pay stays
+  // disabled until a re-quote covers any changed/removed input.
+  const [upgradeQuotedWith, setUpgradeQuotedWith] = useState<{ coupon: string; points: string }>({ coupon: "", points: "" });
+  // R7-01: quote-flight bookkeeping. Every quote request gets a monotonic
+  // ticket; ONLY the newest ticket may write quote state, so a slow/stale
+  // response can never overwrite the latest quote. The input the request
+  // was ISSUED with is captured here too - the response is bound to that
+  // input, never to whatever happens to be typed when it resolves.
+  const upgradeQuoteSeqRef = useRef(0);
+  const upgradeQuoteRequestedRef = useRef<{ coupon: string; points: string }>({ coupon: "", points: "" });
+  const upgradeInputsDirty =
+    upgradeQuote != null &&
+    (upgradeQuotedWith.coupon !== upgradeCoupon || upgradeQuotedWith.points !== upgradePoints);
+  // R6-1: the net total the customer will actually be charged (post
+  // coupon/points) - sent to the server as the confirmation binding.
+  const upgradeExpectedFinalTotal = upgradeQuote
+    ? upgradeQuote.finalTotal ?? upgradeQuote.payableAmount
+    : null;
 
   // Parse identifier as number (id) - guard against NaN
   const novelId = identifier ? parseInt(identifier, 10) : 0;
@@ -125,6 +151,11 @@ export default function NovelDetailPage() {
         // atomic debit step itself failed/couldn't be confirmed, not that the
         // user's balance was too low - don't tell them to top up.
         toast.error("ตัดเงินจากกระเป๋าไม่สำเร็จ กรุณาลองใหม่อีกครั้ง หากยังพบปัญหาให้ติดต่อแอดมิน");
+      } else if (errorMsg === "ALREADY_OWNED_VIA_PACKAGE") {
+        // Server-side pay guard: the chapter is inside a package this user
+        // already owns - never charge twice; it is readable right away.
+        toast.info("บทนี้อยู่ในแพ็กที่คุณเป็นเจ้าของแล้ว อ่านได้ทันทีโดยไม่ต้องซื้อซ้ำ");
+        utils.novels.episodes.invalidate();
       } else if (errorMsg === "PACKAGE_MUST_USE_CART") {
         // Direct wallet purchase (reader.purchaseEpisode) is chapter-only;
         // this episode is actually a package, which must go through cart/checkout.
@@ -146,6 +177,117 @@ export default function NovelDetailPage() {
       setPurchasingEpisodeId(null);
     },
   });
+
+  // P3: chapter-to-package upgrade. Price / chapter credit / payable all
+  // come from ONE server-side quote (the same pricing family as cart
+  // checkout); this dialog only displays them and confirms the method.
+  const mapUpgradeError = (message?: string) => {
+    switch (message) {
+      case "ALREADY_OWNED_PACKAGE":
+        return "คุณมีสิทธิ์อ่านแพ็กนี้อยู่แล้ว";
+      case "QUOTE_EXPIRED":
+      case "STALE_QUOTE":
+        return "ราคาอัปเกรดเปลี่ยนแปลง กรุณาตรวจราคาใหม่อีกครั้ง";
+      case "INSUFFICIENT_WALLET_BALANCE":
+        return "ยอดเงินในกระเป๋าไม่พอ กรุณาเติมเงิน";
+      case "PACKAGE_NOT_RANGE_MAPPED":
+      case "PACKAGE_NOT_UPGRADABLE":
+        return "แพ็กนี้ยังไม่รองรับการอัปเกรดจากบท";
+      case "UPGRADE_ALREADY_PROCESSING":
+        return "มีรายการอัปเกรดนี้อยู่ระหว่างดำเนินการ";
+      case "PACKAGE_NOT_FOUND":
+        return "ไม่พบแพ็กนี้";
+      default:
+        return message || "อัปเกรดไม่สำเร็จ กรุณาลองใหม่";
+    }
+  };
+  // R7-01: quote settlement logic lives in the PER-CALL mutate options
+  // (see openUpgradeDialog) - the shared useMutation config cannot tell
+  // WHICH request a response belongs to, so it cannot guard staleness.
+  const upgradeQuoteMutation = trpc.reader.packageUpgradeQuote.useMutation({});
+  const upgradeExecuteMutation = trpc.reader.packageUpgradeExecute.useMutation({
+    onSuccess: (data) => {
+      if (data.method === "wallet") {
+        toast.success(`อัปเกรดแพ็กสำเร็จ ชำระแล้ว ฿${(data as { amountPaid?: string }).amountPaid ?? data.payableAmount}`);
+      } else {
+        toast.success("สร้างคำสั่งซื้ออัปเกรดแล้ว กรุณาชำระเงินผ่านหน้าคำสั่งซื้อ");
+      }
+      setUpgradeDialogEpisode(null);
+      setUpgradeQuote(null);
+      utils.novels.episodes.invalidate();
+      utils.cart.get.invalidate();
+    },
+    onError: (error) => toast.error(mapUpgradeError(error.message)),
+  });
+  const openUpgradeDialog = (episode: any, coupon?: string, points?: string) => {
+    if (!user) {
+      toast.error("กรุณาเข้าสู่ระบบก่อนใช้งาน");
+      return;
+    }
+    setUpgradeIdempotencyKey(`upgrade-${user.id}-${episode.id}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+    setUpgradeQuote(null);
+    setUpgradeDialogEpisode(episode);
+    // R7-01: bind THIS request to the input it is issued with. The seq
+    // captured in the per-call callbacks identifies the request that a
+    // response belongs to - if a newer request has been issued since, this
+    // response is STALE and must not touch quote state.
+    upgradeQuoteSeqRef.current += 1;
+    const requestSeq = upgradeQuoteSeqRef.current;
+    upgradeQuoteRequestedRef.current = { coupon: coupon ?? "", points: points ?? "" };
+    upgradeQuoteMutation.mutate(
+      {
+        packageEpisodeId: episode.id,
+        ...(coupon ? { couponCode: coupon } : {}),
+        ...(points ? { pointsToRedeem: points } : {}),
+      },
+      {
+        onSuccess: (data) => {
+          if (upgradeQuoteSeqRef.current !== requestSeq) return; // stale response
+          // R2-03: quote hitting a LIVE pending upgrade order navigates to
+          // it instead of offering a second payment path.
+          const awaiting = (data as { awaitingPayment?: boolean }).awaitingPayment;
+          const liveOrderId = (data as { orderId?: number }).orderId;
+          if (awaiting && liveOrderId) {
+            setUpgradeDialogEpisode(null);
+            toast.info("มีคำสั่งซื้ออัปเกรดรอชำระอยู่แล้ว");
+            setLocation(`/orders/${liveOrderId}`);
+            return;
+          }
+          setUpgradeQuote(data);
+          setUpgradeQuotedWith(upgradeQuoteRequestedRef.current);
+        },
+        onError: (error) => {
+          // R7-01: a late error from a superseded request must not close
+          // the dialog over a newer in-flight quote.
+          if (upgradeQuoteSeqRef.current !== requestSeq) return;
+          setUpgradeDialogEpisode(null);
+          toast.error(mapUpgradeError(error.message));
+        },
+      }
+    );
+  };
+  const confirmUpgradeWallet = () => {
+    if (!upgradeQuote || upgradeInputsDirty) return;
+    upgradeExecuteMutation.mutate({
+      upgradeId: upgradeQuote.upgradeId,
+      method: "wallet",
+      idempotencyKey: upgradeIdempotencyKey,
+      expectedFinalTotal: upgradeExpectedFinalTotal ?? undefined,
+      ...(upgradeCoupon ? { couponCode: upgradeCoupon } : {}),
+      ...(upgradePoints ? { pointsToRedeem: upgradePoints } : {}),
+    });
+  };
+  const confirmUpgradeSlip = () => {
+    if (!upgradeQuote || upgradeInputsDirty) return;
+    upgradeExecuteMutation.mutate({
+      upgradeId: upgradeQuote.upgradeId,
+      method: "slip",
+      idempotencyKey: upgradeIdempotencyKey,
+      expectedFinalTotal: upgradeExpectedFinalTotal ?? undefined,
+      ...(upgradeCoupon ? { couponCode: upgradeCoupon } : {}),
+      ...(upgradePoints ? { pointsToRedeem: upgradePoints } : {}),
+    });
+  };
 
   const handleBuyNow = (episodeId: number) => {
     setPurchasingEpisodeId(episodeId);
@@ -225,14 +367,18 @@ export default function NovelDetailPage() {
   // Grouping always orders episodes numerically within a group regardless of
   // the active sortBy, since a table of contents should read top-to-bottom by
   // chapter number - groupEpisodesByHundreds sorts each bucket internally.
-  // The public storefront is package-first. Legacy chapter rows stay visible
-  // only when they are actually free or already owned; locked chapter rows are
-  // historical commerce artifacts and must not masquerade as current products.
-  const visibleReaderEpisodes = useMemo(
-    () => filteredAndSortedEpisodes.readerEpisodes.filter((ep: any) =>
-      ep?.isFree === true || ep?.isPurchased === true || ep?.hasPurchased === true
-    ),
-    [filteredAndSortedEpisodes.readerEpisodes]
+  // Chapter rows are sold individually again (package -> chapter split): every
+  // published chapter row is listed, with its own price/buy button. Chapters
+  // already unlocked through an owned package are shown as readable and never
+  // offered for sale (the server refuses that purchase too).
+  const visibleReaderEpisodes = filteredAndSortedEpisodes.readerEpisodes;
+  // Chapters the user actually PAID for (server evidence: wallet/order
+  // purchase). Free chapters, admin gifts and package coverage are never
+  // upgrade credit, so they never show the P3 upgrade entry point; the
+  // credit amount itself always comes from the server quote.
+  const paidReaderEpisodes = useMemo(
+    () => visibleReaderEpisodes.filter((ep: any) => ep?.hasPaidPurchase === true && ep?.isFree !== true),
+    [visibleReaderEpisodes]
   );
   const readerEpisodeGroups = useMemo(
     () => groupEpisodesByHundreds(visibleReaderEpisodes),
@@ -342,6 +488,8 @@ export default function NovelDetailPage() {
     // for episodes the user actually paid for.
     const isPurchased = episode.isPurchased === true || episode.hasPurchased === true;
     const isFree = episode.isFree === true;
+    // Unlocked through a package the user owns: readable, never for sale.
+    const isCoveredByPackage = !isPurchased && !isFree && episode.coveredByOwnedPackage === true;
 
     return (
       <Card
@@ -364,7 +512,15 @@ export default function NovelDetailPage() {
                   ปลดล็อกแล้ว
                 </Badge>
               )}
+              {isCoveredByPackage && (
+                <Badge className="shrink-0 text-xs bg-amber-100 text-amber-700 font-medium">
+                  ปลดล็อกผ่านแพ็ก
+                </Badge>
+              )}
             </div>
+            {formatContentTimestamp(episode.displayUpdatedAt) && (
+              <p className="text-xs text-muted-foreground">อัปเดตล่าสุด: {formatContentTimestamp(episode.displayUpdatedAt)}</p>
+            )}
             {isPurchased && episode.progressPercent > 0 && (
               <p className="text-xs text-blue-600">
                 อ่านล่าสุด
@@ -395,11 +551,30 @@ export default function NovelDetailPage() {
                 <BookOpen className="w-3.5 h-3.5 mr-1.5" />
                 {episode.progressPercent > 0 ? "อ่านต่อ" : "อ่าน"}
               </button>
+            ) : isCoveredByPackage ? (
+              <button
+                onClick={() => setLocation(`/read/${episode.id}`)}
+                className="inline-flex items-center justify-center px-3 py-2 text-xs font-medium rounded-md bg-blue-600 text-white hover:bg-blue-700 transition"
+              >
+                <BookOpen className="w-3.5 h-3.5 mr-1.5" />
+                อ่าน
+              </button>
             ) : (
-              // Legacy chapter rows remain visible for TOC/backward compatibility,
-              // but new commerce is package-only: never offer per-chapter purchase.
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <span>🔒</span><span>ล็อก</span>
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-sm text-foreground">฿{episode.price ?? "-"}</span>
+                <button
+                  onClick={() => {
+                    if (!user) {
+                      toast.error("กรุณาเข้าสู่ระบบก่อนซื้อ");
+                      return;
+                    }
+                    handleBuyNow(episode.id);
+                  }}
+                  disabled={purchaseEpisodeMutation.isPending}
+                  className="inline-flex items-center justify-center px-3 py-2 text-xs font-medium rounded-md bg-emerald-600 text-white hover:bg-emerald-700 transition disabled:opacity-60"
+                >
+                  ซื้อบทนี้
+                </button>
               </div>
             )}
           </div>
@@ -469,6 +644,9 @@ export default function NovelDetailPage() {
                 </Badge>
               )}
             </div>
+            {formatContentTimestamp(episode.displayUpdatedAt) && (
+              <p className="text-xs text-muted-foreground">อัปเดตล่าสุด: {formatContentTimestamp(episode.displayUpdatedAt)}</p>
+            )}
             {!isFree && !isPurchased && (
               <p className="text-xs text-muted-foreground">
                 {isSelected ? "อยู่ในตะกร้าแล้ว" : isLoading ? "กำลังอัปเดต..." : "ต้องการซื้อ?"}
@@ -547,6 +725,21 @@ export default function NovelDetailPage() {
                 >
                   {isSelected ? "อยู่ในตะกร้า" : "เพิ่มลงตะกร้า"}
                 </button>
+                {/* R8-3: the upgrade CTA needs the SERVER's readiness
+                    signal, not just local entitlement data - a disabled
+                    feature flag must never render the entry point. */}
+                {paidReaderEpisodes.length > 0 && novel?.packageUpgradeEnabled === true && (
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openUpgradeDialog(episode);
+                    }}
+                    className="inline-flex items-center justify-center px-3 py-2 text-xs font-medium rounded-md transition border border-amber-500 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950"
+                    title="ซื้อบทรายบทไว้แล้ว? อัปเกรดเป็นแพ็กโดยหักยอดที่ชำระแล้ว"
+                  >
+                    อัปเกรดจากบทที่ซื้อแล้ว
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -734,7 +927,10 @@ export default function NovelDetailPage() {
               </div>
             )}
 
-            <p className="text-base text-muted-foreground mb-6 leading-relaxed">{novel?.novel?.description || t("novel.noDescription")}</p>
+            <p className="text-base text-muted-foreground mb-4 leading-relaxed">{novel?.novel?.description || t("novel.noDescription")}</p>
+            {formatContentTimestamp(novel.novel.displayUpdatedAt) && (
+              <p className="text-sm text-muted-foreground mb-6">อัปเดตล่าสุด: {formatContentTimestamp(novel.novel.displayUpdatedAt)}</p>
+            )}
 
             {/* Episode Stats */}
             <div className="ipe-detail-meta grid grid-cols-3 gap-3 p-4 rounded-lg border">
@@ -830,7 +1026,7 @@ export default function NovelDetailPage() {
                     content must stay visible and readable here. */}
                 {visibleReaderEpisodes.length > 0 && (
                   <div>
-                    <h3 className="text-lg font-semibold mb-3 text-blue-600">ตอนฟรี / ที่ซื้อแล้ว ({visibleReaderEpisodes.length})</h3>
+                    <h3 className="text-lg font-semibold mb-3 text-blue-600">รายบท ({visibleReaderEpisodes.length})</h3>
                     {renderEpisodeGroupAccordion(readerEpisodeGroups, "chapter", renderChapterEpisodeCard)}
                   </div>
                 )}
@@ -857,6 +1053,117 @@ export default function NovelDetailPage() {
           </div>
         </div>
       </div>
+
+      {/* P3: chapter-to-package upgrade confirmation - shows the
+          server-computed package price / chapter credit / payable BEFORE
+          any confirmation (spec: แสดงราคาแพ็ก ยอดหัก และยอดจ่ายจริง). */}
+      {upgradeDialogEpisode && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          onClick={() => setUpgradeDialogEpisode(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-lg bg-background border border-border p-5 shadow-lg"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-semibold mb-1">อัปเกรดเป็นแพ็ก</h3>
+            <p className="text-sm text-muted-foreground mb-4">
+              {upgradeDialogEpisode.title || upgradeDialogEpisode.episodeNumber}
+            </p>
+            {upgradeQuoteMutation.isPending || !upgradeQuote ? (
+              <p className="text-sm text-muted-foreground py-4">กำลังคำนวณยอดอัปเกรด…</p>
+            ) : (
+              <div className="space-y-2 text-sm mb-4">
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">ราคาแพ็ก</span>
+                  <span className="font-medium">฿{upgradeQuote.packagePrice}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">
+                    ยอดหักจากบทที่ซื้อแล้ว ({upgradeQuote.items.length} บท)
+                  </span>
+                  <span className="font-medium text-green-600">− ฿{upgradeQuote.creditAmount}</span>
+                </div>
+                <div className="flex justify-between border-t border-border pt-2">
+                  <span className="font-semibold">ยอดที่ต้องชำระ</span>
+                  <span className="font-bold">฿{upgradeQuote.payableAmount}</span>
+                </div>
+                <p className="text-xs text-muted-foreground pt-1">
+                  ราคามีอายุ 15 นาที หากมีการเปลี่ยนแปลงระบบจะให้ตรวจราคาใหม่อีกครั้ง
+                </p>
+              </div>
+            )}
+            <div className="flex gap-2 mb-3">
+              <Input
+                placeholder="คูปอง (ถ้ามี)"
+                value={upgradeCoupon}
+                onChange={(e) => setUpgradeCoupon(e.target.value)}
+                className="text-xs"
+              />
+              <Input
+                placeholder="แต้มที่จะใช้"
+                value={upgradePoints}
+                onChange={(e) => setUpgradePoints(e.target.value)}
+                className="text-xs w-28"
+              />
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={upgradeQuoteMutation.isPending || !upgradeDialogEpisode}
+                onClick={() =>
+                  upgradeDialogEpisode &&
+                  openUpgradeDialog(upgradeDialogEpisode, upgradeCoupon || undefined, upgradePoints || undefined)
+                }
+              >
+                ตรวจราคา
+              </Button>
+            </div>
+            {upgradeQuote?.finalTotal && Number(upgradeQuote.finalTotal) !== Number(upgradeQuote.payableAmount) ? (
+              <div className="flex justify-between text-sm mb-4">
+                <span className="text-muted-foreground">ยอดจ่ายหลังคูปอง/แต้ม</span>
+                <span className="font-bold">฿{upgradeQuote.finalTotal}</span>
+              </div>
+            ) : null}
+            {upgradeQuote != null && upgradeInputsDirty ? (
+              <p className="text-xs text-amber-600 mb-2">
+                คูปอง/แต้มมีการเปลี่ยนแปลง กรุณากด "ตรวจราคา" ใหม่ก่อนยืนยัน
+              </p>
+            ) : null}
+            <div className="flex flex-col gap-2">
+              <Button
+                disabled={
+                  upgradeQuoteMutation.isPending ||
+                  upgradeExecuteMutation.isPending ||
+                  !upgradeQuote ||
+                  upgradeInputsDirty
+                }
+                onClick={confirmUpgradeWallet}
+              >
+                {upgradeExecuteMutation.isPending
+                  ? "กำลังดำเนินการ…"
+                  : `ยืนยันชำระผ่าน Wallet${upgradeExpectedFinalTotal ? ` ฿${upgradeExpectedFinalTotal}` : ""}`}
+              </Button>
+              <Button
+                variant="outline"
+                disabled={
+                  upgradeQuoteMutation.isPending ||
+                  upgradeExecuteMutation.isPending ||
+                  !upgradeQuote ||
+                  upgradeInputsDirty ||
+                  Number(upgradeExpectedFinalTotal) === 0
+                }
+                onClick={confirmUpgradeSlip}
+                title="ชำระผ่าน QR/สลิป ที่หน้าคำสั่งซื้อ"
+              >
+                ชำระผ่าน QR / สลิป
+              </Button>
+              <Button variant="ghost" onClick={() => setUpgradeDialogEpisode(null)}>
+                ยกเลิก
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

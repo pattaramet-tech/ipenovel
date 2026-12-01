@@ -467,6 +467,30 @@ export TEST_DATABASE_URL="mysql://user:pass@host:3306/ipenovel_test"
 pnpm test:gate:b
 ```
 
+### Artifact-contract migration qualification (IPE-135-R34A)
+
+`server/_core/artifactContract.migration.integration.test.ts` runs the REALLY
+BUILT migration artifact (a generic build and one made with
+`IPE_BUILD_TARGET=preview-pr135`) against real MySQL: the integration
+project's `ipenovel_test`, and a second disposable database named exactly
+`ipenovel_preview_pr135` reached through `PREVIEW_TEST_DATABASE_URL` with an
+account that holds privileges on that database alone. The file drops every
+table in it, after checking the name twice (connection string, then a live
+`SELECT DATABASE()` on the connection it is about to use).
+
+```bash
+# Second disposable database - optional: without the variable the file is skipped
+export PREVIEW_TEST_DATABASE_URL="mysql://user:pass@host:3306/ipenovel_preview_pr135"
+pnpm exec vitest run -c vitest.integration.config.ts \
+  server/_core/artifactContract.migration.integration.test.ts
+```
+
+The release-gate workflow provisions that database in its own MySQL service
+and sets `IPE_REQUIRE_PREVIEW_TEST_DB=1`, which makes a missing variable a
+failure instead of a skip. None of the artifact tests read the repository's
+`dist/`: every test that boots an executable builds it first, through the
+real `scripts/build-server.mjs`, into its own directory under `dist/`.
+
 **Never point `TEST_DATABASE_URL` or `DATABASE_URL` (while running tests)
 at a database whose name doesn't clearly identify it as disposable** (e.g.
 `ipenovel_test`, `ipenovel_ci`) - every layer in this document exists to

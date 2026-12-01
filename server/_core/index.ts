@@ -12,8 +12,9 @@ import { storagePut } from "../storage";
 import { checkUploadServiceHealth } from "../helpers/uploadHealthCheck";
 import { canonicalDomainRedirect } from "./canonicalDomainRedirect";
 import { handleSitemapXml } from "./sitemap";
-import { ensureDatabaseMigrated } from "./startupMigrations";
+import { ensureDatabaseMigrated, StartupMigrationError } from "./startupMigrations";
 import { assertProductionStagingDatabaseIsolation } from "./productionStagingSafety";
+import { PreviewIdentityGuardError, runPreviewIdentityGuard } from "./previewIdentityGuard";
 import { safeErrorSummary } from "../../scripts/lib/safeErrorSummary.mjs";
 import { registerHealthReadinessRoutes } from "./healthReadiness";
 import { createUnattendedPublishWorker } from "../workspace/publishUnattendedWorker";
@@ -70,6 +71,15 @@ async function startServer() {
   // approved isolated staging database, and that this identity differs from
   // Production, before any startup migration process is allowed to run.
   assertProductionStagingDatabaseIsolation();
+
+  // IPE-135-R14/R23A/R33: the PR #135 preview proves its dedicated database
+  // identity (fail-closed) BEFORE startup migrations are allowed to run. The
+  // guard engages on its own contract markers - the artifact's build contract
+  // (an artifact built with IPE_BUILD_TARGET=preview-pr135), a
+  // PREVIEW_DB_FINGERPRINT, or a DATABASE_URL naming ipenovel_preview_pr135 -
+  // never on DEPLOYMENT_ENVIRONMENT alone, so Production, production-staging
+  // and other preview-labelled deployments boot exactly as before.
+  await runPreviewIdentityGuard();
 
   // STEP 1-3: environment is loaded by `import "dotenv/config"` at the top of
   // this file; migrations and the post-migration read-only schema
@@ -194,6 +204,16 @@ async function startServer() {
 // exit naturally - at this point the server never called listen(), so
 // nothing is holding the event loop open.
 startServer().catch((error: unknown) => {
-  console.error(`[startup] FATAL: server did not start: ${safeErrorSummary(error)}`);
+  // The preview identity guard and the startup-migration bootstrap sanitize
+  // their own messages by construction (fixed text plus identifier-like tokens
+  // only) and state EVERY reason they refused to boot. The generic sanitizer
+  // would cut that list to 200 characters and redact file names that merely
+  // look like host names ("build-target.json", "scripts/migrate.mjs") - which
+  // is exactly what an operator needs to read.
+  const summary =
+    error instanceof PreviewIdentityGuardError || error instanceof StartupMigrationError
+      ? error.message
+      : safeErrorSummary(error);
+  console.error(`[startup] FATAL: server did not start: ${summary}`);
   process.exitCode = 1;
 });

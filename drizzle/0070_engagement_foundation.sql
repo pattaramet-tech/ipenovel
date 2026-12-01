@@ -1,9 +1,10 @@
 -- IPE-ENGAGEMENT (P2R3B-R8A) — Feedback / Support Tickets / Content Reports /
 -- Novel Comments / Star Ratings + central idempotency and rate-limit
 -- infrastructure. Additive schema candidate only.
--- Registered in drizzle/meta/_journal.json as tag 0068_engagement_foundation
--- (idx 68, when 1794400000000; idx 67 stays reserved for the notifications
--- lineage 0067_notifications_engagement already on main).
+-- Registered in drizzle/meta/_journal.json as tag 0070_engagement_foundation
+-- (idx 70, when 1794400000000; originally drafted as 0068 before package_upgrade
+-- migrations 0068_package_upgrade_ledger and 0069_package_upgrade_exec_lock
+-- merged to main after 0067_notifications_engagement).
 -- CANDIDATE ONLY: NOT applied to any database in this round. Requires
 -- user-reference lifecycle classification registration (including the
 -- server/db.ts recovery/merge query registries), disposable-DB

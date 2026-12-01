@@ -259,9 +259,29 @@ export const ADMIN_USER_DELETION_CLASSIFICATION: AdminUserDeletionColumnClassifi
     reference: "Reading Lease (Reader Session Controls)",
     reason: "The account's single active paid-reading lease pointer - ephemeral security/reading state that expires by design (expiresAt) and carries nothing recoverable or exportable. Destroying it with the users row (reading_leases_user_fk ON DELETE CASCADE) revokes the lease, which is the required outcome of deleting the account.",
   },
+  {
+    table: "packageUpgrades",
+    column: "userId",
+    category: "never_blocks",
+    reference: "Chapter-to-Package Upgrade receipts (migration 0068; file originally numbered 0067)",
+    reason: "The account's own append-only financial evidence for chapter-to-package upgrades (P3, migration 0068; file originally numbered 0067): price/credit/payable snapshots plus an orderId pointer. No protectable third-party data, no FK constraint (same convention as every entitlement table), so the rows simply outlive the users row as audit evidence - deleting the account must not be blocked by them, and their financial totals are already reflected in walletAccounts/orders, which carry the blocking classification.",
+  },
+  {
+    table: "packageUpgradeCreditItems",
+    column: "userId",
+    category: "never_blocks",
+    reference: "Chapter-to-Package Upgrade credit ledger (migration 0068; file originally numbered 0067)",
+    reason: "Per-chapter breakdown of a packageUpgrades receipt (P3, migration 0068; file originally numbered 0067) - provenance snapshots of already-classified money records (episodePurchases/orderItems), bound solely to the receipt owner, no FK, and never third-party data; outlives the users row as append-only audit evidence exactly like its parent receipt.",
+  },
+  {
+    table: "packageUpgradeExecLocks",
+    column: "userId",
+    category: "never_blocks",
+    reference: "Chapter-to-Package Upgrade execution lock (migration 0069)",
+    reason: "The per-user execution mutex row of the upgrade pipeline (P3, migration 0069) - pure infrastructure state holding no user data at all, no FK, recreated on demand; deleting a user must never be blocked by an idle mutex row.",
+  },
 
-
-  // ---- IPE-ENGAGEMENT (P2R3B-R8A, migration candidate 0068): user-owned
+  // ---- IPE-ENGAGEMENT (P2R3B-R8A, migration 0070_engagement_foundation): user-owned
   // engagement content must block deletion; admin/staff actor stamps must
   // also block (audit_or_actor) so who-did-what evidence survives.
   { table: "engagementFeedback", column: "userId", category: "user_owned", reference: "Feedback Submissions", reason: "The account's own one-way feedback submissions - durable user-authored content." },
@@ -276,7 +296,6 @@ export const ADMIN_USER_DELETION_CLASSIFICATION: AdminUserDeletionColumnClassifi
   { table: "supportTicketMessageRedactions", column: "redactedByAdminUserId", category: "audit_or_actor", reference: "Ticket Message Redactions", reason: "The account (as admin) performed recorded redactions inside append-only audit history." },
   { table: "contentReportDecisions", column: "adminUserId", category: "audit_or_actor", reference: "Content Report Decisions", reason: "The account (as admin) issued resolution/dismissal decisions - append-only audit evidence that must keep its actor." },
   { table: "novelCommentModerationAudit", column: "actorUserId", category: "audit_or_actor", reference: "Comment Moderation Audit", reason: "The account (as moderator) performed recorded hide/restore actions - append-only audit evidence." },
-
 ];
 
 /**

@@ -11,9 +11,87 @@ import { ENV, evaluateGoogleConnectionCutoff } from "./_core/env";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import * as db from "./db";
+import type { Novel } from "../drizzle/schema";
+import { resolvePublishedEpisodeDisplayUpdatedAt } from "./novelDisplayTimestamp";
 import * as leaseService from "./services/readingLease";
 import { sdk } from "./_core/sdk";
 import * as sessionRegistryModule from "./services/sessionRegistry";
+import * as packageUpgradeService from "./services/packageUpgradeService";
+import * as packageChapterSplitService from "./services/packageChapterSplit.service";
+import * as packageChapterPublishService from "./services/packageChapterPublish.service";
+import * as packageChapterSplitImport from "./services/packageChapterSplitImport";
+import {
+  ALREADY_OWNED_VIA_PACKAGE_MESSAGE,
+  PackageOwnershipError,
+  assertNoChapterCoveredByOwnedPackage,
+  getChapterIdsCoveredByOwnedPackages,
+  getPaidEpisodeIds,
+} from "./services/packageOwnershipService";
+
+/**
+ * Package-split pay guard as a tRPC CONFLICT: a chapter covered by a package
+ * the user already owns (or has a live order for) is never charged again.
+ * With `tx`, the check runs as locking reads inside that transaction.
+ */
+async function assertNoOwnedPackageCoverage(userId: number, episodeIds: number[], tx?: any): Promise<void> {
+  try {
+    await assertNoChapterCoveredByOwnedPackage(userId, episodeIds, tx);
+  } catch (error) {
+    if (error instanceof PackageOwnershipError) {
+      throw new TRPCError({ code: "CONFLICT", message: ALREADY_OWNED_VIA_PACKAGE_MESSAGE });
+    }
+    throw error;
+  }
+}
+
+const packageSplitInputSchema = z.object({
+  packageEpisodeId: z.number().int().positive(),
+  pricing: z.object({
+    chapterPrice: z.string().max(20),
+    overrides: z.record(z.string(), z.string().max(20)).optional(),
+  }),
+  publish: z.boolean().default(false),
+});
+
+// R4: require explicit prices, distinct IDs and always-draft batch writes.
+const migrationPriceSchema = z.object({
+  chapterPrice: z.string().regex(/^\d{1,8}(?:\.\d{1,2})?$/),
+  overrides: z.record(z.string(), z.string().regex(/^\d{1,8}(?:\.\d{1,2})?$/)).optional(),
+});
+const migrationIdsSchema = z.array(z.number().int().positive()).min(1).max(10)
+  .refine((ids) => new Set(ids).size === ids.length, "DUPLICATE_PACKAGE_IDS");
+
+function mapPackageSplitError(error: unknown): TRPCError {
+  if (error instanceof packageChapterSplitService.PackageSplitError) {
+    switch (error.code) {
+      case "PACKAGE_NOT_FOUND":
+        return new TRPCError({ code: "NOT_FOUND", message: error.code });
+      case "STALE_PLAN":
+      case "PUBLISH_COUNT_MISMATCH":
+      case "PUBLISH_STALE_PLAN":
+        return new TRPCError({ code: "CONFLICT", message: error.code });
+      case "PUBLISH_MAPPING_INTEGRITY":
+        return new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: error.code,
+          cause: { detail: error.detail },
+        });
+      case "ACTOR_NOT_ADMIN":
+      case "PUBLISH_NOT_ADMIN":
+        return new TRPCError({ code: "FORBIDDEN", message: error.code });
+      case "PLAN_NOT_APPLICABLE":
+        return new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: error.code,
+          cause: { issues: error.issues },
+        });
+      default:
+        return new TRPCError({ code: "BAD_REQUEST", message: error.code });
+    }
+  }
+  if (error instanceof TRPCError) return error;
+  return new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "PACKAGE_SPLIT_FAILED" });
+}
 
 // C1 promotion trigger helper (unslotted → active when a slot frees).
 async function registryMaybePromote(sessionId: number) {
@@ -538,16 +616,29 @@ export const appRouter = router({
         db.getAllBanners(),
       ]);
 
+      // One grouped query across homepage novels: public last-updated time
+      // includes published episode changes, without changing the ranking.
+      const asOf = new Date();
+      const datedNovels = await db.withPublishedEpisodeUpdateTime([
+        ...popularNovels, ...newNovels, ...freeNovels, ...finishedNovels,
+      ], asOf);
+      const updatedAtById = new Map(datedNovels.map(row => [row.id, row.displayUpdatedAt]));
+      const withDisplayTime = (rows: typeof popularNovels) =>
+        rows.map(row => ({ ...row, displayUpdatedAt: updatedAtById.get(row.id) ?? row.createdAt }));
+
       if (isDev) {
         console.log(`[home.getSections] resolved in ${Date.now() - startedAt}ms`);
       }
 
       return {
-        popularNovels,
-        newNovels,
-        freeNovels,
-        latestEpisodes,
-        finishedNovels,
+        popularNovels: withDisplayTime(popularNovels),
+        newNovels: withDisplayTime(newNovels),
+        freeNovels: withDisplayTime(freeNovels),
+        latestEpisodes: latestEpisodes.map(episode => ({
+          ...episode,
+          displayUpdatedAt: resolvePublishedEpisodeDisplayUpdatedAt(episode, asOf),
+        })),
+        finishedNovels: withDisplayTime(finishedNovels),
         banners,
       };
     }),
@@ -703,13 +794,14 @@ export const appRouter = router({
         })
       )
       .query(async ({ input }) => {
-        return db.getCatalogNovels({
+        const rows = await db.getCatalogNovels({
           sort: input.sort || "new",
           filter: input.filter || "all",
           search: input.search,
           limit: input.limit || 50,
           offset: input.offset || 0,
         });
+        return db.withPublishedEpisodeUpdateTime(rows);
       }),
 
     browse: publicProcedure
@@ -752,11 +844,18 @@ export const appRouter = router({
       // procedure doesn't do), so that field was fetched and shipped over
       // the wire on every single novel-detail page view without ever being
       // read. See docs/PERFORMANCE_SEO_AUDIT.md.
-      const categories = await db.getCategoriesByNovelId(input.novelId);
+      const [categories, datedNovels] = await Promise.all([
+        db.getCategoriesByNovelId(input.novelId),
+        db.withPublishedEpisodeUpdateTime([novel]),
+      ]);
 
       return {
-        novel,
+        novel: datedNovels[0],
         categories: categories.map((c: any) => c.category),
+        // R8-3: server-provided feature readiness - the storefront upgrade
+        // CTA renders ONLY when the upgrade pipeline is actually enabled,
+        // so a disabled flag can never lead users into a dead-end dialog.
+        packageUpgradeEnabled: packageUpgradeService.isPackageUpgradeEnabled(),
       };
     }),
 
@@ -765,6 +864,7 @@ export const appRouter = router({
       // Novel TOC is a public storefront surface. Never expose staged/draft rows
       // here; admin preview of unpublished content belongs in admin/workspace UI.
       const episodes = allEpisodes.filter((ep: any) => ep.isPublished === true);
+      const asOf = new Date();
       const isAdmin = ctx.user?.role === "admin";
       const userId = ctx.user?.id;
       // Anonymous readers must be able to see the published TOC. Entitlement
@@ -776,6 +876,26 @@ export const appRouter = router({
         } catch (error) {
           // Public TOC visibility must not depend on optional per-user progress.
           console.error("[novels.episodes] Reading-progress enrichment failed", { novelId: input.novelId });
+        }
+      }
+
+      // Chapters unlocked through an owned package (persisted split mapping).
+      // Kept separate from isPurchased: the user never paid for these rows.
+      let coveredByOwnedPackage = new Set<number>();
+      // Paid purchases only (wallet / approved order) - NOT gifts, free rows
+      // or package coverage. Drives the P3 upgrade entry point; the credit
+      // amount itself is always computed server-side by the upgrade quote.
+      let paidEpisodeIds = new Set<number>();
+      if (userId) {
+        try {
+          coveredByOwnedPackage = await getChapterIdsCoveredByOwnedPackages(userId, input.novelId);
+        } catch (error) {
+          console.error("[novels.episodes] Package coverage enrichment failed", { novelId: input.novelId });
+        }
+        try {
+          paidEpisodeIds = await getPaidEpisodeIds(userId, episodes.map((ep: any) => ep.id));
+        } catch (error) {
+          console.error("[novels.episodes] Paid-purchase enrichment failed", { novelId: input.novelId });
         }
       }
 
@@ -799,7 +919,8 @@ export const appRouter = router({
               });
             }
           }
-          const canRead = isFree || hasPurchased || isAdmin;
+          const isCoveredByOwnedPackage = coveredByOwnedPackage.has(ep.id);
+          const canRead = isFree || hasPurchased || isCoveredByOwnedPackage || isAdmin;
           const progress = progressMap.get(ep.id);
 
           // Never leak full episode content in the list endpoint - that's what
@@ -824,9 +945,12 @@ export const appRouter = router({
 
           return {
             ...safeEpisode,
+            displayUpdatedAt: resolvePublishedEpisodeDisplayUpdatedAt(ep, asOf),
             isFree,
             hasPurchased,
             isPurchased: hasPurchased,
+            coveredByOwnedPackage: isCoveredByOwnedPackage,
+            hasPaidPurchase: !isFree && paidEpisodeIds.has(ep.id),
             canRead,
             hasContent,
             hasLegacyFile,
@@ -918,6 +1042,22 @@ export const appRouter = router({
         const hasPurchased = await readerService.hasPurchasedEpisode(ctx.user.id, input.episodeId);
         if (hasPurchased) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "This episode has already been purchased" });
+        }
+        await assertNoOwnedPackageCoverage(ctx.user.id, [input.episodeId]);
+
+        // P3: refuse the package while the user has an upgrade for it whose
+        // order is still live (created but not yet approved/rejected) -
+        // otherwise the package could be bought TWICE through parallel
+        // checkout paths (upgrade slip + cart checkout).
+        const pendingUpgrade = await packageUpgradeService.hasPendingUpgradeOrderForPackage(
+          ctx.user.id,
+          input.episodeId
+        );
+        if (pendingUpgrade) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "มีรายการอัปเกรดแพ็กนี้ที่รอชำระอยู่ กรุณารอผลการชำระก่อน",
+          });
         }
 
         const cart = await db.getOrCreateCart(ctx.user.id);
@@ -1036,6 +1176,17 @@ export const appRouter = router({
             // separate cartItems table current on every backend - see
             // getCartItemsForUpdate's own comment in server/db.ts.
             const cartItems = await db.getCartItemsForUpdate(cartId, tx);
+            // R2-03 (under the cart lock): a package with a live upgrade
+            // order must not be settled through the cart alongside its slip.
+            await packageUpgradeService.assertNoPendingUpgradeForPackages(
+              ctx.user.id,
+              cartItems.map((item: { episodeId: number }) => item.episodeId)
+            );
+            await assertNoOwnedPackageCoverage(
+              ctx.user.id,
+              cartItems.map((item: { episodeId: number }) => item.episodeId),
+              tx
+            );
             if (cartItems.length === 0) {
               throw new TRPCError({ code: "BAD_REQUEST", message: "Your cart is empty. Please add items before checkout." });
             }
@@ -1122,6 +1273,17 @@ export const appRouter = router({
         if (cartItems.length === 0) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "Cart is empty" });
         }
+        // R2-03: refuse a wallet checkout of a package whose upgrade order
+        // is still pending (the deeper re-check under the cart lock runs
+        // inside createOrderFromCart's transaction below).
+        await packageUpgradeService.assertNoPendingUpgradeForPackages(
+          ctx.user.id,
+          cartItems.map((item: { episodeId: number }) => item.episodeId)
+        );
+        await assertNoOwnedPackageCoverage(
+          ctx.user.id,
+          cartItems.map((item: { episodeId: number }) => item.episodeId)
+        );
 
         try {
           // STEP 1: Calculate total amount BEFORE creating order
@@ -1169,13 +1331,36 @@ export const appRouter = router({
             // IPE-005: serialize the full wallet/order/finalization mutation
             // before any classified Source write in this transaction.
             await db.assertAccountMergeClassifiedMutationAllowed(ctx.user.id, tx);
-            // STEP 3: Create order (within transaction)
-            // Pass tx so all writes use the same transaction
-            const newOrder = await orderService.createOrderFromCart(String(ctx.user.id), cartItems, input.couponCode, input.pointsToRedeem, undefined, tx);
 
-            // STEP 4: Debit wallet (within transaction)
-            // Pass tx so wallet debit uses the same transaction
-            await db.debitWalletBalance(ctx.user.id, totalAmount, "order", newOrder.id, tx);
+            // P3-R4 checkout atomicity: lock the cart and RE-READ its items
+            // inside the transaction, then re-run the pending-upgrade guard
+            // on the locked read - a concurrent upgrade execute (which locks
+            // the same cart before its claim) is fully serialized here.
+            const lockedCartId = await db.lockCartForCheckout(ctx.user.id, tx);
+            const cartItemsInTx = await db.getCartItemsForUpdate(lockedCartId ?? cart.id, tx);
+            if (cartItemsInTx.length === 0) {
+              throw new Error("Cart is empty");
+            }
+            await packageUpgradeService.assertNoPendingUpgradeForPackages(
+              ctx.user.id,
+              cartItemsInTx.map((item: { episodeId: number }) => item.episodeId)
+            );
+            await assertNoOwnedPackageCoverage(
+              ctx.user.id,
+              cartItemsInTx.map((item: { episodeId: number }) => item.episodeId),
+              tx
+            );
+
+            // STEP 3: Create order (within transaction) - pricing ALWAYS from
+            // the locked in-transaction items via quoteCartPricing inside
+            // createOrderFromCart.
+            const newOrder = await orderService.createOrderFromCart(String(ctx.user.id), cartItemsInTx, input.couponCode, input.pointsToRedeem, undefined, tx);
+
+            // STEP 4: Debit wallet (within transaction) - P3-R4: debit the
+            // FINAL order total computed INSIDE this transaction
+            // (newOrder.totalAmount), never the pre-transaction estimate.
+            const finalAmount = (newOrder as { totalAmount: string }).totalAmount;
+            await db.debitWalletBalance(ctx.user.id, finalAmount, "order", newOrder.id, tx);
             
             // STEP 5: Update order status (within transaction)
             // Pass tx so order update uses the same transaction
@@ -1215,7 +1400,11 @@ export const appRouter = router({
 
           return { order, success: true };
         } catch (error: any) {
+          if (error instanceof TRPCError && error.message === ALREADY_OWNED_VIA_PACKAGE_MESSAGE) throw error;
           const message = error?.message ? orderService.toSafeCouponClientMessage(error) : "Wallet checkout failed";
+          if (message === "PENDING_UPGRADE_ORDER_EXISTS") {
+            throw new TRPCError({ code: "CONFLICT", message });
+          }
           throw new TRPCError({ code: "BAD_REQUEST", message });
         }
       }),
@@ -2060,8 +2249,9 @@ export const appRouter = router({
             db.getNovelEpisodeStats(input.novelId),
           ]);
 
+          const [datedNovel] = await db.withPublishedEpisodeUpdateTime([novel]);
           return {
-            novel,
+            novel: datedNovel,
             categories: categoriesRaw.map((c: any) => c.category),
             stats,
           };
@@ -2079,9 +2269,13 @@ export const appRouter = router({
           // No input at all - preserve the original unlimited full-list
           // behavior for existing callers (e.g. AdminNovelsPage).
           if (!input?.q && !input?.limit) {
-            return db.getAllNovelsForAdmin(undefined, undefined, ownerUserId);
+            return db.withPublishedEpisodeUpdateTime(
+              (await db.getAllNovelsForAdmin(undefined, undefined, ownerUserId)) as Novel[]
+            );
           }
-          return db.searchNovelsForAdmin(input.q, input.limit ?? 30, ownerUserId);
+          return db.withPublishedEpisodeUpdateTime(
+            (await db.searchNovelsForAdmin(input.q, input.limit ?? 30, ownerUserId)) as Novel[]
+          );
         }),
 
       create: authorCatalogProcedure
@@ -2326,6 +2520,120 @@ export const appRouter = router({
       // dryRun: true parses + validates the zip (including reading every
       // referenced .txt file) without writing to the database, so the admin
       // UI can show a preview/error list before committing.
+      // Legacy package -> chapter backfill (admin only). Scan and preview
+      // are read-only; apply recomputes the plan in one transaction and is
+      // bound to the previewed planHash (STALE_PLAN on any drift). The
+      // package row itself is never modified.
+      packageSplitScan: adminProcedure
+        .input(z.object({ novelId: z.number().int().positive().optional() }).optional())
+        .query(async ({ input }) => {
+          return packageChapterSplitService.scanLegacyPackages({ novelId: input?.novelId });
+        }),
+
+      // R4 Legacy Package Migration: admin-only, bounded keyset scan.
+      packageSplitScanPage: adminProcedure
+        .input(z.object({
+          novelId: z.number().int().positive().optional(),
+          cursor: z.number().int().nonnegative().optional(),
+          limit: z.number().int().min(1).max(50).default(20),
+          status: z.enum(["all", "splittable", "already_split", "needs_attention", "conflict", "source_required", "no_content"]).default("all"),
+          attentionOnly: z.boolean().default(false),
+        }))
+        .query(({ input }) => packageChapterSplitService.scanLegacyPackagesPage(input)),
+
+      packageSplitBatchPreview: adminProcedure
+        .input(z.object({
+          packageEpisodeIds: migrationIdsSchema,
+          pricing: migrationPriceSchema,
+          // IPE-138-FOLLOWUP-01: Draft is the default; publish=true is bound
+          // into every planHash (previewHash) so Apply must repeat the same
+          // choice or be refused with STALE_PLAN.
+          publish: z.boolean().default(false),
+        }))
+        .mutation(({ input }) => packageChapterSplitService.previewLegacyPackageBatch(input)),
+
+      packageSplitBatchApply: adminProcedure
+        .input(z.object({
+          items: z.array(z.object({
+            packageEpisodeId: z.number().int().positive(),
+            planHash: z.string().regex(/^[0-9a-f]{64}$/),
+          })).min(1).max(10).refine(
+            (items) => new Set(items.map((item) => item.packageEpisodeId)).size === items.length,
+            "DUPLICATE_PACKAGE_IDS"
+          ),
+          pricing: migrationPriceSchema,
+          publish: z.boolean().default(false),
+          confirmation: z.literal("MIGRATE_PACKAGES"),
+        }))
+        // IPE-139-R04 (F05B): the actor is derived from the authenticated
+        // session AFTER validation - zod strips any client-supplied
+        // actorAdminId, so it can never be spoofed through the input. The
+        // service re-verifies the CURRENT admin role inside each package's
+        // transaction (including the publish=true variant).
+        .mutation(({ input, ctx }) =>
+          packageChapterSplitService.applyLegacyPackageBatch({ ...input, actorAdminId: ctx.user.id })
+        ),
+
+      // IPE-138-FOLLOWUP-01 / IPE-139-R02: read-only counts + deterministic
+      // publish planHash behind the "publish all chapters of this
+      // already-split package" confirmation dialog. Declared as a mutation
+      // so the UI can fetch it on demand (button click) without a
+      // query-key lifecycle; it never writes.
+      packageSplitPublishPreview: adminProcedure
+        .input(z.object({ packageEpisodeId: z.number().int().positive() }))
+        .mutation(({ input }) => packageChapterPublishService.previewPackageSplitPublish(input)),
+
+      // IPE-138-FOLLOWUP-01 / IPE-139-R02: publish every
+      // packageChapterMappings chapter of one already-split package
+      // (single transaction, UPDATE-only, idempotent). The preview's
+      // planHash binds the exact mapping IDs, chapter states and count, so
+      // a stale dialog OR a same-count mapping replacement is refused with
+      // PUBLISH_STALE_PLAN; mapping-integrity violations (novelId mismatch
+      // / package-mode target) are refused ALL-OR-NOTHING.
+      packageSplitPublishChapters: adminProcedure
+        .input(z.object({
+          packageEpisodeId: z.number().int().positive(),
+          planHash: z.string().regex(/^[0-9a-f]{64}$/),
+          confirmation: z.literal("PUBLISH_PACKAGE_CHAPTERS"),
+        }))
+        .mutation(async ({ input, ctx }) => {
+          const { confirmation: _confirmation, ...rest } = input;
+          try {
+            return await packageChapterPublishService.publishPackageSplitChapters({
+              ...rest,
+              // IPE-139-R04 (F05A): always the session's user id - never
+              // optional, never client-supplied. The service validates it
+              // fail-closed and re-decides the CURRENT admin role on the
+              // locked users row inside the transaction.
+              actorAdminId: ctx.user.id,
+            });
+          } catch (error) {
+            throw mapPackageSplitError(error);
+          }
+        }),
+
+      packageSplitPreview: adminProcedure
+        .input(packageSplitInputSchema)
+        .query(async ({ input }) => {
+          try {
+            return await packageChapterSplitService.previewPackageSplit(input);
+          } catch (error) {
+            throw mapPackageSplitError(error);
+          }
+        }),
+
+      packageSplitApply: adminProcedure
+        .input(packageSplitInputSchema.extend({ planHash: z.string().regex(/^[0-9a-f]{64}$/) }))
+        .mutation(async ({ input, ctx }) => {
+          try {
+            // IPE-139-R04: same in-transaction admin re-verification as the
+            // batch path (both open their transaction in applyPackageSplit).
+            return await packageChapterSplitService.applyPackageSplit({ ...input, actorAdminId: ctx.user.id });
+          } catch (error) {
+            throw mapPackageSplitError(error);
+          }
+        }),
+
       importPackageZip: authorCatalogProcedure
         .input(
           z.object({
@@ -2338,6 +2646,11 @@ export const appRouter = router({
             // are certain no matching package exists yet.
             mode: z.enum(["create_only", "upsert"]).default("upsert"),
             dryRun: z.boolean().default(true),
+            // Package + chapters mode (opt-in): package rows may set
+            // splitChapters/chapterPrice/publishChapters and the manifest may
+            // carry saleMode=chapter rows that must match the split exactly.
+            // Off = the original package-only import, unchanged.
+            packageWithChapters: z.boolean().default(false),
           })
         )
         .mutation(async ({ input, ctx }) => {
@@ -2351,10 +2664,13 @@ export const appRouter = router({
 
           let parsed;
           try {
-            parsed = packageZipImportService.parsePackageZip(zipBuffer);
+            parsed = packageZipImportService.parsePackageZip(zipBuffer, {
+              packageWithChapters: input.packageWithChapters,
+            });
           } catch (error) {
             throw new TRPCError({ code: "BAD_REQUEST", message: (error as Error).message });
           }
+          const splitPlan = input.packageWithChapters ? packageChapterSplitImport.planZipChapterSplits(parsed) : null;
 
           if (input.dryRun) {
             // Full diff preview: shows exactly what the real import would do
@@ -2380,6 +2696,64 @@ export const appRouter = router({
               // never full `content` over the wire.
               rows: preview.rows,
               imported: false,
+              chapterSplit: splitPlan
+                ? {
+                    errors: splitPlan.errors,
+                    packages: splitPlan.packages,
+                    previews:
+                      splitPlan.errors.length === 0
+                        ? await packageChapterSplitImport.previewZipChapterSplits(input.novelId, parsed, splitPlan)
+                        : [],
+                  }
+                : undefined,
+            };
+          }
+
+          if (splitPlan) {
+            // Package + chapters mode is ALL-OR-NOTHING for the whole ZIP:
+            // any parse error or split planning error blocks it before a
+            // single row is written, and the write itself is one transaction
+            // (package upserts + chapters + mappings) that rolls back on any
+            // database conflict or split failure.
+            const blocking = [...parsed.errors, ...splitPlan.errors];
+            if (blocking.length > 0) {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message: `ZIP_IMPORT_BLOCKED: ${blocking.map((e) => `แถว ${e.row}: ${e.message}`).join(" | ")}`,
+              });
+            }
+            let atomic;
+            try {
+              atomic = await packageChapterSplitImport.importPackageZipWithChapterSplitsAtomic({
+                novelId: input.novelId,
+                parsed,
+                plan: splitPlan,
+                mode: input.mode,
+                actorUserId: ctx.user.id,
+              });
+            } catch (error) {
+              if (error instanceof packageChapterSplitImport.ZipImportAtomicError) {
+                throw new TRPCError({
+                  code: "BAD_REQUEST",
+                  message: `ZIP_IMPORT_ROLLED_BACK: ${error.row != null ? `แถว ${error.row}: ` : ""}${error.message}`,
+                });
+              }
+              if ((error as { statusCode?: number } | null)?.statusCode) mapCatalogMutation(error);
+              throw new TRPCError({ code: "BAD_REQUEST", message: "ZIP_IMPORT_ROLLED_BACK: การนำเข้าล้มเหลว ไม่มีข้อมูลใดถูกบันทึก" });
+            }
+            return {
+              manifestFileName: parsed.manifestFileName,
+              totalRows: parsed.rows.length,
+              validRows: parsed.rows.length,
+              successCount: atomic.results.length,
+              errorCount: 0,
+              createdCount: atomic.createdCount,
+              updatedCount: atomic.updatedCount,
+              preservedFileUrlCount: atomic.preservedFileUrlCount,
+              results: atomic.results,
+              errors: [] as typeof parsed.errors,
+              imported: true,
+              chapterSplitResults: atomic.chapterSplitResults,
             };
           }
 
@@ -2397,6 +2771,7 @@ export const appRouter = router({
             results: summary.results,
             errors: [...parsed.errors, ...summary.errors],
             imported: true,
+            chapterSplitResults: undefined,
           };
         }),
 
@@ -4081,6 +4456,7 @@ export const appRouter = router({
             "INVALID_EPISODE_PRICE",
             "INVALID_WALLET_BALANCE",
             "PACKAGE_MUST_USE_CART",
+            "ALREADY_OWNED_VIA_PACKAGE",
           ]);
 
           if (result.error && passthroughCodes.has(result.error)) {
@@ -4105,6 +4481,76 @@ export const appRouter = router({
           episodePurchaseId: result.episodePurchaseId,
           newBalance: result.newBalance,
         };
+      }),
+
+    // P3: chapter-to-package upgrade. The quote is a SERVER-side snapshot
+    // (package price / chapter credit / payable) with an expiry; execution
+    // goes through the ordinary order pipeline (createOrderFromCart ->
+    // wallet debit or slip approval -> finalizeOrderCompletion), so the
+    // entitlement lands exactly like a normal package purchase while the
+    // provably-paid chapter credit is deducted once.
+    // P3: gated by PACKAGE_UPGRADE_ENABLED (default OFF - fails closed).
+    // Execute is a checkout: honors checkout maintenance/slip availability
+    // and applies coupon/points AFTER the chapter credit (R2-04).
+    packageUpgradeQuote: protectedProcedure
+      .input(z.object({
+        packageEpisodeId: z.number().int().positive(),
+        couponCode: z.string().min(1).max(100).optional(),
+        pointsToRedeem: z.string().max(20).optional(),
+      }))
+      .mutation(async ({ input, ctx }) => {
+        if (!packageUpgradeService.isPackageUpgradeEnabled()) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "FEATURE_DISABLED" });
+        }
+        try {
+          return await packageUpgradeService.quotePackageUpgrade(ctx.user.id, input.packageEpisodeId, {
+            couponCode: input.couponCode,
+            pointsToRedeem: input.pointsToRedeem,
+          });
+        } catch (error) {
+          if (error instanceof packageUpgradeService.PackageUpgradeError) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: error.code });
+          }
+          if (error instanceof Error) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: orderService.toSafeCouponClientMessage(error) });
+          }
+          throw error;
+        }
+      }),
+
+    packageUpgradeExecute: protectedProcedure
+      .input(z.object({
+        upgradeId: z.number().int().positive(),
+        method: z.enum(["wallet", "slip"]),
+        idempotencyKey: z.string().min(8).max(128),
+        couponCode: z.string().min(1).max(100).optional(),
+        pointsToRedeem: z.string().max(20).optional(),
+        // R7-02: MANDATORY price confirmation - the net total the customer
+        // confirmed on the dialog. The server re-validates it against its
+        // own pricing before creating the order; missing OR mismatching is
+        // refused with STALE_QUOTE (fail closed, client-safe retry).
+        expectedFinalTotal: z.string().regex(/^\d+(\.\d{1,2})?$/),
+      }))
+      .mutation(async ({ input, ctx }) => {
+        if (!packageUpgradeService.isPackageUpgradeEnabled()) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "FEATURE_DISABLED" });
+        }
+        await assertCheckoutAvailable("reader.packageUpgradeExecute");
+        if (input.method === "slip") {
+          // R3-5: a SLIP upgrade additionally requires slip checkout to be open.
+          await assertSlipCheckoutAvailable("reader.packageUpgradeExecute.slip");
+        }
+        try {
+          return await packageUpgradeService.executePackageUpgrade(ctx.user.id, input);
+        } catch (error) {
+          if (error instanceof packageUpgradeService.PackageUpgradeError) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: error.code });
+          }
+          if (error instanceof Error) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: orderService.toSafeCouponClientMessage(error) });
+          }
+          throw error;
+        }
       }),
 
     myPurchases: protectedProcedure

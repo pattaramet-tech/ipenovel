@@ -1,8 +1,8 @@
 /**
  * P2R3B-R8A(+R2) migration contract: proves the engagement schema
  * declarations (server/engagement/tables.ts) and the candidate SQL
- * (drizzle/0068_engagement_foundation.sql) stay consistent, and that the
- * journal registration is exactly one 0068 entry.
+ * (drizzle/0070_engagement_foundation.sql) stay consistent, and that the
+ * journal registration is exactly one 0070 entry directly after 0069.
  *
  * R2 hardening: the SQL->drizzle column direction is now REAL (the R1
  * regex required unindented column lines, which silently matched nothing),
@@ -23,7 +23,7 @@ import { is } from "drizzle-orm";
 import * as engagementTables from "./tables";
 
 const REPO_ROOT = join(__dirname, "..", "..");
-const SQL_PATH = join(REPO_ROOT, "drizzle", "0068_engagement_foundation.sql");
+const SQL_PATH = join(REPO_ROOT, "drizzle", "0070_engagement_foundation.sql");
 const JOURNAL_PATH = join(REPO_ROOT, "drizzle", "meta", "_journal.json");
 
 /**
@@ -257,7 +257,7 @@ export function indexContractIssues(
   return issues;
 }
 
-describe("0068_engagement_foundation migration contract", () => {
+describe("0070_engagement_foundation migration contract", () => {
   it("declares exactly 13 engagement tables and the SQL candidate has exactly 13 CREATE TABLE statements", () => {
     const tables = describeEngagementTables();
     expect(tables).toHaveLength(13);
@@ -474,12 +474,12 @@ describe("0068_engagement_foundation migration contract", () => {
     expect(issues.filter((i) => i.kind === "drizzle_only_column").length).toBeGreaterThan(0);
   });
 
-  it("journal registers exactly one 0068 entry directly after 0067", () => {
+  it("journal registers exactly one 0070 entry directly after 0069", () => {
     const tags = journal.entries.map((e) => e.tag);
-    expect(tags.at(-1)).toBe("0068_engagement_foundation");
-    expect(tags.at(-2)).toBe("0067_notifications_engagement");
-    expect(journal.entries.filter((e) => e.tag === "0068_engagement_foundation")).toHaveLength(1);
+    expect(tags.at(-1)).toBe("0070_engagement_foundation");
+    expect(tags.at(-2)).toBe("0069_package_upgrade_exec_lock");
+    expect(journal.entries.filter((e) => e.tag === "0070_engagement_foundation")).toHaveLength(1);
     const last = journal.entries.at(-1)!;
-    expect(last.idx).toBe(68);
+    expect(last.idx).toBe(70);
   });
 });
