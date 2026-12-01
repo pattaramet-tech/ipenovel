@@ -340,7 +340,8 @@ test.describe("@local-fixture C. authentication and privacy", () => {
     // then swap the session cookie to Account B (emptyToken: 0 unread, empty inbox,
     // novel_published default OFF) and trigger an in-SPA auth.me refetch via
     // window focus (NO page reload).
-    let releaseDelayedA: (() => void) | null = null;
+    // Promise executors run synchronously; the resolver is assigned before any test action.
+    let releaseDelayedA!: () => void;
     const delayedAPromise = new Promise<void>(resolve => {
       releaseDelayedA = resolve;
     });
@@ -376,7 +377,7 @@ test.describe("@local-fixture C. authentication and privacy", () => {
     await expect(novelPref).not.toBeChecked();
 
     // Release Account A's held late response and verify Account B's UI is NEVER overwritten.
-    releaseDelayedA?.();
+    releaseDelayedA();
     await page.waitForTimeout(500);
     await expect(bell).toHaveAttribute("aria-label", /มี 0 รายการยังไม่อ่าน/);
     await expect(novelPref).not.toBeChecked();

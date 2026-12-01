@@ -203,6 +203,9 @@ jobs:
       - name: Typecheck
         run: pnpm check
 
+      - name: Typecheck E2E
+        run: pnpm test:e2e:typecheck
+
       - name: Production build
         run: pnpm build
 
