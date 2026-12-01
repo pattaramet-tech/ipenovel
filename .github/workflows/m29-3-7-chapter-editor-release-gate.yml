@@ -105,6 +105,22 @@ jobs:
           pnpm exec vitest run -c vitest.integration.config.ts
           server/notifications/firstEventE2E.integration.test.ts
 
+      # IPE-NOTIFICATION-R01R1 (F01): account isolation closure (Render-1
+      # zero-flash, late response / AbortSignal isolation, late mutation
+      # callback guard, logout/re-login epoch isolation) plus production
+      # scheduler identity gate, UTC wishlist timestamp, and order-completion
+      # producer wiring regressions.
+      - name: Notifications F01 account isolation and activation readiness unit regression
+        run: >-
+          pnpm exec vitest run -c vitest.config.ts
+          client/src/components/NotificationAccountIsolation.test.ts
+          client/src/components/NotificationCenter.test.ts
+          client/src/components/NotificationPreferences.test.ts
+          client/src/components/bulkOperationKeys.test.ts
+          server/notifications/tickCli.test.ts
+          server/notifications/sqlDeliveryStore.test.ts
+          server/notifications/orderCompletionWiring.test.ts
+
       # IPE-RELEASE-R02: the notification delivery write point refuses
       # recipient insertion for guarded merge sources (active merge,
       # completed merge without release, compensation donor) - real
@@ -335,6 +351,19 @@ jobs:
           server/e2eSessionHandoff.test.ts
           server/productionStagingReleaseGate.static.test.ts
           server/previewDeployRegressionGate.static.test.ts
+
+      # IPE-NOTIFICATION-R01R1 (F01): same account isolation + notification
+      # unit regression on MariaDB job to keep both engines on one bar.
+      - name: Notifications F01 account isolation and activation readiness unit regression (MariaDB)
+        run: >-
+          pnpm exec vitest run -c vitest.config.ts
+          client/src/components/NotificationAccountIsolation.test.ts
+          client/src/components/NotificationCenter.test.ts
+          client/src/components/NotificationPreferences.test.ts
+          client/src/components/bulkOperationKeys.test.ts
+          server/notifications/tickCli.test.ts
+          server/notifications/sqlDeliveryStore.test.ts
+          server/notifications/orderCompletionWiring.test.ts
 
       # IPE-RELEASE-R02: the notification delivery merge boundary (guarded
       # merge sources, completed merges without release, compensation donors
