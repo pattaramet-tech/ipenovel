@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { selectVisiblePackages, clearVisiblePackages } from "./packageSplitSelection";
 import { toast } from "sonner";
 import { Loader2 } from "lucide-react";
 import AdminLayout from "@/components/AdminLayout";
@@ -197,6 +198,14 @@ export default function AdminPackageSplitMigrationPage() {
   }
 
   const rows = scanQuery.data?.rows ?? [];
+  const selectionDisabled = isBusy || scanQuery.isFetching || scanQuery.isError || !novelFilterValid || !dateFilterValid;
+  const canSelectMore = selectedIds.length < selectionLimit && rows.some(row => row.status === "splittable" && !selectedIds.includes(row.packageEpisodeId));
+  function updatePageSelection(select: boolean) {
+    if (selectionDisabled) return;
+    setSelectedIds(old => select ? selectVisiblePackages(old, rows, selectionLimit) : clearVisiblePackages(old, rows));
+    setPreviewState(null);
+    setConfirmText("");
+  }
   return (
     <AdminLayout>
       <div className="space-y-5">
@@ -281,6 +290,11 @@ export default function AdminPackageSplitMigrationPage() {
             <p className="text-red-600">สแกนไม่สำเร็จ: {scanQuery.error.message}</p>
           ) : rows.length === 0 ? <p className="text-sm">{scanQuery.data?.hasMore ? "ไม่พบรายการในหน้านี้ ยังมีรายการให้สแกนต่อ" : "ไม่พบแพ็กที่ตรงกับตัวกรองในหน้านี้"}</p> : (
             <div className="overflow-x-auto">
+              <div className="flex flex-wrap items-center gap-2 mb-2">
+                <Button size="sm" variant="outline" disabled={selectionDisabled || !canSelectMore} onClick={() => updatePageSelection(true)}>Check All / เลือกพร้อมแยก</Button>
+                <Button size="sm" variant="outline" disabled={selectionDisabled || !rows.some(row => selectedIds.includes(row.packageEpisodeId))} onClick={() => updatePageSelection(false)}>ยกเลิกเลือกหน้านี้</Button>
+                <span className="text-xs text-muted-foreground">เลือกเฉพาะแพ็กพร้อมแยกในหน้านี้ สูงสุด {selectionLimit} แพ็กต่อ Batch ({selectedIds.length}/{selectionLimit})</span>
+              </div>
               <table className="w-full text-sm">
                 <thead><tr className="border-b text-left">
                   <th className="p-2">เลือก</th><th className="p-2">นิยาย</th><th className="p-2">แพ็ก</th>
@@ -291,7 +305,7 @@ export default function AdminPackageSplitMigrationPage() {
                     <td className="p-2">
                       <input type="checkbox" aria-label={"เลือกแพ็ก " + row.packageEpisodeId}
                         checked={selectedIds.includes(row.packageEpisodeId)}
-                        disabled={row.status !== "splittable" || isBusy || (!selectedIds.includes(row.packageEpisodeId) && selectedIds.length >= selectionLimit)}
+                        disabled={row.status !== "splittable" || selectionDisabled || (!selectedIds.includes(row.packageEpisodeId) && selectedIds.length >= selectionLimit)}
                         onChange={(e) => toggleSelect(row.packageEpisodeId, e.target.checked)} />
                     </td>
                     <td className="p-2">{row.novelTitle}<div className="text-xs text-muted-foreground">#{row.novelId}</div></td><td className="p-2">{row.episodeNumber}</td>

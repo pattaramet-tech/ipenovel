@@ -3121,6 +3121,7 @@ export const appRouter = router({
             .object({
               page: z.number().int().min(1).optional(),
               pageSize: z.number().int().min(1).max(100).optional(),
+              lookahead: z.boolean().optional(),
               search: z.string().optional(),
               status: z.enum(["all", "missing_plaintext", "legacy_only", "missing_both", "has_plaintext"]).optional(),
               publicationStatus: z.enum(["all", "published", "archived"]).optional(),

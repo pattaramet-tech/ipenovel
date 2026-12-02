@@ -26,7 +26,7 @@ import { shouldEnableHybridHealthSummary } from "./hybridHealthSummaryGate";
  * an already-overloaded database is exactly the "client retry storm" half
  * of the incident.
  *
- * Follow-up: Summary is additionally gated to only start once Overview has
+ * Follow-up: Summary is manually requested only once Overview has
  * already succeeded (shouldEnableHybridHealthSummary) - enabling both on the
  * same `selectedNovelId === null` condition let the browser fire them in the
  * same render, so Overview's and Summary's DB-heavy queries could still
@@ -39,11 +39,12 @@ type SaleModeFilter = "all" | "chapter" | "package";
 /** Sort by aggregate counts is temporarily suspended - see server/services/hybridHealthQueries.ts's OverviewSortBy docstring. */
 type OverviewSortBy = "title" | "novelId";
 
-const PAGE_SIZE = 50;
+const PAGE_SIZE = 25;
 const DETAIL_PAGE_SIZE = 50;
 const SEARCH_DEBOUNCE_MS = 400;
 /** Matches the server's 5-minute in-process Summary cache - remounting this page within that window should never re-request. */
 const SUMMARY_STALE_TIME_MS = 5 * 60 * 1000;
+const OVERVIEW_STALE_TIME_MS = 30_000;
 
 /** Applied to every Hybrid Health query: no automatic retry (avoids piling more load on an already-struggling DB) and no refetch just because the browser tab regained focus. */
 const NO_RETRY_QUERY_OPTIONS = { retry: false as const, refetchOnWindowFocus: false as const };
@@ -104,10 +105,12 @@ function PaginationBar({
   totalPages,
   total,
   onPageChange,
+  hasNextPage,
 }: {
   page: number;
   totalPages: number;
   total: number;
+  hasNextPage?: boolean;
   onPageChange: (page: number) => void;
 }) {
   return (
@@ -116,13 +119,13 @@ function PaginationBar({
         ก่อนหน้า
       </Button>
       <span className="text-sm text-slate-600">
-        หน้า {page} / {totalPages} (ทั้งหมด {total.toLocaleString()} รายการ)
+        {hasNextPage === undefined ? <>หน้า {page} / {totalPages} (ทั้งหมด {total.toLocaleString()} รายการ)</> : <>หน้า {page} · ไม่คำนวณยอดรวมเพื่อให้โหลดเร็วขึ้น</>}
       </span>
       <Button
         variant="outline"
         size="sm"
-        disabled={page >= totalPages}
-        onClick={() => onPageChange(Math.min(totalPages, page + 1))}
+        disabled={hasNextPage === undefined ? page >= totalPages : !hasNextPage}
+        onClick={() => onPageChange(page + 1)}
       >
         ถัดไป
       </Button>
@@ -158,6 +161,7 @@ export default function AdminHybridHealthPage() {
     () => ({
       page,
       pageSize: PAGE_SIZE,
+      lookahead: true,
       search: debouncedSearch.trim() || undefined,
       status,
       publicationStatus,
@@ -173,14 +177,16 @@ export default function AdminHybridHealthPage() {
   const {
     data: overview,
     isLoading: isOverviewLoading,
+    isFetching: isOverviewFetching,
     isError: isOverviewError,
     refetch: refetchOverview,
   } = trpc.admin.hybridHealth.overview.useQuery(overviewInput, {
     enabled: selectedNovelId === null,
+    staleTime: OVERVIEW_STALE_TIME_MS,
     ...NO_RETRY_QUERY_OPTIONS,
   });
 
-  // Summary cards - only starts once Overview has already succeeded (see
+  // Summary cards - may be requested once Overview has already succeeded (see
   // hybridHealthSummaryGate.ts). Both procedures are internally sequential
   // on the backend, but enabling them on the same condition let the browser
   // fire them in the same render, letting Overview's candidate-id/count
@@ -191,7 +197,7 @@ export default function AdminHybridHealthPage() {
   const shouldLoadSummary = shouldEnableHybridHealthSummary({
     selectedNovelId,
     hasOverviewData: overview !== undefined,
-    isOverviewLoading,
+    isOverviewLoading: isOverviewFetching,
     isOverviewError,
   });
   const {
@@ -199,9 +205,9 @@ export default function AdminHybridHealthPage() {
     isLoading: isSummaryLoading,
     isError: isSummaryError,
     refetch: refetchSummary,
-    isRefetching: isSummaryRefetching,
+    isFetching: isSummaryRefetching,
   } = trpc.admin.hybridHealth.summary.useQuery(undefined, {
-    enabled: shouldLoadSummary,
+    enabled: false, // Explicit refresh only; no full scan on mount.
     staleTime: SUMMARY_STALE_TIME_MS,
     ...NO_RETRY_QUERY_OPTIONS,
   });
@@ -453,11 +459,15 @@ export default function AdminHybridHealthPage() {
         </Card>
 
         {/* Summary Cards - a separate request from the table below, gated to
-            only start once Overview has succeeded (shouldEnableHybridHealthSummary) -
-            never runs concurrently with Overview, and a Summary failure
+            only run on request once Overview has succeeded (shouldEnableHybridHealthSummary) -
+            avoids starting during the initial Overview request; a Summary failure
             never breaks the table. */}
         <div className="space-y-2">
-          {isOverviewError ? (
+          {!summary && !isSummaryRefetching && !isSummaryError ? (
+            <Card className="p-4 text-sm text-muted-foreground">
+              ตารางนิยายโหลดก่อน ส่วนภาพรวมทั้งระบบคำนวณเมื่อกดปุ่มด้านล่าง
+            </Card>
+          ) : isOverviewError ? (
             <Card className="p-4">
               <p className="text-xs text-muted-foreground">
                 ภาพรวม (Summary) จะเริ่มคำนวณหลังจากตารางนิยายด้านล่างโหลดสำเร็จ - กรุณาลองโหลดตารางใหม่ก่อน
@@ -485,11 +495,14 @@ export default function AdminHybridHealthPage() {
             </div>
           )}
 
+          <Button variant="outline" size="sm" onClick={() => refetchSummary()} disabled={!shouldLoadSummary || isSummaryRefetching}>
+            <RefreshCw className="w-3.5 h-3.5 mr-1.5" />{summary ? "อัปเดตภาพรวม" : "คำนวณภาพรวมทั้งหมด"}
+          </Button>
           {!isOverviewError && isSummaryError && (
             <div className="flex flex-wrap items-center gap-2 text-xs text-amber-700">
               <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
               <span>คำนวณภาพรวม (Summary) ไม่สำเร็จ - ตารางนิยายด้านล่างยังใช้งานได้ตามปกติ</span>
-              <Button variant="outline" size="sm" onClick={() => refetchSummary()} disabled={isSummaryRefetching}>
+              <Button variant="outline" size="sm" onClick={() => refetchSummary()} disabled={!shouldLoadSummary || isSummaryRefetching}>
                 {isSummaryRefetching ? (
                   <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
                 ) : (
@@ -609,6 +622,7 @@ export default function AdminHybridHealthPage() {
           </div>
         ) : (
           <Card className="p-4 overflow-x-auto">
+            <div className="flex justify-end mb-2"><Button variant="outline" size="sm" disabled={isOverviewFetching || isSummaryRefetching} onClick={() => refetchOverview()}><RefreshCw className="w-3.5 h-3.5 mr-1.5" />โหลดตารางใหม่</Button></div>
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b bg-slate-50">
@@ -676,8 +690,8 @@ export default function AdminHybridHealthPage() {
                 {status === "missing_plaintext" ? "ไม่มีนิยายที่ขาด Plaintext ตามเงื่อนไขนี้" : "ไม่พบนิยายที่ตรงกับเงื่อนไข"}
               </p>
             )}
-            {overview && overview.total > 0 && (
-              <PaginationBar page={overview.page} totalPages={overview.totalPages} total={overview.total} onPageChange={setPage} />
+            {overview && (overview.novels.length > 0 || overview.page > 1) && (
+              <PaginationBar page={overview.page} totalPages={overview.totalPages} total={overview.total} hasNextPage={overview.hasNextPage} onPageChange={setPage} />
             )}
           </Card>
         )}

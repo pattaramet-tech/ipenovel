@@ -149,6 +149,11 @@ describe("buildCandidateNovelIdsQuery (Overview step A)", () => {
     expect(params).toContain(50); // offset for page 2 at pageSize 50
   });
 
+  it("lookahead requests one extra row but retains the normal page offset", () => {
+    const { params } = buildCandidateNovelIdsQuery(db, baseOverviewParams({ page: 2, pageSize: 25, lookahead: true })).toSQL();
+    expect(params.slice(-2)).toEqual([26, 25]);
+  });
+
   it("includes the EXISTS semi-join when an episode-level filter is active", () => {
     const { sql: text } = buildCandidateNovelIdsQuery(db, baseOverviewParams({ status: "legacy_only" })).toSQL();
     expect(text).toContain("EXISTS");

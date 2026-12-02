@@ -88,7 +88,8 @@ describe("AdminHybridHealthPage - summary query wiring (source-text assertions)"
 
   it("gates the summary query with shouldEnableHybridHealthSummary, not the same condition as overview", () => {
     expect(pageSource).toMatch(/shouldEnableHybridHealthSummary\(/);
-    expect(pageSource).toMatch(/enabled:\s*shouldLoadSummary/);
+    expect(pageSource).toMatch(/hybridHealth\.summary\.useQuery\(undefined,\s*\{\s*enabled:\s*false/);
+    expect(pageSource).toMatch(/disabled=\{!shouldLoadSummary \|\| isSummaryRefetching\}/);
     // Overview's own enabled condition must NOT be reused verbatim for summary.
     const summaryQueryBlock = pageSource.slice(pageSource.indexOf("hybridHealth.summary.useQuery"));
     expect(summaryQueryBlock).not.toMatch(/enabled:\s*selectedNovelId === null/);

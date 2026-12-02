@@ -51,6 +51,7 @@ export type SortOrder = "asc" | "desc";
 export interface HybridHealthOverviewQueryParams {
   page: number;
   pageSize: number;
+  lookahead?: boolean;
   search?: string;
   status: HealthStatusFilter;
   publicationStatus: PublicationStatusFilter;
@@ -210,7 +211,7 @@ export function buildCandidateNovelIdsQuery(dbInstance: any, params: HybridHealt
 
   let listQuery: any = dbInstance.select({ novelId: novels.id }).from(novels);
   if (whereClause) listQuery = listQuery.where(whereClause);
-  return listQuery.orderBy(orderFn(sortColumn), asc(novels.id)).limit(pageSize).offset(offset);
+  return listQuery.orderBy(orderFn(sortColumn), asc(novels.id)).limit(pageSize + (params.lookahead ? 1 : 0)).offset(offset);
 }
 
 /**
