@@ -41,7 +41,7 @@ function requireActor(userId: number) {
 }
 function boundedIds(ids: readonly number[]) {
   if (ids.length > 50 || ids.some(id => !isReceiptId(id))) throw new Error("Invalid receipt lookup");
-  return [...new Set(ids)];
+  return Array.from(new Set(ids));
 }
 
 export async function listOwnedChapterPurchases(database: Database, userId: number, input: {
