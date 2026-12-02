@@ -1,5 +1,5 @@
-import { and, desc, eq, gt, inArray, lt } from "drizzle-orm";
-import { episodePurchases, episodes, novels, orders } from "../../drizzle/schema";
+import { and, count, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
+import { episodePurchases, episodes, novels, orders, orderItems } from "../../drizzle/schema";
 import { isReceiptId, type PurchaseAction } from "../../shared/purchaseHistory";
 
 type Database = NonNullable<Awaited<ReturnType<typeof import("../db").getDb>>>;
@@ -94,13 +94,47 @@ export async function readOwnedChapterWalletReceipts(database: Database, userId:
   return result;
 }
 
+interface OrderReceipt {
+  id: number;
+  orderNumber: string;
+  totalAmount: string;
+  novelTitle: string | null;
+  episodeNumber: string | null;
+  episodeTitle: string | null;
+  itemCount: number | null;
+}
+
 export async function readOwnedOrderReceipts(database: Database, userId: number, ids: readonly number[]) {
   requireActor(userId);
   const keys = boundedIds(ids);
-  if (!keys.length) return new Map<number, { id: number; orderNumber: string; totalAmount: string }>();
-  const rows = await database.select({ id: orders.id, orderNumber: orders.orderNumber, totalAmount: orders.totalAmount })
-    .from(orders).where(and(eq(orders.userId, userId), inArray(orders.id, keys)));
-  return new Map(rows.map(row => [row.id, row]));
+  if (!keys.length) return new Map<number, OrderReceipt>();
+  // Only one representative item per order, with the actual item count.
+  // Aggregate over the bounded IDs, and qualify the parent owner in the same SELECT.
+  const firstItems = database.select({
+    orderId: orderItems.orderId,
+    firstItemId: sql<number>`min(${orderItems.id})`.as("firstItemId"),
+    itemCount: count().as("receiptItemCount"),
+  }).from(orderItems).where(inArray(orderItems.orderId, keys))
+    .groupBy(orderItems.orderId).as("receiptFirstItems");
+  const rows = await database.select({
+    id: orders.id, orderNumber: orders.orderNumber, totalAmount: orders.totalAmount,
+    novelTitle: novels.title, episodeNumber: episodes.episodeNumber, episodeTitle: episodes.title,
+    itemCount: firstItems.itemCount,
+  }).from(orders)
+    .leftJoin(firstItems, eq(firstItems.orderId, orders.id))
+    .leftJoin(orderItems, and(eq(orderItems.id, firstItems.firstItemId), eq(orderItems.orderId, orders.id)))
+    .leftJoin(novels, eq(novels.id, orderItems.novelId))
+    .leftJoin(episodes, and(eq(episodes.id, orderItems.episodeId), eq(episodes.novelId, orderItems.novelId)))
+    .where(and(eq(orders.userId, userId), inArray(orders.id, keys)));
+  return new Map<number, OrderReceipt>(rows.map(row => [row.id, row]));
+}
+
+export function orderReceiptSummary(row: OrderReceipt): string {
+  const name = [row.novelTitle, row.episodeNumber ? `ตอน ${row.episodeNumber}` : null, row.episodeTitle].filter(Boolean).join(" • ");
+  const amount = ` • ชำระ ฿${row.totalAmount}`;
+  const extra = row.itemCount && row.itemCount > 1 ? ` และอีก ${row.itemCount - 1} รายการ` : "";
+  const context = name || `คำสั่งซื้อ ${row.orderNumber}`;
+  return context.slice(0, Math.max(0, 239 - amount.length - extra.length)) + extra + amount;
 }
 
 export function chapterReceiptSummary(row: ChapterReceipt): string {

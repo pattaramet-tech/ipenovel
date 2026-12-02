@@ -7,7 +7,7 @@ import type { InboxQuery, InboxView, NotificationApiStore } from "./api";
 import type { InboxBulkTransaction, PersistedBulkOperation } from "./bulkOperations";
 import { NOTIFICATION_KINDS } from "@shared/notificationKindCatalog";
 import type { NotificationKind } from "./contract";
-import { chapterReceiptSummary, readOwnedChapterReceipts, readOwnedOrderReceipts, receiptActionForSource } from "../services/purchaseHistory";
+import { chapterReceiptSummary, orderReceiptSummary, readOwnedChapterReceipts, readOwnedOrderReceipts, receiptActionForSource } from "../services/purchaseHistory";
 
 /**
  * SQL store is intentionally not registered with appRouter until the
@@ -110,7 +110,7 @@ export function createInboxDataStore(database:any):NotificationApiStore {
         const chapter = action?.kind === "chapter" ? chapters.get(action.id) : undefined;
         const order = action?.kind === "order" ? orderReceipts.get(action.id) : undefined;
         const summary = chapter ? chapterReceiptSummary(chapter) : order
-          ? `คำสั่งซื้อ ${order.orderNumber} • ชำระ ฿${order.totalAmount}` : present.summary;
+          ? orderReceiptSummary(order) : present.summary;
         return {id:String(item.id),...present,summary,
           ...(action && (chapter || order) ? {purchaseAction: action} : {}),
           readAt:item.readAt,createdAt:item.createdAt,receivedSequence:BigInt(item.receivedSequence)} as InboxView;

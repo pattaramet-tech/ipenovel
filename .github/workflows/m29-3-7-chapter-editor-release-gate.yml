@@ -115,7 +115,8 @@ jobs:
           pnpm exec vitest run -c vitest.config.ts
           client/src/components/NotificationAccountIsolation.test.ts
           client/src/components/NotificationCenter.test.ts
-          shared/purchaseHistory.test.ts
+          client/src/pages/purchaseHistory.test.ts
+          server/notifications/api.test.ts
           client/src/components/NotificationPreferences.test.ts
           client/src/components/bulkOperationKeys.test.ts
           server/notifications/tickCli.test.ts
@@ -364,7 +365,8 @@ jobs:
           pnpm exec vitest run -c vitest.config.ts
           client/src/components/NotificationAccountIsolation.test.ts
           client/src/components/NotificationCenter.test.ts
-          shared/purchaseHistory.test.ts
+          client/src/pages/purchaseHistory.test.ts
+          server/notifications/api.test.ts
           client/src/components/NotificationPreferences.test.ts
           client/src/components/bulkOperationKeys.test.ts
           server/notifications/tickCli.test.ts

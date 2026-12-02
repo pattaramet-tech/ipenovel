@@ -52,6 +52,15 @@ describe("Notification API authenticated actor contract",()=>{
     await expect(caller(8).markRead({id:"999"})).rejects.toMatchObject({code:"NOT_FOUND"});
     expect(store.markOwnRead).toHaveBeenCalledWith(8,"999");
   });
+  it("permits only typed financial receipt actions and rejects malformed navigation", async()=>{
+    const {store,caller}=deps();
+    vi.mocked(store.listOwnInbox).mockResolvedValueOnce([{...row,purchaseAction:{kind:"chapter",id:31}}]);
+    expect((await caller(7).list({})).items[0].purchaseAction).toEqual({kind:"chapter",id:31});
+    vi.mocked(store.listOwnInbox).mockResolvedValueOnce([{...row,purchaseAction:{kind:"chapter",id:-1}}]);
+    await expect(caller(7).list({})).rejects.toMatchObject({code:"INTERNAL_SERVER_ERROR"});
+    vi.mocked(store.listOwnInbox).mockResolvedValueOnce([{...row,category:"novel",purchaseAction:{kind:"order",id:12}}]);
+    await expect(caller(7).list({})).rejects.toMatchObject({code:"INTERNAL_SERVER_ERROR"});
+  });
   it("returns real error for DB outage instead of fabricated zero",async()=>{
     const {store,caller}=deps();
     vi.mocked(store.countOwnUnread).mockRejectedValueOnce(new Error("DB disconnected"));

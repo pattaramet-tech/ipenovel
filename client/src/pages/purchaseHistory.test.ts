@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { purchaseActionHref, isReceiptId, formatPurchaseMoney } from "./purchaseHistory";
+import { purchaseActionHref, isReceiptId, formatPurchaseMoney } from "@shared/purchaseHistory";
 
 describe("purchase receipt navigation", () => {
   it("builds only fixed internal routes from qualified ids", () => {

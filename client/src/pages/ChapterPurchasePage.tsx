@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { Link, useParams } from "wouter";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "@/_core/hooks/useAuth";
@@ -31,6 +30,7 @@ function ChapterHistorySession({ scope, purchaseId }: { scope: NotificationAccou
     getNextPageParam: page => page.nextCursor ?? undefined,
     retry: 1,
     staleTime: 0,
+    gcTime: 0,
     refetchOnMount: "always",
     refetchOnWindowFocus: true,
   });

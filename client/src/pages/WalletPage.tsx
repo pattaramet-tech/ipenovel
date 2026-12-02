@@ -539,19 +539,21 @@ export default function WalletPage() {
               <div key={topup.id} className="border rounded p-3 flex justify-between items-start">
                 <div className="flex-1">
                   <div className="font-semibold">฿{topup.requestedAmount}</div>
-                  {(topup.bonusAmount || topup.creditedAmount) && (
+                  {topup.status === "approved" && (topup.bonusAmount || topup.creditedAmount) && (
                     <div className="text-xs text-gray-600 mt-1">
-                      {topup.bonusAmount && <div>Bonus: +฿{topup.bonusAmount}</div>}
-                      {topup.creditedAmount && <div className="font-semibold text-green-700">Total Credited: ฿{topup.creditedAmount}</div>}
+                      {Number(topup.bonusAmount) > 0 && <div>โบนัส: +฿{formatPurchaseMoney(topup.bonusAmount)}</div>}
+                      {topup.creditedAmount !== null && topup.creditedAmount !== undefined && <div className="font-semibold text-green-700">ยอดเงินที่ได้รับ: ฿{formatPurchaseMoney(topup.creditedAmount)}</div>}
                     </div>
                   )}
-                  <div className="text-sm text-gray-600 mt-1">{new Date(topup.createdAt).toLocaleDateString()}</div>
+                  <div className="text-sm text-gray-600 mt-1">{formatPurchaseTime(topup.createdAt)}</div>
                 </div>
                 <div className="flex flex-col items-end gap-2">
                   <Badge variant={topup.status === "pending" ? "outline" : topup.status === "approved" ? "default" : "destructive"}>
                     {topup.status === "pending" && t("order.status.pending")}
                     {topup.status === "approved" && t("order.status.approved")}
                     {topup.status === "rejected" && t("order.status.rejected")}
+                    {topup.status === "pending_review" && "รอตรวจสอบ"}
+                    {topup.status === "cancelled" && "ยกเลิก"}
                   </Badge>
                   {topup.status === "rejected" && topup.rejectionReason && (
                     <p className="text-xs text-red-600 max-w-xs text-right">{topup.rejectionReason}</p>
@@ -591,7 +593,10 @@ export default function WalletPage() {
                 <div className="min-w-0 flex-1">
                   <p className="font-medium">{label}</p>
                   {chapter && <p className="break-words">{chapter.novelTitle ?? "ไม่พบชื่อนิยาย"} · ตอน {chapter.episodeNumber ?? "—"}{chapter.episodeTitle ? ` • ${chapter.episodeTitle}` : ""}</p>}
-                  {order && <p className="break-words">คำสั่งซื้อ {order.orderNumber}</p>}
+                  {order && <div className="break-words">
+                    {order.novelTitle && <p>{order.novelTitle}{order.episodeNumber ? ` · ตอน ${order.episodeNumber}` : ""}{order.episodeTitle ? ` • ${order.episodeTitle}` : ""}{order.itemCount && order.itemCount > 1 ? ` และอีก ${order.itemCount - 1} รายการ` : ""}</p>}
+                    <p className="text-xs text-muted-foreground">คำสั่งซื้อ {order.orderNumber}</p>
+                  </div>}
                   {tx.referenceType === "episode_purchase" && !chapter && <p className="text-xs text-muted-foreground">ไม่พบรายละเอียดที่เชื่อมกับธุรกรรมนี้</p>}
                   <p className="text-xs text-muted-foreground">{formatPurchaseTime(tx.createdAt)}</p>
                   {target && <Link href={target} className="text-primary underline inline-block mt-1">ดูรายละเอียด</Link>}
@@ -600,6 +605,7 @@ export default function WalletPage() {
                   <div className={delta < 0 ? "text-red-600" : delta > 0 ? "text-green-600" : "text-muted-foreground"}>
                     {delta < 0 ? "-" : delta > 0 ? "+" : ""}฿{formatPurchaseMoney(Math.abs(delta) / 100)}
                   </div>
+                  {delta === 0 && Number(tx.amount) !== 0 && <p className="text-xs text-muted-foreground">ยอดรายการ ฿{formatPurchaseMoney(Math.abs(Number(tx.amount)))}</p>}
                   <div className="text-xs text-muted-foreground">คงเหลือ ฿{formatPurchaseMoney(tx.balanceAfter)}</div>
                 </div>
               </div>;
