@@ -11,18 +11,18 @@ import { useDocumentHead } from "@/hooks/useDocumentHead";
 
 export default function OrderDetailPage() {
   useDocumentHead({ robots: "noindex,nofollow" });
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, user, authMeError, isLoggingOut } = useAuth();
   const [location, navigate] = useLocation();
   
   // Extract order ID from URL
   const orderId = parseInt(location.split("/").pop() || "0", 10);
 
-  const { data: order, isLoading } = trpc.orders.detail.useQuery(
-    { orderId },
-    { enabled: isAuthenticated && orderId > 0 }
+  const { data: order, isLoading, isError } = trpc.orders.detail.useQuery(
+    { orderId, expectedUserId: user?.id },
+    { enabled: isAuthenticated && !!user && !authMeError && !isLoggingOut && orderId > 0, staleTime: 0, refetchOnMount: "always" }
   );
 
-  if (!isAuthenticated) {
+  if (!isAuthenticated || authMeError || isLoggingOut) {
     return (
       <div className="min-h-screen flex items-center justify-center">
         <Card className="w-full max-w-md">
@@ -78,7 +78,7 @@ export default function OrderDetailPage() {
     );
   }
 
-  const orderData = order?.order;
+  const orderData = isError ? undefined : order?.order;
 
   if (!orderData) {
     return (

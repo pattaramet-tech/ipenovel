@@ -7,6 +7,7 @@ import type { InboxQuery, InboxView, NotificationApiStore } from "./api";
 import type { InboxBulkTransaction, PersistedBulkOperation } from "./bulkOperations";
 import { NOTIFICATION_KINDS } from "@shared/notificationKindCatalog";
 import type { NotificationKind } from "./contract";
+import { chapterReceiptSummary, orderReceiptSummary, readOwnedChapterReceipts, readOwnedOrderReceipts, receiptActionForSource } from "../services/purchaseHistory";
 
 /**
  * SQL store is intentionally not registered with appRouter until the
@@ -90,16 +91,29 @@ export function createInboxDataStore(database:any):NotificationApiStore {
       if(query.beforeSequence!==null)filters.push(lt(recipients.receivedSequence,query.beforeSequence));
       const rows=await database.select({
         id:recipients.id,category:recipients.category,kind:events.kind,
+        sourceType:events.sourceType,sourceId:events.sourceId,
         readAt:recipients.readAt,createdAt:recipients.createdAt,
         receivedSequence:recipients.receivedSequence,
       }).from(recipients).innerJoin(events,eq(events.id,recipients.eventId))
         .where(and(...filters)).orderBy(desc(recipients.receivedSequence)).limit(query.limit);
-      return rows.map((item:any)=>{
+      // Bounded lookups, scoped to the CURRENT owner, never raw event payloads.
+      const actions = rows.map((item: any) => receiptActionForSource(item.kind, item.sourceType, item.sourceId));
+      const [chapters, orderReceipts] = await Promise.all([
+        readOwnedChapterReceipts(database, query.actorUserId, actions.filter((a: any) => a?.kind === "chapter").map((a: any) => a.id)),
+        readOwnedOrderReceipts(database, query.actorUserId, actions.filter((a: any) => a?.kind === "order").map((a: any) => a.id)),
+      ]);
+      return rows.map((item:any, index:number)=>{
         if(!kinds.has(item.kind))throw Error("Invalid inbox kind");
         const present=labels[item.kind as NotificationKind];
         if(present.category!==item.category)throw Error("Inbox category mismatch");
-        return {id:String(item.id),...present,readAt:item.readAt,
-          createdAt:item.createdAt,receivedSequence:BigInt(item.receivedSequence)} as InboxView;
+        const action = actions[index];
+        const chapter = action?.kind === "chapter" ? chapters.get(action.id) : undefined;
+        const order = action?.kind === "order" ? orderReceipts.get(action.id) : undefined;
+        const summary = chapter ? chapterReceiptSummary(chapter) : order
+          ? orderReceiptSummary(order) : present.summary;
+        return {id:String(item.id),...present,summary,
+          ...(action && (chapter || order) ? {purchaseAction: action} : {}),
+          readAt:item.readAt,createdAt:item.createdAt,receivedSequence:BigInt(item.receivedSequence)} as InboxView;
       });
     },
     async countOwnUnread(userId:number){

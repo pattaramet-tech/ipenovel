@@ -12,6 +12,7 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { isPackageScanDay } from "../shared/packageSplitScanDates";
 import * as db from "./db";
+import { listOwnedChapterPurchases } from "./services/purchaseHistory";
 import type { Novel } from "../drizzle/schema";
 import { resolvePublishedEpisodeDisplayUpdatedAt } from "./novelDisplayTimestamp";
 import * as leaseService from "./services/readingLease";
@@ -1412,7 +1413,22 @@ export const appRouter = router({
   }),
 
   orders: router({
-    list: protectedProcedure.query(async ({ ctx }) => {
+    chapterPurchases: protectedProcedure
+      .input(z.object({
+        expectedUserId: z.number().int().positive(),
+        limit: z.number().int().min(1).max(50).default(20),
+        beforeId: z.number().int().positive().max(2147483647).optional(),
+        purchaseId: z.number().int().positive().max(2147483647).optional(),
+      }).refine(input => input.beforeId === undefined || input.purchaseId === undefined))
+      .query(async ({ ctx, input }) => {
+        // The expected identity is only a cache/session mismatch guard, never the actor.
+        if (input.expectedUserId !== ctx.user.id) throw new TRPCError({ code: "UNAUTHORIZED" });
+        const database = await db.getDb();
+        if (!database) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
+        return listOwnedChapterPurchases(database, ctx.user.id, input);
+      }),
+    list: protectedProcedure.input(z.object({ expectedUserId: z.number().int().positive() }).optional()).query(async ({ ctx, input }) => {
+      if (input && input.expectedUserId !== ctx.user.id) throw new TRPCError({ code: "UNAUTHORIZED" });
       const orders = await db.getOrdersByUserId(ctx.user.id);
 
       // Enrich with items
@@ -1428,8 +1444,9 @@ export const appRouter = router({
     }),
 
     detail: protectedProcedure
-      .input(z.object({ orderId: z.number() }))
+      .input(z.object({ orderId: z.number(), expectedUserId: z.number().int().positive().optional() }))
       .query(async ({ input, ctx }) => {
+        if (input.expectedUserId !== undefined && input.expectedUserId !== ctx.user.id) throw new TRPCError({ code: "UNAUTHORIZED" });
         const order = await db.getOrderById(input.orderId);
         if (!order) throw new TRPCError({ code: "NOT_FOUND" });
 
@@ -3957,7 +3974,8 @@ export const appRouter = router({
       const balance = await db.getWalletBalance(ctx.user.id);
       return { balance };
     }),
-    getSummary: protectedProcedure.query(async ({ ctx }) => {
+    getSummary: protectedProcedure.input(z.object({ expectedUserId: z.number().int().positive() }).optional()).query(async ({ ctx, input }) => {
+      if (input && input.expectedUserId !== ctx.user.id) throw new TRPCError({ code: "UNAUTHORIZED" });
       return db.getWalletSummary(ctx.user.id);
     }),
     createTopupRequest: protectedProcedure

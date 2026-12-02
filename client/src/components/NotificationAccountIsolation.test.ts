@@ -3,6 +3,8 @@ import React, { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { Router } from "wouter";
+import { memoryLocation } from "wouter/memory-location";
 import type { NotificationKind } from "@shared/notificationKindCatalog";
 import {
   NotificationBellContainer,
@@ -644,4 +646,40 @@ describe("IPE-NOTIFICATION-R01R1 (F01) — Account Isolation Closure", () => {
     const remainingBell = screen.getByRole("button", { name: /มี 5 รายการยังไม่อ่าน/ });
     expect(remainingBell.textContent).toContain("5");
   });
+});
+
+describe("financial receipt navigation", () => {
+  for (const switchAccount of [false, true]) {
+    it(switchAccount ? "does not navigate after the original session changes" : "opens the owned receipt from the inbox", async () => {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const location = memoryLocation({ path: "/", record: true });
+      const pendingRead = deferred<{success: true}>();
+      const client: NotificationTransportClient = {
+        notifications: {
+          unreadCount: { query: vi.fn(async () => ({count: 1})) },
+          list: { query: vi.fn(async () => ({
+            items: [{...makeItem("1","ซื้อตอนสำเร็จ"),purchaseAction:{kind:"chapter" as const,id:123}}],
+            nextCursor: null,
+          })) },
+          markRead: { mutate: vi.fn(async () => pendingRead.promise) },
+          markAllRead: { mutate: vi.fn(async () => ({})) },
+          deleteAll: { mutate: vi.fn(async () => ({})) },
+          preferences: { query: vi.fn(async () => ({})) },
+          setPreference: { mutate: vi.fn(async () => ({success:true as const})) },
+        },
+      };
+      const element = () => createElement(QueryClientProvider,{client:queryClient},
+        createElement(Router,{hook:location.hook},
+          createElement(NotificationBellContainer,{uiGateOverride:true,clientOverride:client})));
+      setAuthUser({id:101});
+      const view = render(element());
+      fireEvent.click(await screen.findByRole("button",{name:/มี 1 รายการยังไม่อ่าน/}));
+      fireEvent.click(await screen.findByRole("button",{name:/ดูรายการซื้อ/}));
+      await waitFor(() => expect(client.notifications.markRead.mutate).toHaveBeenCalledWith({id:"1"}));
+      if (switchAccount) { setAuthUser({id:202}); view.rerender(element()); }
+      await act(async () => { pendingRead.resolve({success:true}); });
+      if (switchAccount) expect(location.history).toEqual(["/"]);
+      else await waitFor(() => expect(location.history?.at(-1)).toBe("/orders/chapters/123"));
+    });
+  }
 });

@@ -9,18 +9,21 @@ import { useLanguage } from "@/contexts/LanguageContext";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { getLoginUrl } from "@/const";
 import { useDocumentHead } from "@/hooks/useDocumentHead";
+import { PurchaseHistoryTabs } from "./ChapterPurchasePage";
+import { formatPurchaseTime } from "@shared/purchaseHistory";
 
 export default function OrdersPage() {
   useDocumentHead({ robots: "noindex,nofollow" });
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, user, authMeError, isLoggingOut } = useAuth();
   const [, navigate] = useLocation();
   const { t } = useLanguage();
 
-  const { data: orders, isLoading } = trpc.orders.list.useQuery(undefined, {
-    enabled: isAuthenticated,
+  const { data: orders, isLoading, isError, refetch } = trpc.orders.list.useQuery(user ? { expectedUserId: user.id } : undefined, {
+    enabled: isAuthenticated && !!user && !authMeError && !isLoggingOut,
+    staleTime: 0, refetchOnMount: "always",
   });
 
-  if (!isAuthenticated) {
+  if (!isAuthenticated || authMeError || isLoggingOut) {
     return (
       <div className="min-h-screen flex items-center justify-center">
         <Card className="w-full max-w-md">
@@ -64,9 +67,10 @@ export default function OrdersPage() {
   return (
     <div className="min-h-screen bg-slate-50 py-8">
       <div className="container mx-auto px-4">
-        <h1 className="text-3xl font-bold mb-8">{t("orders.title")}</h1>
+        <h1 className="text-2xl sm:text-3xl font-bold mb-4">ประวัติการซื้อ</h1>
+        <PurchaseHistoryTabs chapter={false} />
 
-        {isLoading ? (
+        {isError ? <Card><CardContent className="p-6" role="alert">โหลดประวัติไม่สำเร็จ <Button variant="outline" onClick={() => void refetch()}>ลองใหม่</Button></CardContent></Card> : isLoading ? (
           <div className="space-y-4">
             {[...Array(3)].map((_, i) => (
               <Skeleton key={i} className="h-32" />
@@ -91,11 +95,11 @@ export default function OrdersPage() {
                     <div>
                       <CardTitle className="text-lg">{order.orderNumber}</CardTitle>
                       <p className="text-sm text-slate-600 mt-1">
-                        Created: {order.createdAt ? new Date(order.createdAt).toLocaleDateString() + " " + new Date(order.createdAt).toLocaleTimeString() : "—"}
+                        สั่งซื้อเมื่อ: {order.createdAt ? formatPurchaseTime(order.createdAt) : "—"}
                       </p>
                       {order.payment?.reviewedAt && (
                         <p className="text-xs text-slate-500 mt-0.5">
-                          Approved At: {new Date(order.payment.reviewedAt).toLocaleDateString()} {new Date(order.payment.reviewedAt).toLocaleTimeString()}
+                          ตรวจสอบเมื่อ: {formatPurchaseTime(order.payment.reviewedAt)}
                         </p>
                       )}
                     </div>
@@ -122,12 +126,12 @@ export default function OrdersPage() {
                   <div className="space-y-2 mb-4">
                     {order.items?.slice(0, 2).map((item: any) => (
                       <p key={item.id} className="text-sm text-slate-600">
-                        • Episode {item.episode?.episodeNumber}{item.episode?.title ? ` - ${item.episode.title}` : ""}
+                        • {item.novel?.title ?? "ไม่พบชื่อนิยาย"} · ตอน {item.episode?.episodeNumber ?? "—"}{item.episode?.title ? ` - ${item.episode.title}` : ""}
                       </p>
                     ))}
                     {order.items?.length > 2 && (
                       <p className="text-sm text-slate-500">
-                        +{order.items.length - 2} more items
+                        และอีก {order.items.length - 2} รายการ
                       </p>
                     )}
                   </div>
@@ -165,7 +169,7 @@ export default function OrdersPage() {
                       </p>
                     </div>
                     <Button variant="outline" size="sm" onClick={(e) => { e.stopPropagation(); navigate(`/orders/${order.id}`); }}>
-                      View Details →
+                      ดูรายละเอียด →
                     </Button>
                   </div>
                 </CardContent>
