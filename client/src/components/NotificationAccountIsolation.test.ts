@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Router } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
+import { isNotificationLayerEventTarget } from "./navbarVisibility";
 import type { NotificationKind } from "@shared/notificationKindCatalog";
 import {
   NotificationBellContainer,
@@ -682,4 +683,75 @@ describe("financial receipt navigation", () => {
       else await waitFor(() => expect(location.history?.at(-1)).toBe("/orders/chapters/123"));
     });
   }
+});
+
+describe("mobile navbar notification portal", () => {
+  it("preserves a portaled receipt click before navigating and still dismisses on an ordinary outside press", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const location = memoryLocation({ path: "/profile", record: true });
+    const pending = deferred<{success:true}>();
+    const client: NotificationTransportClient = {
+      notifications: {
+        unreadCount: { query: vi.fn(async () => ({count:1})) },
+        list: { query: vi.fn(async () => ({
+          items:[{...makeItem("12","ซื้อตอนสำเร็จ"),purchaseAction:{kind:"chapter" as const,id:123}}],
+          nextCursor:null,
+        })) },
+        markRead:{mutate:vi.fn(async()=>pending.promise)},
+        markAllRead:{mutate:vi.fn(async()=>({}))},
+        deleteAll:{mutate:vi.fn(async()=>({}))},
+        preferences:{query:vi.fn(async()=>({}))},
+        setPreference:{mutate:vi.fn(async()=>({success:true as const}))},
+      },
+    };
+    function MobilePanel() {
+      const [open,setOpen] = React.useState(true);
+      const panel = React.useRef<HTMLDivElement>(null);
+      React.useEffect(()=>{
+        if(!open)return;
+        const outside=(event:PointerEvent)=>{
+          const target=event.target instanceof Element?event.target:null;
+          if(!target||isNotificationLayerEventTarget(target))return;
+          if(!panel.current?.contains(target))setOpen(false);
+        };
+        document.addEventListener("pointerdown",outside,true);
+        return ()=>document.removeEventListener("pointerdown",outside,true);
+      },[open]);
+      return createElement(React.Fragment,null,
+        createElement("button",{onClick:()=>setOpen(true)},"Open panel"),
+        createElement("div",{"data-testid":"outside"},"Outside"),
+        open?createElement("div",{ref:panel,"data-testid":"mobile-panel"},
+          createElement(NotificationBellContainer,{uiGateOverride:true,clientOverride:client})):null);
+    }
+    setAuthUser({id:101});
+    render(createElement(QueryClientProvider,{client:qc},
+      createElement(Router,{hook:location.hook},createElement(MobilePanel))));
+    fireEvent.click(await screen.findByRole("button",{name:/มี 1 รายการยังไม่อ่าน/}));
+    const receipt=await screen.findByRole("button",{name:/ดูรายการซื้อ/});
+    const modal=screen.getByRole("dialog");
+    expect(modal.hasAttribute("data-ipe-notification-layer")).toBe(true);
+    expect(screen.getByTestId("mobile-panel").contains(receipt)).toBe(false);
+    expect(isNotificationLayerEventTarget(receipt)).toBe(true);
+    fireEvent.pointerDown(receipt);
+    expect(screen.getByTestId("mobile-panel")).toBeTruthy();
+    fireEvent.click(receipt);
+    await waitFor(()=>expect(client.notifications.markRead.mutate).toHaveBeenCalledWith({id:"12"}));
+    await act(async()=>pending.resolve({success:true}));
+    await waitFor(()=>expect(location.history?.at(-1)).toBe("/orders/chapters/123"));
+    const outside=screen.getByTestId("outside");
+    expect(isNotificationLayerEventTarget(outside)).toBe(false);
+    fireEvent.pointerDown(outside);
+    expect(screen.queryByTestId("mobile-panel")).toBeNull();
+  });
+  it("only exempts marked modal content and its descendants, not ordinary layers or document",()=>{
+    const confirm=document.createElement("div");
+    confirm.setAttribute("data-ipe-notification-layer","");
+    const confirmButton=document.createElement("button");
+    confirm.append(confirmButton);
+    expect(isNotificationLayerEventTarget(confirm)).toBe(true);
+    expect(isNotificationLayerEventTarget(confirmButton)).toBe(true);
+    expect(isNotificationLayerEventTarget(document.body)).toBe(false);
+    expect(isNotificationLayerEventTarget(document)).toBe(false);
+    expect(isNotificationLayerEventTarget(null)).toBe(false);
+  });
 });

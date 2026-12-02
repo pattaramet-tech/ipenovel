@@ -82,3 +82,12 @@ export function shouldThemePublicNavbar(location: string): boolean {
 export function publicToasterTheme(location: string, resolved: "light" | "dark"): "light" | "dark" {
   return isPublicStorefrontPath(location) ? resolved : "light";
 }
+
+/** Portaled notification dialogs remain interactive while the mobile nav
+ * owns their bell. Only their marked modal content is exempt from Navbar
+ * outside-dismiss handling; overlay/background pointer presses are not. */
+export function isNotificationLayerEventTarget(target: EventTarget | null): boolean {
+  return typeof Element !== "undefined" &&
+    target instanceof Element &&
+    target.closest("[data-ipe-notification-layer]") !== null;
+}

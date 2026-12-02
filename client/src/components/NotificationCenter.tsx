@@ -108,6 +108,7 @@ export function NotificationCenter({
       </Button>
       <Dialog open={open} onOpenChange={next => { if (!busy) onOpenChange(next); }}>
         <DialogContent
+          data-ipe-notification-layer=""
           ref={contentRef}
           tabIndex={-1}
           className="max-h-[90dvh] w-[min(100%,36rem)] overflow-y-auto"
@@ -183,7 +184,7 @@ export function NotificationCenter({
           )}
 
           <AlertDialog open={confirmDelete} onOpenChange={next => { if (!busy) setConfirmDelete(next); }}>
-        <AlertDialogContent>
+        <AlertDialogContent data-ipe-notification-layer="">
           <AlertDialogHeader>
             <AlertDialogTitle>ยืนยันลบการแจ้งเตือนทั้งหมด</AlertDialogTitle>
             <AlertDialogDescription>
