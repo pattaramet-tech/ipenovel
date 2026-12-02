@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { readOwnedChapterWalletReceipts, readOwnedOrderReceipts } from "./services/purchaseHistory";
+import { isReceiptId } from "../shared/purchaseHistory";
 import { claimProviderTransaction, parseProviderSnapshot } from "./payments/providerClaim";
 import {
   formatOrderNumber,
@@ -5862,6 +5864,20 @@ export async function getWalletSummary(userId: number) {
         .limit(5),
     ]);
 
+    const chapterTxIds = transactions.filter(tx => tx.type === "debit" && tx.referenceType === "episode_purchase").map(tx => tx.id);
+    const orderIds = transactions.filter(tx => tx.type === "debit" && tx.referenceType === "order").map(tx => tx.referenceId).filter(isReceiptId);
+    const [chapters, orderReceipts] = await Promise.all([
+      readOwnedChapterWalletReceipts(db, userId, chapterTxIds),
+      readOwnedOrderReceipts(db, userId, orderIds),
+    ]);
+    const enrichedTransactions = transactions.map(tx => {
+      const chapter = chapters.get(tx.id);
+      const chapterPurchase = tx.referenceType === "episode_purchase" && tx.type === "debit" && chapter &&
+        chapter.episodeId === tx.referenceId && Number(chapter.pricePaid) === Number(tx.amount) ? chapter : null;
+      const orderReceipt = tx.type === "debit" && tx.referenceType === "order" && isReceiptId(tx.referenceId)
+        ? orderReceipts.get(tx.referenceId) ?? null : null;
+      return { ...tx, chapterPurchase, orderReceipt };
+    });
     const durationMs = Date.now() - startedAt;
     if (durationMs > 1000) {
       console.warn("[getWalletSummary] slow query", {
@@ -5874,7 +5890,7 @@ export async function getWalletSummary(userId: number) {
       balance: account.balance,
       totalTopupApproved: account.totalTopupApproved,
       totalSpent: account.totalSpent,
-      recentTransactions: transactions,
+      recentTransactions: enrichedTransactions,
       recentTopups: topups,
     };
   } catch (error: any) {

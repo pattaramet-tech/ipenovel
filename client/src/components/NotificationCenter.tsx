@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { purchaseActionHref, type PurchaseAction } from "@shared/purchaseHistory";
 import { Bell, CheckCheck, RefreshCcw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -17,6 +18,7 @@ export interface NotificationItem {
   summary: string;
   createdAt: string;
   readAt: string | null;
+  purchaseAction?: PurchaseAction;
 }
 
 export function unreadBadgeText(count: number | null): string | null {
@@ -155,7 +157,8 @@ export function NotificationCenter({
                   onClick={() => { void execute(() => onOpenItem(item.id)); }}>
                   <span className={item.readAt ? "font-normal" : "font-semibold"}>{item.title}</span>
                   {!item.readAt && <span className="ml-2 text-xs text-primary">ยังไม่อ่าน</span>}
-                  <p className="text-sm text-muted-foreground">{item.summary}</p>
+                  <p className="text-sm text-muted-foreground break-words">{item.summary}</p>
+                  {purchaseActionHref(item.purchaseAction) && <span className="block text-sm font-medium text-primary underline mt-1">ดูรายการซื้อ</span>}
                   <time className="text-xs text-muted-foreground" dateTime={item.createdAt}>
                     {new Date(item.createdAt).toLocaleString("th-TH",{timeZone:"Asia/Bangkok"})}
                   </time>

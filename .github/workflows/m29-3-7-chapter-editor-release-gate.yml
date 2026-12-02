@@ -115,6 +115,7 @@ jobs:
           pnpm exec vitest run -c vitest.config.ts
           client/src/components/NotificationAccountIsolation.test.ts
           client/src/components/NotificationCenter.test.ts
+          shared/purchaseHistory.test.ts
           client/src/components/NotificationPreferences.test.ts
           client/src/components/bulkOperationKeys.test.ts
           server/notifications/tickCli.test.ts
@@ -129,6 +130,7 @@ jobs:
         run: >-
           pnpm exec vitest run -c vitest.integration.config.ts
           server/notifications/s6DeliveryMergeGuard.integration.test.ts
+          server/notifications/s6DeliveryInbox.integration.test.ts
 
       - name: Full NQA and Workspace unit regression
         run: >-
@@ -362,6 +364,7 @@ jobs:
           pnpm exec vitest run -c vitest.config.ts
           client/src/components/NotificationAccountIsolation.test.ts
           client/src/components/NotificationCenter.test.ts
+          shared/purchaseHistory.test.ts
           client/src/components/NotificationPreferences.test.ts
           client/src/components/bulkOperationKeys.test.ts
           server/notifications/tickCli.test.ts
@@ -377,6 +380,7 @@ jobs:
         run: >-
           pnpm exec vitest run -c vitest.integration.config.ts
           server/notifications/s6DeliveryMergeGuard.integration.test.ts
+          server/notifications/s6DeliveryInbox.integration.test.ts
 
       - name: Package Split bounded inventory integration qualification (MariaDB)
         run: >-

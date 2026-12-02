@@ -22,6 +22,8 @@ import {
   effectivePreference,
 } from "./NotificationPreferences";
 import type { NotificationKind } from "@shared/notificationKindCatalog";
+import { purchaseActionHref, type PurchaseAction } from "@shared/purchaseHistory";
+import { useLocation } from "wouter";
 
 /**
  * R40R58 LOCAL UI INTEGRATION GATE. The notification UI ships wired but
@@ -58,6 +60,7 @@ export interface NotificationTransportClient {
           summary: string;
           createdAt: Date | string;
           readAt: Date | string | null;
+          purchaseAction?: PurchaseAction;
         }>;
         nextCursor: string | null;
       }>;
@@ -304,6 +307,7 @@ function useNotificationClient(override?: NotificationTransportClient): Notifica
  * Render 1.
  */
 export function NotificationBellSession({ scope, client: clientOverride }: NotificationSessionProps) {
+  const [, navigate] = useLocation();
   const queryClient = useQueryClient();
   const client = useNotificationClient(clientOverride);
   const activeRef = useNotificationSessionLifecycle(queryClient, scope, "bell");
@@ -422,10 +426,14 @@ export function NotificationBellSession({ scope, client: clientOverride }: Notif
         await deleteAllMutation.mutateAsync({ operationKey: keyManager.begin("delete_all") });
       }}
       onOpenItem={async id => {
-        // The server publishes no navigation target for inbox rows, so the
-        // only approved "open" action is marking the row read. No URL is
-        // ever derived from event payloads.
+        if (!isScopeStillCurrent(queryClient, scope, activeRef)) return;
+        const href = purchaseActionHref(items.find(item => item.id === id)?.purchaseAction);
         await markRead.mutateAsync({ id });
+        // A delayed response from a prior account must never navigate the new session.
+        if (href && isScopeStillCurrent(queryClient, scope, activeRef)) {
+          setOpen(false);
+          navigate(href);
+        }
       }}
     />
   );

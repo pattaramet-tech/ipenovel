@@ -5,6 +5,7 @@ import { NOTIFICATION_KINDS } from "@shared/notificationKindCatalog";
 import { decodeInboxCursor, encodeInboxCursor, type InboxCategoryFilter } from "./inboxCursor";
 import { executeInboxBulkOperation, type InboxBulkStore } from "./bulkOperations";
 import type { NotificationKind } from "./contract";
+import { isPurchaseAction, type PurchaseAction } from "../../shared/purchaseHistory";
 
 /**
  * Not mounted in appRouter before a qualified migration and session gate.
@@ -19,6 +20,7 @@ export interface InboxView {
   receivedSequence: bigint;
   createdAt: Date;
   readAt: Date | null;
+  purchaseAction?: PurchaseAction;
 }
 export interface InboxQuery {
   actorUserId: number;
@@ -77,7 +79,8 @@ function normalizeItems(items: InboxView[], before: bigint | null, limit: number
       item.receivedSequence <= BigInt(0) ||
       (before !== null && item.receivedSequence >= before) ||
       typeof item.title !== "string" || typeof item.summary !== "string" ||
-      item.title.length > 160 || item.summary.length > 240) {
+      item.title.length > 160 || item.summary.length > 240 ||
+      (item.purchaseAction !== undefined && (item.category !== "finance" || !isPurchaseAction(item.purchaseAction)))) {
       throw new Error("Invalid notification adapter response");
     }
   }
@@ -86,7 +89,10 @@ function normalizeItems(items: InboxView[], before: bigint | null, limit: number
       throw new Error("Unstable notification page order");
     }
   }
-  return items.map(({ receivedSequence: _sequence, ...rest }) => rest);
+  return items.map(({ id, category, title, summary, createdAt, readAt, purchaseAction }) => ({
+    id, category, title, summary, createdAt, readAt,
+    ...(purchaseAction ? { purchaseAction: { kind: purchaseAction.kind, id: purchaseAction.id } } : {}),
+  }));
 }
 
 /**

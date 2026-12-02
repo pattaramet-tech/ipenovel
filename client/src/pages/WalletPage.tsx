@@ -9,6 +9,9 @@ import { useLanguage } from "@/contexts/LanguageContext";
 import { Upload, CheckCircle, AlertCircle, X, Loader2 } from "lucide-react";
 import { useDocumentHead } from "@/hooks/useDocumentHead";
 import { PaymentQr } from "@/components/PaymentQr";
+import { Link } from "wouter";
+import { getLoginUrl } from "@/const";
+import { formatPurchaseMoney, formatPurchaseTime, purchaseActionHref } from "@shared/purchaseHistory";
 
 /**
  * Map technical storage errors to user-friendly Thai messages
@@ -54,7 +57,10 @@ export default function WalletPage() {
   const [isCreatingRequest, setIsCreatingRequest] = useState(false);
   const [filePreview, setFilePreview] = useState<string | null>(null);
 
-  const { data: summary, isLoading, error, refetch: refetchSummary } = trpc.wallet.getSummary.useQuery();
+  const { data: summary, isLoading, error, refetch: refetchSummary } = trpc.wallet.getSummary.useQuery(
+    auth.user ? { expectedUserId: auth.user.id } : undefined,
+    { enabled: auth.isAuthenticated && !!auth.user && !auth.authMeError && !auth.isLoggingOut, staleTime: 0, refetchOnMount: "always" }
+  );
   const createTopupMutation = trpc.wallet.createTopupRequest.useMutation();
   const uploadSlipFileMutation = trpc.payment.uploadSlipFile.useMutation();
   const { data: maintenance } = trpc.checkout.maintenanceStatus.useQuery(undefined, {
@@ -221,8 +227,13 @@ export default function WalletPage() {
     return result.slipImageUrl;
   };
 
+  if (!auth.loading && (!auth.isAuthenticated || auth.authMeError || auth.isLoggingOut)) {
+    return <div className="container max-w-2xl py-8"><Card className="p-6 text-center">
+      <p>กรุณาเข้าสู่ระบบเพื่อดูข้อมูลกระเป๋าเงิน</p><Button className="mt-3" asChild><a href={getLoginUrl()}>เข้าสู่ระบบ</a></Button>
+    </Card></div>;
+  }
   // Loading state: show skeleton
-  if (isLoading) {
+  if (auth.loading || isLoading) {
     return (
       <div className="container max-w-2xl py-8">
         <div className="space-y-6">
@@ -557,17 +568,42 @@ export default function WalletPage() {
 
       {/* Transactions */}
       <Card className="p-6">
-        <h2 className="text-xl font-semibold mb-4">{t("wallet.recentTransactions")}</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+          <h2 className="text-xl font-semibold">{t("wallet.recentTransactions")}</h2>
+          <Link href="/orders/chapters" className="text-sm text-primary underline">ดูประวัติการซื้อ</Link>
+        </div>
         <div className="space-y-2">
           {summary?.recentTransactions && summary.recentTransactions.length > 0 ? (
-            summary.recentTransactions.map((tx: any) => (
-              <div key={tx.id} className="flex justify-between text-sm py-2 border-b">
-                <div>{tx.type === "debit" ? t("wallet.debit") : t("wallet.credit")}</div>
-                <div className={tx.type === "debit" ? "text-red-600" : "text-green-600"}>
-                  {tx.type === "debit" ? "-" : "+"}฿{tx.amount}
+            summary.recentTransactions.map((tx) => {
+              const chapter = tx.chapterPurchase;
+              const order = tx.orderReceipt;
+              const target = chapter ? purchaseActionHref({ kind: "chapter", id: chapter.id }) : order
+                ? purchaseActionHref({ kind: "order", id: order.id }) : null;
+              const delta = Math.round(Number(tx.balanceAfter) * 100) - Math.round(Number(tx.balanceBefore) * 100);
+              const label = tx.referenceType === "episode_purchase" ? "ซื้อรายบท"
+                : tx.referenceType === "order" ? "ชำระคำสั่งซื้อ"
+                : tx.type === "adjust" ? "ปรับยอดเงิน"
+                : tx.type === "topup_pending" ? "เติมเงินรอตรวจสอบ"
+                : tx.type === "topup_rejected" ? "เติมเงินไม่ผ่าน"
+                : tx.type === "topup_approved" ? "เติมเงินสำเร็จ"
+                : tx.type === "refund" ? "คืนเงิน" : tx.type === "debit" ? "หักเงิน" : "รายการกระเป๋าเงิน";
+              return <div key={tx.id} className="flex items-start gap-3 justify-between text-sm py-3 border-b">
+                <div className="min-w-0 flex-1">
+                  <p className="font-medium">{label}</p>
+                  {chapter && <p className="break-words">{chapter.novelTitle ?? "ไม่พบชื่อนิยาย"} · ตอน {chapter.episodeNumber ?? "—"}{chapter.episodeTitle ? ` • ${chapter.episodeTitle}` : ""}</p>}
+                  {order && <p className="break-words">คำสั่งซื้อ {order.orderNumber}</p>}
+                  {tx.referenceType === "episode_purchase" && !chapter && <p className="text-xs text-muted-foreground">ไม่พบรายละเอียดที่เชื่อมกับธุรกรรมนี้</p>}
+                  <p className="text-xs text-muted-foreground">{formatPurchaseTime(tx.createdAt)}</p>
+                  {target && <Link href={target} className="text-primary underline inline-block mt-1">ดูรายละเอียด</Link>}
                 </div>
-              </div>
-            ))
+                <div className="shrink-0 text-right">
+                  <div className={delta < 0 ? "text-red-600" : delta > 0 ? "text-green-600" : "text-muted-foreground"}>
+                    {delta < 0 ? "-" : delta > 0 ? "+" : ""}฿{formatPurchaseMoney(Math.abs(delta) / 100)}
+                  </div>
+                  <div className="text-xs text-muted-foreground">คงเหลือ ฿{formatPurchaseMoney(tx.balanceAfter)}</div>
+                </div>
+              </div>;
+            })
           ) : (
             <p className="text-sm text-gray-500">{t("wallet.noTransactions")}</p>
           )}

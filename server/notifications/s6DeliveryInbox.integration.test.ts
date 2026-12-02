@@ -41,6 +41,7 @@ import { createQualifiedSqlAudienceReader } from "./sqlAudienceReader";
 import { runInAppDeliveryTick, DEFAULT_DELIVERY_LIMITS, type DeliveryLimits } from "./deliveryPolicy";
 import { createNotificationDeliveryRunner, readNotificationRuntimeFlags } from "./runtimeGate";
 import { createInboxDataStore } from "./inboxDataStore";
+import { listOwnedChapterPurchases, readOwnedChapterReceipts, readOwnedChapterWalletReceipts, readOwnedOrderReceipts } from "../services/purchaseHistory";
 import { recordNovelFirstPublicationIfEnabled } from "./novelPublicationProducer";
 import { recordEpisodeFirstPublicationIfEnabled } from "./episodePublicationProducer";
 import { getTestDb } from "../test-helpers/testDb";
@@ -306,6 +307,21 @@ describe("S6 delivery: direct outcomes land in exactly one inbox (D1-D5)", () =>
     expect(tick.created).toBe(1);
     const view = await inbox().listOwnInbox({ actorUserId: buyer.id, category: "all", unreadOnly: false, beforeSequence: null, limit: 20 });
     expect(view.map((v) => v.title)).toContain("ซื้อตอนสำเร็จ");
+    const receipt = view.find(v => v.title === "ซื้อตอนสำเร็จ")!;
+    expect(receipt.summary).toContain(novel.title);
+    expect(receipt.summary).toContain(episode.episodeNumber);
+    expect(receipt.summary).toContain("฿100.00");
+    expect(receipt.purchaseAction).toEqual({kind:"chapter",id:purchase.episodePurchaseId});
+    const page = await listOwnedChapterPurchases(t, buyer.id, {limit:1});
+    expect(page.items).toHaveLength(1);
+    expect(page.items[0]).toMatchObject({id:purchase.episodePurchaseId, novelId:novel.id, episodeId:episode.id, novelTitle:novel.title, pricePaid:"100.00"});
+    const walletRows = await t.select().from(walletTransactions).where(eq(walletTransactions.userId,buyer.id));
+    const debit = walletRows.find(row => row.referenceType === "episode_purchase")!;
+    expect((await readOwnedChapterWalletReceipts(t,buyer.id,[debit.id])).get(debit.id)).toMatchObject({id:purchase.episodePurchaseId});
+    const other = trackUser(await createTestUser());
+    expect((await listOwnedChapterPurchases(t,other.id,{limit:1,purchaseId:purchase.episodePurchaseId!})).items).toEqual([]);
+    expect((await readOwnedChapterReceipts(t,other.id,[purchase.episodePurchaseId!])).size).toBe(0);
+    expect((await readOwnedChapterWalletReceipts(t,other.id,[debit.id])).size).toBe(0);
   });
 
   it("D2c: an order completion event reaches only the order owner", async () => {
@@ -329,6 +345,12 @@ describe("S6 delivery: direct outcomes land in exactly one inbox (D1-D5)", () =>
     expect(tick.created).toBe(1);
     const view = await inbox().listOwnInbox({ actorUserId: buyer.id, category: "all", unreadOnly: false, beforeSequence: null, limit: 20 });
     expect(view.map((v) => v.title)).toContain("คำสั่งซื้อสำเร็จ");
+    const receipt = view.find(v => v.title === "คำสั่งซื้อสำเร็จ")!;
+    expect(receipt.purchaseAction).toEqual({kind:"order",id:order.id});
+    expect(receipt.summary).toContain(order.orderNumber);
+    expect(receipt.summary).toContain("฿100.00");
+    const other = trackUser(await createTestUser());
+    expect((await readOwnedOrderReceipts(requireTestDb(),other.id,[order.id])).size).toBe(0);
   });
 
   it("D3: a deleted account never receives a recipient (reader filters the row)", async () => {

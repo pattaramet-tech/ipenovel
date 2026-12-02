@@ -5,6 +5,7 @@ import Home from "@/pages/Home";
 import NovelsPage from "@/pages/NovelsPage";
 import CartPage from "@/pages/CartPage";
 import OrdersPage from "./pages/OrdersPage";
+import ChapterPurchasePage from "./pages/ChapterPurchasePage";
 import OrderDetailPage from "./pages/OrderDetailPage";
 import MyNovelsPage from "@/pages/MyNovelsPage";
 import MyLibraryPage from "@/pages/MyLibraryPage";
@@ -86,6 +87,8 @@ function Router() {
         <Route path={"/read/:episodeId"} component={ReaderPage} />
         <Route path={"/cart"} component={CartPage} />
         <Route path={"/orders"} component={OrdersPage} />
+        <Route path={"/orders/chapters"} component={ChapterPurchasePage} />
+        <Route path={"/orders/chapters/:purchaseId"} component={ChapterPurchasePage} />
         <Route path={"/orders/:id"} component={OrderDetailPage} />
         <Route path={"/my-novels"} component={MyNovelsPage} />
         <Route path={"/my-library"} component={MyLibraryPage} />
