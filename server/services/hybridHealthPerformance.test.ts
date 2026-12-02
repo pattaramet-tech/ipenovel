@@ -65,6 +65,19 @@ describe("Overview - no concurrent DB-heavy queries (TiDB errno=8176 regression 
     expect(tracker.calls).toBe(3); // candidateIds, candidateCount, aggregates - each exactly once
   });
 
+  it("lookahead skips global count and aggregates only displayed ids", async () => {
+    queriesMock.queryHybridHealthCandidateNovelIds.mockResolvedValue([{ novelId: 1 }, { novelId: 2 }, { novelId: 3 }]);
+    const result = await getHybridHealthOverview({ pageSize: 2, lookahead: true });
+    expect(queriesMock.queryHybridHealthCandidateNovelCount).not.toHaveBeenCalled();
+    expect(queriesMock.queryHybridHealthAggregatesForNovelIds).toHaveBeenCalledWith([1, 2]);
+    expect(result).toMatchObject({ totalIsExact: false, hasNextPage: true });
+  });
+  it("lookahead ends on a short page", async () => {
+    const result = await getHybridHealthOverview({ pageSize: 3, lookahead: true });
+    expect(result.hasNextPage).toBe(false);
+    expect(queriesMock.queryHybridHealthCandidateNovelCount).not.toHaveBeenCalled();
+  });
+
   it("still only reaches peak concurrency 1 across 5 concurrent Overview requests (no shared Promise.all fan-out)", async () => {
     await Promise.all([
       getHybridHealthOverview(),

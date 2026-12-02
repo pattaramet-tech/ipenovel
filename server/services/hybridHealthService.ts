@@ -275,6 +275,8 @@ function coveragePercent(plaintextCount: number, totalEpisodes: number): number 
 export interface HybridHealthOverviewInput {
   page?: number;
   pageSize?: number;
+  /** Fetch one extra candidate instead of counting every matching novel. */
+  lookahead?: boolean;
   search?: string;
   status?: HealthStatusFilter;
   publicationStatus?: PublicationStatusFilter;
@@ -305,10 +307,13 @@ export interface NovelHealthOverviewRow {
 
 export interface HybridHealthOverviewResponse {
   novels: NovelHealthOverviewRow[];
+  /** A page-local estimate, not an exact total, when totalIsExact is false. */
   total: number;
   page: number;
   pageSize: number;
   totalPages: number;
+  totalIsExact?: false;
+  hasNextPage?: boolean;
 }
 
 /**
@@ -328,6 +333,7 @@ export async function getHybridHealthOverview(input: HybridHealthOverviewInput =
   const params: HybridHealthOverviewQueryParams = {
     page,
     pageSize,
+    ...(input.lookahead ? { lookahead: true } : {}),
     search: input.search,
     status: input.status ?? "missing_plaintext",
     publicationStatus: input.publicationStatus ?? "all",
@@ -337,8 +343,12 @@ export async function getHybridHealthOverview(input: HybridHealthOverviewInput =
     sortOrder: input.sortOrder ?? "desc",
   };
 
-  const candidateIds = await queryHybridHealthCandidateNovelIds(params);
-  const total = await queryHybridHealthCandidateNovelCount(params);
+  const candidates = await queryHybridHealthCandidateNovelIds(params);
+  const hasNextPage = candidates.length > pageSize;
+  const candidateIds = candidates.slice(0, pageSize);
+  const total = input.lookahead
+    ? (page - 1) * pageSize + candidates.length
+    : await queryHybridHealthCandidateNovelCount(params);
   const aggregates =
     candidateIds.length > 0 ? await queryHybridHealthAggregatesForNovelIds(candidateIds.map((c) => c.novelId)) : [];
 
@@ -351,6 +361,7 @@ export async function getHybridHealthOverview(input: HybridHealthOverviewInput =
     page,
     pageSize,
     totalPages: Math.max(1, Math.ceil(total / pageSize)),
+    ...(input.lookahead ? { totalIsExact: false as const, hasNextPage } : {}),
   };
 }
 
