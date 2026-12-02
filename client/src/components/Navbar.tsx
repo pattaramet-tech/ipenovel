@@ -11,6 +11,7 @@ import { trpc } from "@/lib/trpc";
 import {
   ACCOUNT_RECOVERY_NAV_HREF,
   shouldHideGlobalNavbar,
+  isNotificationLayerEventTarget,
   shouldShowAccountRecoveryNavItem,
   shouldThemePublicNavbar,
 } from "./navbarVisibility";
@@ -155,7 +156,7 @@ export default function Navbar() {
   useEffect(() => {
     if (!moreOpen && !accountOpen && !mobileMenuOpen && !themeMenuOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.defaultPrevented || isNotificationLayerEventTarget(event.target)) return;
       if (themeMenuOpen) {
         setThemeMenuOpen(false);
         const trigger = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-ipe-theme-toggle]")).find(
@@ -178,7 +179,10 @@ export default function Navbar() {
     };
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target instanceof Element ? event.target : null;
-      if (!target) return;
+      // Notification dialogs are portaled under document.body. Their
+      // internal pointer presses belong to the modal, not the navbar's
+      // outside-dismiss handler (which would unmount the mobile bell).
+      if (!target || isNotificationLayerEventTarget(target)) return;
       if (themeMenuOpen &&
           !themeDesktopRef.current?.contains(target) &&
           !themeMobileRef.current?.contains(target)) {
