@@ -23,6 +23,9 @@ const scanRows = [
   {
     packageEpisodeId: 100,
     novelId: 5,
+    novelTitle: "เรื่องทดสอบ",
+    createdAt: "2026-11-30T17:00:00.000Z",
+    updatedAt: "2026-12-01T01:00:00.000Z",
     episodeNumber: "1 - 3",
     title: "แพ็กพร้อมแยก (Draft)",
     status: "splittable",
@@ -35,6 +38,9 @@ const scanRows = [
   {
     packageEpisodeId: 101,
     novelId: 5,
+    novelTitle: "เรื่องทดสอบ",
+    createdAt: "2026-11-30T17:00:00.000Z",
+    updatedAt: "2026-12-01T01:00:00.000Z",
     episodeNumber: "5 - 7",
     title: "แพ็กที่แยกไปแล้ว",
     status: "already_split",
@@ -74,7 +80,8 @@ async function mockAllApi(page: Page, captured: Captured, opts: { publishApplyRe
       } else if (proc === "admin.novels.list") {
         data = [];
       } else if (proc === "admin.episodes.packageSplitScanPage") {
-        data = { rows: scanRows, nextCursor: null, hasMore: false, inspected: scanRows.length };
+        const rows = scanRows.filter(row => input.status === "all" || (input.status === "pending" ? row.status !== "already_split" : row.status === input.status));
+        data = { rows, nextCursor: null, hasMore: false, inspected: scanRows.length };
       } else if (proc === "admin.episodes.packageSplitBatchPreview") {
         captured.batchPreview.push(input);
         data = {
@@ -174,6 +181,7 @@ test.describe("IPE-139-R02 bulk publish UI wiring", () => {
     await mockAllApi(page, captured);
     await arriveAtPage(page);
 
+    await page.locator("#package-migration-status").selectOption("already_split");
     const publishButton = page.getByRole("button", { name: "เผยแพร่บททั้งหมด" });
     await expect(publishButton).toBeVisible();
     await publishButton.click();
@@ -200,6 +208,7 @@ test.describe("IPE-139-R02 bulk publish UI wiring", () => {
     await mockAllApi(page, captured);
     await arriveAtPage(page);
 
+    await page.locator("#package-migration-status").selectOption("already_split");
     const publishButton = page.getByRole("button", { name: "เผยแพร่บททั้งหมด" });
     await publishButton.click();
 

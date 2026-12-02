@@ -8,14 +8,16 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { trpc } from "@/lib/trpc";
+import { bangkokPackageScanDay, isPackageScanDay } from "@shared/packageSplitScanDates";
 
 const CONFIRM_TEXT = "MIGRATE_PACKAGES";
 const PUBLISH_CONFIRM_TEXT = "PUBLISH_PACKAGE_CHAPTERS";
 const PRICE_RE = /^\d{1,8}(?:\.\d{1,2})?$/;
-type StatusFilter = "all" | "splittable" | "already_split" | "needs_attention" | "conflict" | "source_required" | "no_content";
+type StatusFilter = "all" | "pending" | "splittable" | "already_split" | "needs_attention" | "conflict" | "source_required" | "no_content";
 
 const STATUS_LABEL: Record<StatusFilter, string> = {
   all: "ทุกสถานะ",
+  pending: "ยังแยกไม่เสร็จ (รวมรายการที่ต้องแก้ไข)",
   splittable: "พร้อมแยก",
   already_split: "แยกแล้ว",
   needs_attention: "ต้องแก้ไข",
@@ -29,7 +31,10 @@ export default function AdminPackageSplitMigrationPage() {
   const [novelText, setNovelText] = useState("");
   const [novelSearch, setNovelSearch] = useState("");
   const [selectedNovelName, setSelectedNovelName] = useState("");
-  const [status, setStatus] = useState<StatusFilter>("all");
+  const [status, setStatus] = useState<StatusFilter>("pending");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const [dateField, setDateField] = useState<"created" | "updated">("updated");
   const [attentionOnly, setAttentionOnly] = useState(false);
   const [cursor, setCursor] = useState<number | null>(null);
   const [previousCursors, setPreviousCursors] = useState<Array<number | null>>([]);
@@ -62,9 +67,12 @@ export default function AdminPackageSplitMigrationPage() {
     { q: novelSearch.trim(), limit: 10 },
     { enabled: novelSearch.trim().length >= 2, refetchOnWindowFocus: false }
   );
+  const dateFilterValid = (!dateFrom || isPackageScanDay(dateFrom)) &&
+    (!dateTo || isPackageScanDay(dateTo)) && (!dateFrom || !dateTo || dateFrom <= dateTo);
   const scanQuery = trpc.admin.episodes.packageSplitScanPage.useQuery(
-    { novelId, cursor: cursor ?? undefined, limit: 20, status, attentionOnly },
-    { enabled: novelFilterValid, refetchOnWindowFocus: false }
+    { novelId, cursor: cursor ?? undefined, limit: 20, status, attentionOnly,
+      dateField, dateFrom: dateFrom || undefined, dateTo: dateTo || undefined },
+    { enabled: novelFilterValid && dateFilterValid, refetchOnWindowFocus: false }
   );
   const previewMutation = trpc.admin.episodes.packageSplitBatchPreview.useMutation();
   const applyMutation = trpc.admin.episodes.packageSplitBatchApply.useMutation();
@@ -132,6 +140,12 @@ export default function AdminPackageSplitMigrationPage() {
     setSelectedIds([]);
     setPreviewState(null);
     setConfirmText("");
+  }
+
+  function selectDateRange(from: string, to: string) {
+    setDateFrom(from);
+    setDateTo(to);
+    clearPageState();
   }
 
   function toggleSelect(id: number, enabled: boolean) {
@@ -231,18 +245,46 @@ export default function AdminPackageSplitMigrationPage() {
               <Label htmlFor="package-migration-attention">เฉพาะรายการที่ต้องตรวจแก้</Label>
             </div>
           </div>
+          <div className="space-y-3 rounded-md border p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Label>ช่วงวันที่ของแพ็ก (เวลาไทย)</Label>
+              <Button type="button" variant="outline" size="sm" disabled={isBusy} onClick={() => { const day = bangkokPackageScanDay(); selectDateRange(day, day); }}>วันนี้</Button>
+              <Button type="button" variant="outline" size="sm" disabled={isBusy} onClick={() => { const day = bangkokPackageScanDay(1); selectDateRange(day, day); }}>เมื่อวาน</Button>
+              <Button type="button" variant="outline" size="sm" disabled={isBusy} onClick={() => { const now = new Date(); selectDateRange(bangkokPackageScanDay(6, now), bangkokPackageScanDay(0, now)); }}>7 วันล่าสุด</Button>
+              <Button type="button" variant="outline" size="sm" disabled={isBusy} onClick={() => selectDateRange("", "")}>ทุกวันที่</Button>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div>
+                <Label htmlFor="package-migration-date-field">กรองตาม</Label>
+                <select id="package-migration-date-field" className="w-full rounded border p-2 bg-background" value={dateField} disabled={isBusy} onChange={(e) => { setDateField(e.target.value as "created" | "updated"); clearPageState(); }}>
+                  <option value="updated">วันที่อัปเดตแพ็ก</option>
+                  <option value="created">วันที่เพิ่มแพ็ก</option>
+                </select>
+              </div>
+              <div>
+                <Label htmlFor="package-migration-date-from">ตั้งแต่วันที่</Label>
+                <Input id="package-migration-date-from" type="date" value={dateFrom} disabled={isBusy} onChange={(e) => selectDateRange(e.target.value, dateTo)} />
+              </div>
+              <div>
+                <Label htmlFor="package-migration-date-to">ถึงวันที่ (รวมวันสุดท้าย)</Label>
+                <Input id="package-migration-date-to" type="date" value={dateTo} disabled={isBusy} onChange={(e) => selectDateRange(dateFrom, e.target.value)} />
+              </div>
+            </div>
+            {!dateFilterValid && <p role="alert" className="text-xs text-red-600">กรุณาระบุช่วงวันที่ให้ถูกต้อง</p>}
+            <p className="text-xs text-muted-foreground">นับวันที่ของแพ็กแต่ละรายการ ไม่ใช่วันที่แก้ไขข้อมูลนิยาย</p>
+          </div>
           <div className="text-sm text-muted-foreground">
             สแกนผ่าน Cursor ทีละไม่เกิน 200 Candidate; แสดงสูงสุด 20 รายการต่อหน้า
             {scanQuery.data ? " · ตรวจ " + scanQuery.data.inspected + " แถวในรอบนี้" : ""}
           </div>
-          {scanQuery.isLoading ? <p>กำลังสแกน...</p> : scanQuery.isError ? (
+          {!novelFilterValid || !dateFilterValid ? <p className="text-sm">กรุณาแก้ไขตัวกรองก่อนสแกน</p> : scanQuery.isLoading ? <p>กำลังสแกน...</p> : scanQuery.isError ? (
             <p className="text-red-600">สแกนไม่สำเร็จ: {scanQuery.error.message}</p>
-          ) : rows.length === 0 ? <p className="text-sm">ไม่พบรายการในหน้านี้ (อาจมีรายการในหน้าถัดไป)</p> : (
+          ) : rows.length === 0 ? <p className="text-sm">{scanQuery.data?.hasMore ? "ไม่พบรายการในหน้านี้ ยังมีรายการให้สแกนต่อ" : "ไม่พบแพ็กที่ตรงกับตัวกรองในหน้านี้"}</p> : (
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead><tr className="border-b text-left">
-                  <th className="p-2">เลือก</th><th className="p-2">Novel ID</th><th className="p-2">แพ็ก</th>
-                  <th className="p-2">ชื่อแพ็ก</th><th className="p-2">สถานะ</th><th className="p-2">บทใหม่</th><th className="p-2">ปัญหา</th><th className="p-2">การกระทำ</th>
+                  <th className="p-2">เลือก</th><th className="p-2">นิยาย</th><th className="p-2">แพ็ก</th>
+                  <th className="p-2">ชื่อแพ็ก</th><th className="p-2">{dateField === "created" ? "วันที่เพิ่ม" : "วันที่อัปเดต"}</th><th className="p-2">สถานะ</th><th className="p-2">บทใหม่</th><th className="p-2">ปัญหา</th><th className="p-2">การกระทำ</th>
                 </tr></thead>
                 <tbody>{rows.map((row) => (
                   <tr key={row.packageEpisodeId} className="border-b">
@@ -252,8 +294,9 @@ export default function AdminPackageSplitMigrationPage() {
                         disabled={row.status !== "splittable" || isBusy || (!selectedIds.includes(row.packageEpisodeId) && selectedIds.length >= selectionLimit)}
                         onChange={(e) => toggleSelect(row.packageEpisodeId, e.target.checked)} />
                     </td>
-                    <td className="p-2">{row.novelId}</td><td className="p-2">{row.episodeNumber}</td>
+                    <td className="p-2">{row.novelTitle}<div className="text-xs text-muted-foreground">#{row.novelId}</div></td><td className="p-2">{row.episodeNumber}</td>
                     <td className="p-2">{row.title}</td>
+                    <td className="p-2 whitespace-nowrap">{new Intl.DateTimeFormat("th-TH", { timeZone: "Asia/Bangkok", dateStyle: "short", timeStyle: "short" }).format(new Date(dateField === "created" ? row.createdAt : row.updatedAt))}</td>
                     <td className="p-2">{STATUS_LABEL[row.status]}</td>
                     <td className="p-2">{row.createCount}</td>
                     <td className="p-2 text-red-600">{row.issueCodes.join(", ") || "-"}</td>
@@ -282,7 +325,7 @@ export default function AdminPackageSplitMigrationPage() {
                   setCursor(scanQuery.data.nextCursor);
                 }
               }}>ถัดไป</Button>
-            <Button variant="outline" onClick={() => scanQuery.refetch()} disabled={isBusy || !novelFilterValid}>สแกนซ้ำ</Button>
+            <Button variant="outline" onClick={() => scanQuery.refetch()} disabled={isBusy || !novelFilterValid || !dateFilterValid}>สแกนซ้ำ</Button>
           </div>
         </Card>
 

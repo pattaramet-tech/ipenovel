@@ -10,6 +10,7 @@ import {
 import { ENV, evaluateGoogleConnectionCutoff } from "./_core/env";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
+import { isPackageScanDay } from "../shared/packageSplitScanDates";
 import * as db from "./db";
 import type { Novel } from "../drizzle/schema";
 import { resolvePublishedEpisodeDisplayUpdatedAt } from "./novelDisplayTimestamp";
@@ -2536,9 +2537,12 @@ export const appRouter = router({
           novelId: z.number().int().positive().optional(),
           cursor: z.number().int().nonnegative().optional(),
           limit: z.number().int().min(1).max(50).default(20),
-          status: z.enum(["all", "splittable", "already_split", "needs_attention", "conflict", "source_required", "no_content"]).default("all"),
+          status: z.enum(["all", "pending", "splittable", "already_split", "needs_attention", "conflict", "source_required", "no_content"]).default("all"),
           attentionOnly: z.boolean().default(false),
-        }))
+          dateFrom: z.string().refine(isPackageScanDay, "Invalid date").optional(),
+          dateTo: z.string().refine(isPackageScanDay, "Invalid date").optional(),
+          dateField: z.enum(["created", "updated"]).default("updated"),
+        }).refine(({ dateFrom, dateTo }) => !dateFrom || !dateTo || dateFrom <= dateTo, { message: "Invalid date range", path: ["dateTo"] }))
         .query(({ input }) => packageChapterSplitService.scanLegacyPackagesPage(input)),
 
       packageSplitBatchPreview: adminProcedure
