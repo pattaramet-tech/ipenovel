@@ -1,10 +1,12 @@
-import { and, asc, eq, gt, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, lt, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { packageScanDateBounds } from "../../shared/packageSplitScanDates";
 import { getDb, lockUserRowForUpdate } from "../db";
 import { CatalogAccessError, withCatalogEpisodeWrite } from "../authz/catalogAccess";
 import {
   adminGiftEntitlements,
   episodePurchases,
   episodes,
+  novels,
   packageChapterMappings,
   purchases,
 } from "../../drizzle/schema";
@@ -154,6 +156,9 @@ export interface ScanRow {
   novelId: number;
   episodeNumber: string;
   title: string;
+  novelTitle: string;
+  createdAt: Date;
+  updatedAt: Date;
   status: ScanStatus;
   chapterCount: number;
   createCount: number;
@@ -1061,12 +1066,15 @@ export async function previewPackageSplitInTx(
  * Classify ONE legacy package using the same rules as the single-package
  * admin workflow. No writes or guessed chapters.
  */
-async function inspectLegacyPackage(handle: DbHandle, pkg: any, index?: EpisodeClassificationIndex): Promise<ScanRow> {
+async function inspectLegacyPackage(handle: DbHandle, pkg: any, index?: EpisodeClassificationIndex, novelTitle = `#${pkg.novelId}`): Promise<ScanRow> {
   const base = {
     packageEpisodeId: pkg.id as number,
     novelId: pkg.novelId as number,
     episodeNumber: String(pkg.episodeNumber),
     title: String(pkg.title),
+    novelTitle,
+    createdAt: pkg.createdAt,
+    updatedAt: pkg.updatedAt,
   };
   if (!String(pkg.content ?? "").trim()) {
     const sourceRequired = Boolean(String(pkg.fileUrl ?? "").trim());
@@ -1118,7 +1126,7 @@ async function inspectLegacyPackage(handle: DbHandle, pkg: any, index?: EpisodeC
 }
 
 export const MIGRATION_SCAN_MAX_INSPECTED = 200;
-export type LegacyScanStatusFilter = ScanStatus | "all";
+export type LegacyScanStatusFilter = ScanStatus | "all" | "pending";
 export interface LegacyScanPage {
   rows: ScanRow[];
   nextCursor: number | null;
@@ -1139,7 +1147,12 @@ export async function scanLegacyPackagesPage(input: {
   limit?: number;
   status?: LegacyScanStatusFilter;
   attentionOnly?: boolean;
+  dateFrom?: string;
+  dateTo?: string;
+  dateField?: "created" | "updated";
 } = {}): Promise<LegacyScanPage> {
+  const { start, endExclusive } = packageScanDateBounds(input.dateFrom, input.dateTo);
+  const dateColumn = input.dateField === "created" ? episodes.createdAt : episodes.updatedAt;
   const handle = await requireHandle();
   const limit = Math.min(Math.max(input.limit ?? 20, 1), 200);
   const out: ScanRow[] = [];
@@ -1161,6 +1174,8 @@ export async function scanLegacyPackagesPage(input: {
       or(eq(episodes.saleMode, "package"), isNull(episodes.saleMode))!,
     ];
     if (input.novelId) conditions.push(eq(episodes.novelId, input.novelId));
+    if (start) conditions.push(gte(dateColumn, start));
+    if (endExclusive) conditions.push(lt(dateColumn, endExclusive));
     const candidates: any[] = await handle
       // Only small metadata is fetched for each window. The large MEDIUMTEXT
       // body is loaded one package at a time AFTER range classification.
@@ -1170,8 +1185,10 @@ export async function scanLegacyPackagesPage(input: {
         episodeNumber: episodes.episodeNumber,
         saleMode: episodes.saleMode,
         fileUrl: episodes.fileUrl,
+        novelTitle: novels.title,
       })
       .from(episodes)
+      .leftJoin(novels, eq(episodes.novelId, novels.id))
       .where(and(...conditions))
       .orderBy(asc(episodes.id))
       .limit(take);
@@ -1193,11 +1210,15 @@ export async function scanLegacyPackagesPage(input: {
         index = await loadEpisodeClassificationIndex(handle, candidate.novelId, []);
         indexByNovel.set(candidate.novelId, index);
       }
-      const row = await inspectLegacyPackage(handle, pkg, index);
+      // Recheck the loaded row in case the package changed between reads.
+      const packageDate = input.dateField === "created" ? pkg.createdAt : pkg.updatedAt;
+      if ((start && packageDate < start) || (endExclusive && packageDate >= endExclusive)) continue;
+      const row = await inspectLegacyPackage(handle, pkg, index, candidate.novelTitle ?? `#${candidate.novelId}`);
       if (input.attentionOnly && !["needs_attention", "conflict", "no_content", "source_required"].includes(row.status)) {
         continue;
       }
-      if (input.status && input.status !== "all" && row.status !== input.status) continue;
+      if (input.status === "pending" && row.status === "already_split") continue;
+      if (input.status && input.status !== "all" && input.status !== "pending" && row.status !== input.status) continue;
       out.push(row);
       if (out.length >= limit) {
         consumedAll = false;

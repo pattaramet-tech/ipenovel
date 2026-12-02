@@ -18,6 +18,9 @@ const packages = [
   {
     packageEpisodeId: 77,
     novelId: 5,
+    novelTitle: "เรื่องทดสอบ",
+    createdAt: "2026-11-30T17:00:00.000Z",
+    updatedAt: "2026-12-01T01:00:00.000Z",
     episodeNumber: "1 - 2",
     title: "แพ็ก R4 พร้อมแยก",
     status: "splittable",
@@ -30,6 +33,9 @@ const packages = [
   {
     packageEpisodeId: 78,
     novelId: 5,
+    novelTitle: "เรื่องทดสอบ",
+    createdAt: "2026-11-30T17:00:00.000Z",
+    updatedAt: "2026-12-01T01:00:00.000Z",
     episodeNumber: "3 - 4",
     title: "แพ็ก R4 จากไฟล์",
     status: "source_required",
@@ -42,6 +48,9 @@ const packages = [
   {
     packageEpisodeId: 79,
     novelId: 5,
+    novelTitle: "เรื่องทดสอบ",
+    createdAt: "2026-11-30T17:00:00.000Z",
+    updatedAt: "2026-12-01T01:00:00.000Z",
     episodeNumber: "5 - 6",
     title: "แพ็ก R4 หน้าถัดไป",
     status: "splittable",
@@ -53,7 +62,7 @@ const packages = [
   },
 ];
 
-async function mockAllApi(page: Page, applyInputs: unknown[]) {
+async function mockAllApi(page: Page, applyInputs: unknown[], scanInputs: any[] = []) {
   await page.route("**/api/trpc/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -83,6 +92,7 @@ async function mockAllApi(page: Page, applyInputs: unknown[]) {
       } else if (proc === "admin.novels.list") {
         data = [{ id: 5, title: "เรื่องทดสอบ R4" }];
       } else if (proc === "admin.episodes.packageSplitScanPage") {
+        scanInputs.push(input);
         const cursor = Number(input.cursor ?? 0);
         data = cursor < 78
           ? { rows: packages.slice(0, 2), inspected: 2, nextCursor: 78, hasMore: true }
@@ -152,7 +162,34 @@ test.describe("@local-fixture R4 Package Split Migration (mocked API/browser smo
       pricing: { chapterPrice: "5.00" },
       confirmation: "MIGRATE_PACKAGES",
     });
-    expect(JSON.stringify(applyInputs[0])).not.toContain("publish");
+    expect(applyInputs[0]).toMatchObject({ publish: false });
+  });
+
+  test("date filters send Bangkok calendar days, reset cursor and clear selection", async ({ page }) => {
+    const scanInputs: any[] = [];
+    await mockAllApi(page, [], scanInputs);
+    await page.goto("/admin/package-split-migration");
+    await expect(page.getByRole("checkbox", { name: "เลือกแพ็ก 77" })).toBeVisible();
+    await expect(page.locator("#package-migration-status")).toHaveValue("pending");
+    await page.getByRole("checkbox", { name: "เลือกแพ็ก 77" }).check();
+    await page.getByRole("button", { name: "ถัดไป" }).click();
+    await expect(page.getByText("แพ็ก R4 หน้าถัดไป")).toBeVisible();
+    await page.locator("#package-migration-date-from").fill("2026-12-01");
+    await page.locator("#package-migration-date-to").fill("2026-12-03");
+    await expect.poll(() => scanInputs.at(-1)).toMatchObject({
+      dateFrom: "2026-12-01", dateTo: "2026-12-03", dateField: "updated", status: "pending",
+    });
+    expect(scanInputs.at(-1)?.cursor ?? null).toBeNull();
+    await expect(page.getByRole("checkbox", { name: "เลือกแพ็ก 77" })).not.toBeChecked();
+    await expect(page.getByRole("button", { name: "ก่อนหน้า" })).toBeDisabled();
+    await page.locator("#package-migration-date-field").selectOption("created");
+    await expect.poll(() => scanInputs.at(-1)?.dateField).toBe("created");
+    await page.locator("#package-migration-date-to").fill("2026-11-30");
+    await expect(page.getByRole("alert")).toHaveText("กรุณาระบุช่วงวันที่ให้ถูกต้อง");
+    await expect(page.getByRole("button", { name: "สแกนซ้ำ" })).toBeDisabled();
+    await page.getByRole("button", { name: "ทุกวันที่" }).click();
+    await expect(page.locator("#package-migration-date-from")).toHaveValue("");
+    await expect(page.locator("#package-migration-date-to")).toHaveValue("");
   });
 
   test("novel title search, cursor navigation and status labels render on mobile", async ({ page }) => {

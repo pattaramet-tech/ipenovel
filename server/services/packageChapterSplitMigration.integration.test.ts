@@ -77,6 +77,56 @@ async function allEpisodes(novelId: number) {
 }
 
 describe("R4 legacy package migration: bounded global scan and safe batch", () => {
+  it("filters Bangkok package dates before bounded scan, composes with pending and preserves cursor", async () => {
+    const novelId = await createNovel();
+    const ids = [
+      await createPackage(novelId, 1, 2),
+      await createPackage(novelId, 3, 4),
+      await createPackage(novelId, 5, 6, { empty: true }),
+      await createPackage(novelId, 7, 8),
+    ];
+    const times = [
+      "2026-11-30T16:59:59Z",
+      "2026-11-30T17:00:00Z",
+      "2026-12-01T16:59:59Z",
+      "2026-12-01T17:00:00Z",
+    ];
+    for (let i = 0; i < ids.length; i++) {
+      await testDb.update(episodes).set({
+        createdAt: new Date(times[i]),
+        updatedAt: new Date(times[i]),
+      }).where(eq(episodes.id, ids[i]));
+    }
+    const filter = { novelId, dateFrom: "2026-12-01", dateTo: "2026-12-01", status: "pending" as const };
+    const first = await client().admin.episodes.packageSplitScanPage({ ...filter, limit: 1 });
+    expect(first.rows.map(row => row.packageEpisodeId)).toEqual([ids[1]]);
+    expect(first.inspected).toBe(1);
+    expect(first.rows[0].novelTitle).toContain("R4 Migration Novel");
+    expect(first.rows[0].updatedAt.toISOString()).toBe("2026-11-30T17:00:00.000Z");
+    const second = await client().admin.episodes.packageSplitScanPage({ ...filter, cursor: first.nextCursor!, limit: 20 });
+    expect(second.rows.map(row => row.packageEpisodeId)).toEqual([ids[2]]);
+    expect(second.rows[0].status).toBe("no_content");
+    expect(second.hasMore).toBe(false);
+    await testDb.update(episodes).set({ updatedAt: new Date("2026-12-03T01:00:00Z") }).where(eq(episodes.id, ids[1]));
+    const created = await client().admin.episodes.packageSplitScanPage({ ...filter, dateField: "created" });
+    expect(created.rows.map(row => row.packageEpisodeId)).toEqual([ids[1], ids[2]]);
+    const updated = await client().admin.episodes.packageSplitScanPage({ ...filter, dateField: "updated" });
+    expect(updated.rows.map(row => row.packageEpisodeId)).toEqual([ids[2]]);
+    const preview = await client().admin.episodes.packageSplitBatchPreview({ packageEpisodeIds: [ids[1]], pricing: { chapterPrice: "5.00" } });
+    const item = preview.results[0];
+    expect(item.status).toBe("ready");
+    await client().admin.episodes.packageSplitBatchApply({
+      items: [{ packageEpisodeId: ids[1], planHash: item.planHash! }],
+      pricing: { chapterPrice: "5.00" }, confirmation: "MIGRATE_PACKAGES",
+    });
+    const pending = await client().admin.episodes.packageSplitScanPage({ ...filter, dateField: "created" });
+    expect(pending.rows.map(row => row.packageEpisodeId)).toEqual([ids[2]]);
+    const all = await client().admin.episodes.packageSplitScanPage({ ...filter, dateField: "created", status: "all" });
+    expect(all.rows.map(row => row.status)).toEqual(["already_split", "no_content"]);
+    await expect(client().admin.episodes.packageSplitScanPage({ ...filter, dateFrom: "2026-02-30" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(client().admin.episodes.packageSplitScanPage({ ...filter, dateFrom: "2026-12-02" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  });
+
   it("cursor moves by last inspected id without dropping unconsumed candidates", async () => {
     const novelId = await createNovel();
     const ids = [
