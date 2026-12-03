@@ -13,7 +13,7 @@ Before execution obtain these from the authorized staging/production inventory a
 - HYBRID_HEALTH_METADATA_ENABLED must not be 1 during all operator runs. Verify actual app flag is OFF independently, not just the operator's environment.
 - HH_STAGING_CONFIRM=APPLY_STAGING_METADATA only for explicitly approved install/backfill. Never embed this approval in a scheduled job, image or permanent app environment.
 
-The operator validates URL identity with the existing repo guard before connecting, then verifies live identity on the dedicated connection before SQL beyond identity probes. It refuses unsupported engines (MySQL 8.0 and MariaDB 11.4 are qualified families), incompatible columns/engine, indexes, unexpected shadow constraints, cascading episode writes, mismatched/missing initialized triggers and malformed checkpoints. Actual grants and durable trigger definer must be reviewed separately. No customer row content is printed.
+The operator validates URL identity with the existing repo guard before connecting, then verifies live identity on the dedicated connection before SQL beyond identity probes. It refuses unsupported engines (MySQL 8.0, MySQL 8.4 and MariaDB 11.4 are supported families; exact-engine CI must pass before live installation), incompatible columns/engine, indexes, unexpected shadow constraints, cascading episode writes, mismatched/missing initialized triggers and malformed checkpoints. Actual grants and durable trigger definer must be reviewed separately. No customer row content is printed.
 
 ## Commands (do not execute on live infrastructure without approval)
 

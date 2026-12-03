@@ -1,7 +1,7 @@
 import { describe,it,expect } from "vitest";
 import { databaseIdentityFingerprint } from "../../scripts/lib/databaseIdentity.mjs";
 import { normalizeTriggerSql } from "../../scripts/lib/hybridHealthMetadata.mjs";
-import { parseOperatorOptions } from "../../scripts/hybrid-health-metadata-operator-core";
+import { parseOperatorOptions, liveIdentity } from "../../scripts/hybrid-health-metadata-operator-core";
 
 const url="mysql://fixture:fixture@staging-db:3306/fixture";
 const production="mysql://fixture:fixture@production-db:3306/fixture";
@@ -46,5 +46,23 @@ describe("staging metadata operator",()=>{
     expect(normalizeTriggerSql("NEW.id <> ' '")).not.toBe(normalizeTriggerSql("NEW.id <> ''"));
     expect(normalizeTriggerSql("NEW.id <> 'A'")).not.toBe(normalizeTriggerSql("NEW.id <> 'a'"));
     expect(normalizeTriggerSql("a b")).not.toBe(normalizeTriggerSql("ab"));
+  });
+});
+
+describe("operator engine identity compatibility",()=>{
+  function fixture(version:string,uuid:string|null="fixture-uuid"){
+    return {query:async(sql:string)=>[sql.includes("@@server_uuid")?[{uuid}]:[{db:"ipenovel_test",host:"fixture",serverId:1,version}]]} as unknown as Parameters<typeof liveIdentity>[0];
+  }
+  it.each(["8.0.46","8.4.11"])("accepts MySQL %s with server UUID",async version=>{
+    expect(await liveIdentity(fixture(version))).toMatchObject({database:"ipenovel_test",engine:"MySQL"});
+  });
+  it("accepts MariaDB 11.4.10",async()=>{
+    expect(await liveIdentity(fixture("11.4.10-MariaDB"))).toMatchObject({engine:"MariaDB"});
+  });
+  it.each(["8.1.0","9.0.0","5.7.44","10.11.0-MariaDB"])("refuses unqualified version %s",async version=>{
+    await expect(liveIdentity(fixture(version))).rejects.toThrow("Unsupported staging engine");
+  });
+  it("still rejects missing MySQL UUID",async()=>{
+    await expect(liveIdentity(fixture("8.4.11",null))).rejects.toThrow("MySQL server UUID unavailable");
   });
 });

@@ -47,7 +47,7 @@ export async function liveIdentity(conn:Connection) {
   const [row]=await query(conn,"SELECT DATABASE() AS db, @@hostname AS host, @@server_id AS serverId, VERSION() AS version");
   if(!row?.db||!row.host||row.serverId==null||!row.version) throw new Error("Live database identity unavailable");
   const maria=String(row.version).includes("MariaDB");
-  if(maria?!String(row.version).startsWith("11.4."):!String(row.version).startsWith("8.0.")) throw new Error("Unsupported staging engine");
+  if(maria?!String(row.version).startsWith("11.4."):!/^8\.(0|4)\./.test(String(row.version))) throw new Error("Unsupported staging engine");
   const uuid=maria?null:(await query(conn,"SELECT @@server_uuid AS uuid"))[0]?.uuid;
   if(!maria&&!uuid) throw new Error("MySQL server UUID unavailable");
   const fingerprint=createHash("sha256").update(JSON.stringify([row.db,row.host,String(row.serverId),uuid])).digest("hex");
