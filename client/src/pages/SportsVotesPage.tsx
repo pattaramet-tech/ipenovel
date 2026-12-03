@@ -1,3 +1,9 @@
+import { SportsLogo } from "@/components/SportsLogo";
+import {
+  competitionKey, competitionLabel, displayBangkokTime, isVotingOpen,
+  predictionLabel, scheduleLabels, scheduleOrder, scheduleSections, scheduleState,
+  type ScheduleState, type SportsPrediction,
+} from "@/lib/sportsVotePresentation";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -20,7 +26,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 
-type TabType = "open" | "voted" | "pending" | "rewards";
+type TabType = "schedule" | "voted" | "rewards";
 
 const predictionLabelMap: Record<string, string> = {
   home_win: "sports.homeWin",
@@ -63,7 +69,20 @@ export default function SportsVotesPage() {
   const { isAuthenticated } = useAuth();
   const [, navigate] = useLocation();
   const { t } = useLanguage();
-  const [activeTab, setActiveTab] = useState<TabType>("open");
+  const [activeTab, setActiveTab] = useState<TabType>("schedule");
+  const [league, setLeague] = useState("all");
+  const [scheduleFilter, setScheduleFilter] = useState<ScheduleState | "all">("all");
+  const [pendingOnly, setPendingOnly] = useState(false);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    const refresh = () => setNow(Date.now());
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, []);
   const [confirmVoteData, setConfirmVoteData] = useState<{
     matchId: number;
     prediction: string;
@@ -74,8 +93,8 @@ export default function SportsVotesPage() {
 
   const utils = trpc.useUtils();
   const { data: points } = trpc.points.balance.useQuery(undefined, { enabled: isAuthenticated });
-  const { data: matches = [], isLoading } = trpc.sports.list.useQuery(undefined, { enabled: isAuthenticated });
-  const { data: rewards = [], isLoading: rewardsLoading } = trpc.sports.myRewards.useQuery(undefined, {
+  const { data: matches = [], isLoading, isError: matchesError, refetch: retryMatches } = trpc.sports.list.useQuery(undefined, { enabled: isAuthenticated });
+  const { data: rewards = [], isLoading: rewardsLoading, isError: rewardsError, refetch: retryRewards } = trpc.sports.myRewards.useQuery(undefined, {
     enabled: isAuthenticated,
   });
 
@@ -103,31 +122,26 @@ export default function SportsVotesPage() {
 
   const pointBalance = Number(points?.balance || 0);
 
-  // Filter matches by tab
-  const openMatches = matches.filter(
-    (m: any) => m.status === "open" && new Date(m.voteDeadlineAt).getTime() > Date.now() && !m.myVote
-  );
-  const votedMatches = matches.filter((m: any) => m.myVote);
-  const pendingMatches = votedMatches.filter((m: any) => m.myVote?.status === "pending");
-  const rewardMatches = rewards;
-
+  const visibleMatches = matches.filter(match => match.status !== "draft");
+  const votedMatches = visibleMatches.filter(match => match.myVote);
+  const pendingMatches = votedMatches.filter(match => match.myVote?.status === "pending");
+  const competitions = Array.from(new Map(visibleMatches.map(match => [competitionKey(match), match])).entries());
   const tabs: { id: TabType; label: string; count: number }[] = [
-    { id: "open", label: t("sports.tabs.openForVoting"), count: openMatches.length },
+    { id: "schedule", label: "โปรแกรมแข่ง", count: visibleMatches.length },
     { id: "voted", label: t("sports.tabs.myVotes"), count: votedMatches.length },
-    { id: "pending", label: t("sports.tabs.pending"), count: pendingMatches.length },
-    { id: "rewards", label: t("sports.tabs.myRewards"), count: rewardMatches.length },
+    { id: "rewards", label: t("sports.tabs.myRewards"), count: rewards.length },
   ];
-
-  const displayMatches =
-    activeTab === "open"
-      ? openMatches
-      : activeTab === "voted"
-        ? votedMatches
-        : activeTab === "pending"
-          ? pendingMatches
-          : [];
+  const sections = activeTab === "schedule" ? scheduleSections(visibleMatches, league, scheduleFilter, now)
+    : activeTab === "voted" && (pendingOnly ? pendingMatches : votedMatches).length
+      ? [{ state: null, matches: pendingOnly ? pendingMatches : votedMatches }]
+      : [];
+  const visibleError = activeTab === "rewards" ? rewardsError : matchesError;
 
   const handleVoteClick = (match: any, prediction: string) => {
+    if (!isVotingOpen(match, Date.now()) || match.myVote) {
+      toast.error(t("sports.closedForVoting"));
+      return;
+    }
     const cost = Number(match.voteCostPoints);
     if (pointBalance < cost) {
       toast.error(t("sports.insufficientPoints").replace("{cost}", cost.toString()));
@@ -169,9 +183,9 @@ export default function SportsVotesPage() {
 
   return (
     <div className="min-h-screen bg-slate-50 py-8">
-      <div className="container mx-auto px-4">
+      <div className="container mx-auto max-w-6xl px-4">
         {/* Header */}
-        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 mb-6">
+        <div className="mb-5 flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-5 md:flex-row md:items-center md:justify-between">
           <div>
             <h1 className="text-3xl font-bold flex items-center gap-2">
               <Trophy className="w-7 h-7 text-amber-600" /> {t("sports.title")}
@@ -183,8 +197,59 @@ export default function SportsVotesPage() {
           </Badge>
         </div>
 
+        {/* Tabs */}
+        <div className="mb-6 border-b">
+          <div className="flex gap-2 overflow-x-auto">
+            {tabs.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                aria-pressed={activeTab === tab.id}
+                onClick={() => setActiveTab(tab.id)}
+                className={`min-h-11 px-4 py-2 font-medium text-sm whitespace-nowrap border-b-2 transition ${
+                  activeTab === tab.id
+                    ? "border-blue-600 text-blue-600"
+                    : "border-transparent text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                {tab.label}
+                {tab.count > 0 && <span className="ml-2 text-xs bg-blue-100 text-blue-700 px-2 py-1 rounded-full">{tab.count}</span>}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {activeTab === "schedule" && (
+          <div className="mb-5 space-y-3">
+            <div role="group" aria-label="รายการแข่งขัน" className="flex gap-2 overflow-x-auto p-1">
+              <Button type="button" variant={league === "all" ? "default" : "outline"} aria-pressed={league === "all"}
+                className="min-h-11 shrink-0" onClick={() => setLeague("all")}>ทุกรายการ</Button>
+              {competitions.map(([key, match]) => (
+                <Button key={key} type="button" variant={league === key ? "default" : "outline"} aria-pressed={league === key}
+                  className="min-h-11 shrink-0 gap-2" onClick={() => setLeague(key)}>
+                  <SportsLogo src={match.competitionLogoImageUrl} label={competitionLabel(match)} code={match.competitionCode} className="size-6" />
+                  {competitionLabel(match)}
+                </Button>
+              ))}
+            </div>
+            <div role="group" aria-label="สถานะการแข่งขัน" className="flex gap-2 overflow-x-auto p-1">
+              {(["all", ...scheduleOrder] as const).map(state => (
+                <Button key={state} type="button" variant={scheduleFilter === state ? "secondary" : "ghost"} aria-pressed={scheduleFilter === state}
+                  className="min-h-11 shrink-0" onClick={() => setScheduleFilter(state)}>
+                  {state === "all" ? "ทุกสถานะ" : scheduleLabels[state]}
+                </Button>
+              ))}
+            </div>
+          </div>
+        )}
+        {activeTab === "voted" && (
+          <div role="group" aria-label="สถานะโหวตของฉัน" className="mb-4 flex gap-2">
+            <Button type="button" variant={!pendingOnly ? "secondary" : "ghost"} aria-pressed={!pendingOnly} onClick={() => setPendingOnly(false)}>ทั้งหมด</Button>
+            <Button type="button" variant={pendingOnly ? "secondary" : "ghost"} aria-pressed={pendingOnly} onClick={() => setPendingOnly(true)}>รอผล ({pendingMatches.length})</Button>
+          </div>
+        )}
         {/* Rewards Section */}
-        {rewards.length > 0 && (
+        {activeTab === "rewards" && rewards.length > 0 && (
           <div className="mb-8">
             <h2 className="text-2xl font-bold mb-4 flex items-center gap-2">
               <Gift className="w-6 h-6 text-pink-600" /> {t("sports.myRewards")}
@@ -223,7 +288,7 @@ export default function SportsVotesPage() {
                             <p className="text-xs text-slate-600">Winner reward</p>
                             <p className="text-2xl font-bold text-emerald-700">+{Number(reward.pointsAmount || 0).toFixed(2)} pts</p>
                           </div>
-                          <div className="text-xs text-slate-600 space-y-1">
+                              <div className="text-xs text-slate-600 space-y-1">
                             {reward.balanceAfterGrant != null && <p>Balance after grant: {Number(reward.balanceAfterGrant).toFixed(2)} pts</p>}
                             {reward.pointsTransactionId != null && <p>Transaction #{reward.pointsTransactionId}</p>}
                           </div>
@@ -277,48 +342,36 @@ export default function SportsVotesPage() {
           </div>
         )}
 
-        {/* Tabs */}
-        <div className="mb-6 border-b">
-          <div className="flex gap-2 overflow-x-auto">
-            {tabs.map((tab) => (
-              <button
-                key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
-                className={`px-4 py-2 font-medium text-sm whitespace-nowrap border-b-2 transition ${
-                  activeTab === tab.id
-                    ? "border-blue-600 text-blue-600"
-                    : "border-transparent text-slate-600 hover:text-slate-900"
-                }`}
-              >
-                {tab.label}
-                {tab.count > 0 && <span className="ml-2 text-xs bg-blue-100 text-blue-700 px-2 py-1 rounded-full">{tab.count}</span>}
-              </button>
-            ))}
-          </div>
-        </div>
-
         {/* Matches Grid */}
-        <h2 className="text-2xl font-bold mb-4 flex items-center gap-2">
-          <Trophy className="w-6 h-6" /> {t("sports.activeMatches")}
-        </h2>
-
-        {isLoading ? (
+        {visibleError ? (
+          <Card><CardContent className="flex flex-wrap items-center justify-between gap-3 pt-6">
+            <span role="alert">โหลดข้อมูลไม่สำเร็จ</span>
+            <Button type="button" variant="outline" onClick={() => void (activeTab === "rewards" ? retryRewards() : retryMatches())}>ลองใหม่</Button>
+          </CardContent></Card>
+        ) : (activeTab === "rewards" ? rewardsLoading : isLoading) ? (
           <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-4">
             {Array.from({ length: 6 }).map((_, i) => (
               <Skeleton key={i} className="h-64 rounded-xl" />
             ))}
           </div>
-        ) : (activeTab === "rewards" ? rewards.length === 0 : displayMatches.length === 0) ? (
+        ) : (activeTab === "rewards" ? rewards.length === 0 : sections.length === 0) ? (
           <Card>
             <CardContent className="pt-6 text-center text-slate-500">
-              {activeTab === "rewards" ? t("sports.noMatches") : t("sports.checkBack")}
+              <p>{activeTab === "rewards" ? "ยังไม่มีรางวัล" : activeTab === "voted" ? "ไม่พบรายการโหวต" : "ไม่พบแมตช์ในตัวกรองนี้"}</p>
+              {activeTab === "schedule" && (league !== "all" || scheduleFilter !== "all") && (
+                <Button type="button" variant="outline" className="mt-3" onClick={() => { setLeague("all"); setScheduleFilter("all"); }}>ล้างตัวกรอง</Button>
+              )}
             </CardContent>
           </Card>
         ) : (
-          <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {displayMatches.map((match: any) => {
+          <div className="space-y-6">
+            {sections.map(section => (
+              <section key={section.state || "votes"} className="space-y-3">
+                {section.state && <h2 className="text-xl font-bold">{scheduleLabels[section.state]}</h2>}
+                <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {section.matches.map(match => {
               const myVote = match.myVote;
-              const isOpen = match.status === "open" && new Date(match.voteDeadlineAt).getTime() > Date.now();
+              const isOpen = isVotingOpen(match, now);
               const cost = Number(match.voteCostPoints);
               const disabled = !isOpen || voteMutation.isPending;
               const insufficientPoints = pointBalance < cost;
@@ -334,33 +387,34 @@ export default function SportsVotesPage() {
                     <div className="flex items-start justify-between gap-2">
                       <div>
                         <CardTitle className="text-lg line-clamp-1">{match.title}</CardTitle>
-                        <p className="text-xs text-slate-500">{match.competitionName || match.leagueName || "Football"}</p>
+                        <p className="mt-1 flex items-center gap-2 text-sm text-slate-600">
+                          <SportsLogo src={match.competitionLogoImageUrl} label={competitionLabel(match)} code={match.competitionCode} className="size-6" />
+                          {competitionLabel(match)}
+                        </p>
                       </div>
-                      <Badge variant={match.status === "open" ? "default" : "secondary"}>{getSportStatusLabel(t, match.status)}</Badge>
+                      <Badge variant={isOpen ? "default" : "secondary"}>{isOpen ? "เปิดโหวต" : match.status === "open" ? "หมดเวลาโหวต" : getSportStatusLabel(t, match.status)}</Badge>
                     </div>
                   </CardHeader>
                   <CardContent className="space-y-4">
                     <div className="grid grid-cols-[1fr_auto_1fr] gap-2 items-center text-center">
                       <div>
-                        <img
-                          src={match.homeTeamImageUrl || match.coverImageUrl || "/placeholder.svg"}
-                          className="w-14 h-14 object-cover rounded-lg mx-auto bg-slate-100"
-                        />
-                        <p className="text-sm font-semibold mt-1 line-clamp-1">{match.homeTeamName}</p>
+                        <SportsLogo src={match.homeTeamImageUrl} label={match.homeTeamName} className="size-12 sm:size-14" />
+                        <p className="mt-1 break-words text-sm font-semibold">{match.homeTeamName}</p>
                       </div>
-                      <div className="font-bold text-slate-400">VS</div>
+                      <div className="font-bold text-slate-500">VS</div>
                       <div>
-                        <img
-                          src={match.awayTeamImageUrl || match.coverImageUrl || "/placeholder.svg"}
-                          className="w-14 h-14 object-cover rounded-lg mx-auto bg-slate-100"
-                        />
-                        <p className="text-sm font-semibold mt-1 line-clamp-1">{match.awayTeamName}</p>
+                        <SportsLogo src={match.awayTeamImageUrl} label={match.awayTeamName} className="size-12 sm:size-14" />
+                        <p className="mt-1 break-words text-sm font-semibold">{match.awayTeamName}</p>
                       </div>
                     </div>
 
-                    <div className="text-xs text-slate-600 space-y-1">
+                    <div className="space-y-1 text-sm text-slate-600">
+                      <p><b>เวลาแข่ง:</b> {displayBangkokTime(match.matchStartAt)} <span className="text-xs">เวลาไทย</span></p>
+                      {activeTab !== "schedule" && <p><b>สถานะแข่ง:</b> {scheduleLabels[scheduleState(match, now)]}</p>}
+                      {match.status === "settled" && (match.result === "home_win" || match.result === "away_win" || match.result === "draw") &&
+                        <p><b>ผล:</b> {predictionLabel(match, match.result)}</p>}
                       <div className="flex items-center gap-1">
-                        <Clock className="w-3 h-3" /> {t("sports.deadline")}: {getCountdownText(match.voteDeadlineAt)}
+                        <Clock className="w-3 h-3" /> {t("sports.deadline")}: {displayBangkokTime(match.voteDeadlineAt)} {isOpen && `· ${getCountdownText(match.voteDeadlineAt)}`}
                       </div>
                       <div className="flex items-center gap-1">
                         <Coins className="w-3 h-3" /> {t("sports.cost")}: {cost} {t("sports.pts")}
@@ -373,7 +427,7 @@ export default function SportsVotesPage() {
                     {myVote ? (
                       <div className="rounded-lg bg-slate-100 p-3 text-sm">
                         <p>
-                          {t("sports.yourPrediction")}: <b>{t(predictionLabelMap[myVote.prediction])}</b>
+                          {t("sports.yourPrediction")}: <b>{predictionLabel(match, myVote.prediction as SportsPrediction)}</b>
                         </p>
                         <p>
                           {t("sports.status")}: <b>{getSportStatusLabel(t, myVote.status)}</b>
@@ -400,16 +454,16 @@ export default function SportsVotesPage() {
                               size="sm"
                               disabled={disabled}
                               onClick={() => handleVoteClick(match, "home_win")}
-                              className="text-xs px-2 py-1 h-8 sm:h-9"
+                              className="h-auto min-h-11 whitespace-normal px-2 py-2 text-xs"
                             >
-                              {t("sports.homeWin")}
+                              {predictionLabel(match, "home_win")}
                             </Button>
                             <Button
                               size="sm"
                               variant="outline"
                               disabled={disabled}
                               onClick={() => handleVoteClick(match, "draw")}
-                              className="text-xs px-2 py-1 h-8 sm:h-9"
+                              className="h-auto min-h-11 whitespace-normal px-2 py-2 text-xs"
                             >
                               {t("sports.draw")}
                             </Button>
@@ -417,9 +471,9 @@ export default function SportsVotesPage() {
                               size="sm"
                               disabled={disabled}
                               onClick={() => handleVoteClick(match, "away_win")}
-                              className="text-xs px-2 py-1 h-8 sm:h-9"
+                              className="h-auto min-h-11 whitespace-normal px-2 py-2 text-xs"
                             >
-                              {t("sports.awayWin")}
+                              {predictionLabel(match, "away_win")}
                             </Button>
                           </div>
                         )}
@@ -429,6 +483,9 @@ export default function SportsVotesPage() {
                 </Card>
               );
             })}
+                </div>
+              </section>
+            ))}
           </div>
         )}
 

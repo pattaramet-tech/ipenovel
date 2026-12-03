@@ -6327,7 +6327,7 @@ export async function getPublicSportsMatches(userId?: number) {
   const matches = await db
     .select()
     .from(sportsMatches)
-    .where(eq(sportsMatches.isActive, true))
+    .where(and(eq(sportsMatches.isActive, true), ne(sportsMatches.status, "draft")))
     .orderBy(asc(sportsMatches.displayOrder), asc(sportsMatches.voteDeadlineAt));
   const enrichedMatches = await enrichSportsMatchesWithCatalog(matches, db);
 

@@ -128,6 +128,7 @@ describe("Sports Vote legacy display fallback", () => {
   it("keeps pre-catalog match names and images readable", () => {
     const view = buildSportsMatchCatalogView(legacyMatch);
     expect(view.competitionName).toBe("Legacy League");
+    expect(view.competitionLogoImageUrl).toBeNull();
     expect(view.homeTeamName).toBe("Legacy Home");
     expect(view.awayTeamName).toBe("Legacy Away");
     expect(view.homeTeamImageUrl).toBe("legacy-home.webp");
@@ -136,11 +137,12 @@ describe("Sports Vote legacy display fallback", () => {
   it("uses canonical catalog data when references exist", () => {
     const view = buildSportsMatchCatalogView(
       legacyMatch,
-      { code: "EPL", name: "Premier League", competitionType: "league" },
+      { code: "EPL", name: "Premier League", competitionType: "league", logoImageUrl: "epl.webp" },
       arsenal,
       liverpool
     );
     expect(view.competitionName).toBe("Premier League");
+    expect(view.competitionLogoImageUrl).toBe("epl.webp");
     expect(view.homeTeamName).toBe("Arsenal");
     expect(view.homeTeamImageUrl).toBe(arsenal.logoImageUrl);
     expect(view.awayTeamName).toBe("Liverpool");

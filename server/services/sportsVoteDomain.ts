@@ -135,7 +135,7 @@ export function validateSportsRewardConfig(input: SportsRewardConfigInput): Norm
 
 export function buildSportsMatchCatalogView(
   match: Record<string, any>,
-  competition?: { code?: string | null; name?: string | null; competitionType?: string | null },
+  competition?: { code?: string | null; name?: string | null; competitionType?: string | null; logoImageUrl?: string | null },
   homeTeam?: SportsTeamLookup,
   awayTeam?: SportsTeamLookup
 ): Record<string, any> {
@@ -144,6 +144,7 @@ export function buildSportsMatchCatalogView(
     competitionCode: competition?.code ?? null,
     competitionName: competition?.name ?? match.leagueName ?? null,
     competitionType: competition?.competitionType ?? null,
+    competitionLogoImageUrl: competition?.logoImageUrl ?? null,
     leagueName: competition?.name ?? match.leagueName,
     homeTeamName: homeTeam?.name ?? match.homeTeamName,
     awayTeamName: awayTeam?.name ?? match.awayTeamName,

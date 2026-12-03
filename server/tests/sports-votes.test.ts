@@ -63,7 +63,7 @@ describe("IPE-009 Sports Vote bulk import contracts", () => {
     expect(adminUi).toContain('import * as XLSX from "xlsx"');
     expect(adminUi).toContain('accept=".xlsx,.xls,.csv"');
     expect(adminUi).toContain("Select from competition");
-    expect(adminUi).toContain("Known teams need no image columns");
+    expect(adminUi).toContain("ทีมที่อยู่ในแค็ตตาล็อกไม่ต้องใส่คอลัมน์รูป");
     expect(router).toContain("bulkCreate: adminProcedure");
   });
 });
