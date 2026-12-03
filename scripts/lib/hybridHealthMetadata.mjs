@@ -79,11 +79,13 @@ export async function backfillHybridHealthBatch(connection, batchSize = 100) {
       await connection.commit();
       return { count: 0, cursor: Number(state.checkpoint), complete: true };
     }
+    // mysql2 binds JS numbers as DOUBLE; MySQL can reject a bound LIMIT.
+    // Render only the validated integer 1..100; keep the cursor bound.
     const [rows] = await connection.execute(
       `SELECT id,novelId,TRIM(COALESCE(content,'')) <> '' AS hasPlaintext,
       TRIM(COALESCE(fileUrl,'')) <> '' AS hasLegacyFile,saleMode,isPublished
-      FROM episodes WHERE id>? ORDER BY id LIMIT ? FOR UPDATE`,
-      [Number(state.checkpoint), batchSize]
+      FROM episodes WHERE id>? ORDER BY id LIMIT ${batchSize} FOR UPDATE`,
+      [Number(state.checkpoint)]
     );
     if (rows.length) {
       const params = rows.flatMap(row => [row.id,row.novelId,row.hasPlaintext,row.hasLegacyFile,row.saleMode,row.isPublished]);

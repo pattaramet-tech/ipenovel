@@ -159,7 +159,7 @@ try {
   for(const builder of builders){
     const query=builder.toSQL();
     assert(!/\b(content|fileUrl)\b|TRIM\(/i.test(query.sql),"metadata query must not read text");
-    console.log("EXPLAIN",JSON.stringify(await rows("EXPLAIN "+query.sql,query.params)));
+    console.log("EXPLAIN",JSON.stringify((await conn.query<RowDataPacket[]>("EXPLAIN "+query.sql,query.params))[0]));
   }
   assert.deepEqual(await buildSummaryBatchQuery(db,0,250,true),await buildSummaryBatchQuery(db,0,250,false));
   assert(fresh.p95<=1000,"metadata API p95 must be <=1000ms");
