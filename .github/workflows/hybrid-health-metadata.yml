@@ -22,8 +22,10 @@ jobs:
         include:
           - engine: MySQL 8.0
             image: mysql:8.0
+            health: mysqladmin
           - engine: MariaDB 11.4.10
             image: mariadb:11.4.10
+            health: mariadb-admin
     services:
       db:
         image: ${{ matrix.image }}
@@ -34,12 +36,12 @@ jobs:
           MARIADB_ROOT_PASSWORD: hh06-ci-fixture
           MARIADB_DATABASE: ipenovel_test
         ports:
-          - 3306/tcp
+          - 13306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h localhost --silent"
+          --health-cmd="${{ matrix.health }} ping -h localhost --silent"
           --health-interval=10s --health-timeout=5s --health-retries=12
     env:
-      TEST_DATABASE_URL: mysql://root:hh06-ci-fixture@127.0.0.1:${{ job.services.db.ports[3306] }}/ipenovel_test
+      TEST_DATABASE_URL: mysql://root:hh06-ci-fixture@127.0.0.1:13306/ipenovel_test
     steps:
       - uses: actions/checkout@v7
         with:
