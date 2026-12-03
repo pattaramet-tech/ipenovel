@@ -133,6 +133,22 @@ afterEach(async () => {
 });
 
 describe.sequential("IPE-009 competition/team catalog behavior", () => {
+  it("keeps active drafts out of the public feed while retaining them for admins", async () => {
+    const competitionId = await createCompetition("visibility");
+    await db.updateSportsCompetition(competitionId, { logoImageUrl: "https://example.test/league.webp" });
+    const homeTeamId = await createTeam("visibility_home", "Public Home");
+    const awayTeamId = await createTeam("visibility_away", "Public Away");
+    await db.setSportsCompetitionTeamMembership({ competitionId, teamId: homeTeamId, isMember: true });
+    await db.setSportsCompetitionTeamMembership({ competitionId, teamId: awayTeamId, isMember: true });
+
+    const draft = await createCatalogMatch({ competitionId, homeTeamId, awayTeamId, status: "draft" });
+    const open = await createCatalogMatch({ competitionId, homeTeamId, awayTeamId, status: "open" });
+    const publicMatches = await db.getPublicSportsMatches();
+    expect(publicMatches.some(match => match.id === draft)).toBe(false);
+    expect(publicMatches.find(match => match.id === open)?.competitionLogoImageUrl).toBe("https://example.test/league.webp");
+    expect((await db.getAdminSportsMatches()).some(match => match.id === draft)).toBe(true);
+  });
+
   it("creates and updates competitions/teams, reuses one canonical team across competitions, and constrains new matches to membership", async () => {
     const premierLeagueId = await createCompetition("EPL", "league");
     const championsLeagueId = await createCompetition("UCL", "cup");
@@ -216,7 +232,7 @@ describe.sequential("IPE-009 competition/team catalog behavior", () => {
       rewardDiscountType: "flat",
       rewardDiscountValue: "10.00",
       rewardMinPurchaseAmount: "0.00",
-      status: "draft",
+      status: "closed",
       isActive: true,
     });
     const matchId = insertedId(insertResult);
