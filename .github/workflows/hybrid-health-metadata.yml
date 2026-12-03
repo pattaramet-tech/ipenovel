@@ -7,7 +7,8 @@ on:
       - 'server/hybridHealthPlaintextAudit.integration.test.ts'
       - 'scripts/lib/hybridHealthMetadata*'
       - 'scripts/bench-hybrid-health-*.ts'
-      - 'scripts/test-hybrid-health-metadata-fixture.ts'
+      - 'scripts/test-hybrid-health-metadata-*.ts'
+      - 'scripts/hybrid-health-metadata-operator*.ts'
       - '.github/workflows/hybrid-health-metadata.yml'
 permissions:
   contents: read
@@ -56,7 +57,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - name: Unit regression
-        run: pnpm exec vitest run -c vitest.config.ts server/services/hybridHealthQueries.static.test.ts server/services/hybridHealthPerformance.test.ts server/services/hybridHealthService.test.ts client/src/pages/hybridHealthSummaryGate.test.ts client/src/pages/packageSplitSelection.test.ts server/packageSplitScanDates.test.ts server/packageSplitBulkPublishAdmin.static.test.ts server/hybrid-access-regression.test.ts server/services/episodePurchaseService.purchaseId.test.ts
+        run: pnpm exec vitest run -c vitest.config.ts server/services/hybridHealthMetadataOperator.test.ts server/services/hybridHealthQueries.static.test.ts server/services/hybridHealthPerformance.test.ts server/services/hybridHealthService.test.ts client/src/pages/hybridHealthSummaryGate.test.ts client/src/pages/packageSplitSelection.test.ts server/packageSplitScanDates.test.ts server/packageSplitBulkPublishAdmin.static.test.ts server/hybrid-access-regression.test.ts server/services/episodePurchaseService.purchaseId.test.ts
+      - run: pnpm test:db:prepare
+      - name: Staging operator qualification in disposable fixture
+        env:
+          HH_BENCH_CONFIRM: DISPOSABLE_FIXTURE
+        run: pnpm exec tsx scripts/test-hybrid-health-metadata-operator.ts
       - run: pnpm test:db:prepare
       - name: Install shadow model in empty disposable fixture
         env:
