@@ -1,3 +1,5 @@
+import { novelSearchInput, searchNovelCatalog } from "./services/novelSearchCatalog";
+import { addNovelSearchTerm, listNovelSearchTerms, removeNovelSearchTerm, searchTermAddInput, searchTermListInput, searchTermRemoveInput } from "./services/novelSearchAdmin";
 import { COOKIE_NAME } from "@shared/const";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
@@ -830,6 +832,13 @@ export const appRouter = router({
           limit: pageSize,
           offset,
         });
+      }),
+
+    search: publicProcedure.input(novelSearchInput).query(({ input }) => searchNovelCatalog(input)),
+    suggest: publicProcedure.input(z.object({ q: z.string().min(2).max(100) }).strict())
+      .query(async ({ input }) => {
+        const result = await searchNovelCatalog(novelSearchInput.parse({ q: input.q, pageSize: 6 }), false);
+        return result.items.map(({ id, title }) => ({ id, title }));
       }),
 
     detail: publicProcedure.input(z.object({ novelId: z.number() })).query(async ({ input, ctx }) => {
@@ -1862,6 +1871,11 @@ export const appRouter = router({
     ocr: ocrMetricsRouter,
     nqa: nqaAdminRouter,
     novelExport: novelExportRouter,
+    novelSearchTerms: router({
+      list: adminProcedure.input(searchTermListInput).query(({ input }) => listNovelSearchTerms(input)),
+      add: adminProcedure.input(searchTermAddInput).mutation(({ input }) => addNovelSearchTerm(input)),
+      remove: adminProcedure.input(searchTermRemoveInput).mutation(({ input }) => removeNovelSearchTerm(input)),
+    }),
 
     payments: router({
       pending: adminProcedure.query(async () => {

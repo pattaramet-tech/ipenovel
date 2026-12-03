@@ -228,6 +228,20 @@ export const novels = mysqlTable(
 export type Novel = typeof novels.$inferSelect;
 export type InsertNovel = typeof novels.$inferInsert;
 
+export const novelSearchTerms = mysqlTable("novelSearchTerms", {
+  id: int("id").autoincrement().primaryKey(),
+  novelId: int("novelId").notNull().references(() => novels.id, { onDelete: "cascade" }),
+  kind: mysqlEnum("kind", ["alias", "character", "universe", "theme"]).notNull(),
+  term: varchar("term", { length: 100 }).notNull(),
+  normalizedHash: varchar("normalizedHash", { length: 64 }).notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+}, (table) => ({
+  novelKindHash: uniqueIndex("novelSearchTerms_novel_kind_hash_uq")
+    .on(table.novelId, table.kind, table.normalizedHash),
+}));
+
+
+
 /**
  * Junction table: novels to categories (many-to-many)
  */
