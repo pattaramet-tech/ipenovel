@@ -1,6 +1,7 @@
 import { and, asc, desc, eq, gt, inArray, like, or, sql, count, type SQL } from "drizzle-orm";
 import { getDb } from "../db";
 import { novels, episodes, purchases, episodePurchases } from "../../drizzle/schema";
+import { hybridHealthMetadata, hybridHealthMetadataState } from "./hybridHealthMetadataSchema";
 
 /**
  * Hybrid Content Health lightweight query layer.
@@ -96,6 +97,37 @@ const IS_PURCHASED_SQL = sql`(
 /** True only for rows that came from an actual joined episode, not the LEFT JOIN's NULL placeholder row for a novel with zero episodes. */
 const EPISODE_EXISTS_SQL = sql`(${episodes.id} IS NOT NULL)`;
 
+/**
+ * Read-model selection is explicit. No metadata read can silently fall back
+ * to a MEDIUMTEXT scan when the operator enables it before backfill completes.
+ * Purchases remain live (both entitlement sources), never denormalized.
+ */
+function healthSource(useMetadata: boolean) {
+  const table = useMetadata ? hybridHealthMetadata : episodes;
+  return {
+    table,
+    hasPlaintext: useMetadata ? sql`(${hybridHealthMetadata.hasPlaintext} = 1)` : HAS_PLAINTEXT_SQL,
+    hasLegacyFile: useMetadata ? sql`(${hybridHealthMetadata.hasLegacyFile} = 1)` : HAS_LEGACY_FILE_SQL,
+    isPurchased: useMetadata ? sql`(
+      EXISTS (SELECT 1 FROM ${purchases} WHERE ${purchases.episodeId} = ${hybridHealthMetadata.id})
+      OR EXISTS (SELECT 1 FROM ${episodePurchases} WHERE ${episodePurchases.episodeId} = ${hybridHealthMetadata.id})
+    )` : IS_PURCHASED_SQL,
+    episodeExists: useMetadata ? sql`(${hybridHealthMetadata.id} IS NOT NULL)` : EPISODE_EXISTS_SQL,
+  };
+}
+
+async function readyMetadata(db: any): Promise<boolean> {
+  if (process.env.HYBRID_HEALTH_METADATA_ENABLED !== "1") return false;
+  const rows = await db.select({
+    complete: hybridHealthMetadataState.complete,
+    version: hybridHealthMetadataState.version,
+  }).from(hybridHealthMetadataState).where(eq(hybridHealthMetadataState.id, 1)).limit(1);
+  if (Number(rows[0]?.complete) !== 1 || Number(rows[0]?.version) !== 1) {
+    throw new Error("Hybrid Health metadata backfill is not ready");
+  }
+  return true;
+}
+
 function caseCount(condition: SQL) {
   return sql<number>`SUM(CASE WHEN ${condition} THEN 1 ELSE 0 END)`;
 }
@@ -134,22 +166,24 @@ async function tagDbError<T>(operation: string, run: () => Promise<T>): Promise<
  * for static SQL-shape testing.
  */
 export function buildEpisodeLevelPredicate(
-  params: Pick<HybridHealthOverviewQueryParams, "status" | "saleMode" | "purchasedOnly">
+  params: Pick<HybridHealthOverviewQueryParams, "status" | "saleMode" | "purchasedOnly">,
+  useMetadata = false
 ): SQL | null {
+  const { table, hasPlaintext, hasLegacyFile, isPurchased } = healthSource(useMetadata);
   const predicates: SQL[] = [];
 
-  if (params.status === "missing_plaintext") predicates.push(sql`NOT ${HAS_PLAINTEXT_SQL}`);
-  else if (params.status === "legacy_only") predicates.push(sql`(NOT ${HAS_PLAINTEXT_SQL} AND ${HAS_LEGACY_FILE_SQL})`);
-  else if (params.status === "missing_both") predicates.push(sql`(NOT ${HAS_PLAINTEXT_SQL} AND NOT ${HAS_LEGACY_FILE_SQL})`);
-  else if (params.status === "has_plaintext") predicates.push(HAS_PLAINTEXT_SQL);
+  if (params.status === "missing_plaintext") predicates.push(sql`NOT ${hasPlaintext}`);
+  else if (params.status === "legacy_only") predicates.push(sql`(NOT ${hasPlaintext} AND ${hasLegacyFile})`);
+  else if (params.status === "missing_both") predicates.push(sql`(NOT ${hasPlaintext} AND NOT ${hasLegacyFile})`);
+  else if (params.status === "has_plaintext") predicates.push(hasPlaintext);
   // "all" adds no status constraint.
 
   if (params.saleMode !== "all") {
-    predicates.push(sql`${episodes.saleMode} = ${params.saleMode}`);
+    predicates.push(sql`${table.saleMode} = ${params.saleMode}`);
   }
   // "all" adds no saleMode constraint.
 
-  if (params.purchasedOnly) predicates.push(IS_PURCHASED_SQL);
+  if (params.purchasedOnly) predicates.push(isPurchased);
 
   if (predicates.length === 0) return null;
   return and(...predicates) as SQL;
@@ -165,7 +199,8 @@ export function buildEpisodeLevelPredicate(
  * episodes_novelId_idx index, so this never has to scan or aggregate a
  * novel's full episode set just to decide whether it belongs on the page.
  */
-export function buildCandidateWhereClause(params: HybridHealthOverviewQueryParams): SQL | undefined {
+export function buildCandidateWhereClause(params: HybridHealthOverviewQueryParams, useMetadata = false): SQL | undefined {
+  const { table } = healthSource(useMetadata);
   const conditions: SQL[] = [];
 
   if (params.publicationStatus !== "all") {
@@ -182,9 +217,9 @@ export function buildCandidateWhereClause(params: HybridHealthOverviewQueryParam
     );
   }
 
-  const episodePredicate = buildEpisodeLevelPredicate(params);
+  const episodePredicate = buildEpisodeLevelPredicate(params, useMetadata);
   if (episodePredicate) {
-    conditions.push(sql`EXISTS (SELECT 1 FROM ${episodes} WHERE ${episodes.novelId} = ${novels.id} AND ${episodePredicate})`);
+    conditions.push(sql`EXISTS (SELECT 1 FROM ${table} WHERE ${table.novelId} = ${novels.id} AND ${episodePredicate})`);
   }
 
   return conditions.length > 0 ? and(...conditions) : undefined;
@@ -200,12 +235,12 @@ export interface CandidateNovelId {
  * hybridHealthQueries.static.test.ts. The exported async function below is
  * the only production caller.
  */
-export function buildCandidateNovelIdsQuery(dbInstance: any, params: HybridHealthOverviewQueryParams) {
+export function buildCandidateNovelIdsQuery(dbInstance: any, params: HybridHealthOverviewQueryParams, useMetadata = false) {
   const pageSize = Math.min(100, Math.max(1, params.pageSize));
   const page = Math.max(1, params.page);
   const offset = (page - 1) * pageSize;
 
-  const whereClause = buildCandidateWhereClause(params);
+  const whereClause = buildCandidateWhereClause(params, useMetadata);
   const sortColumn = params.sortBy === "title" ? novels.title : novels.id;
   const orderFn = params.sortOrder === "asc" ? asc : desc;
 
@@ -226,7 +261,7 @@ export async function queryHybridHealthCandidateNovelIds(
   if (!db) return [];
 
   return tagDbError("candidateNovelIds", async () => {
-    const rows = await buildCandidateNovelIdsQuery(db, params);
+    const rows = await buildCandidateNovelIdsQuery(db, params, await readyMetadata(db));
     return (rows as any[]).map((r) => ({ novelId: Number(r.novelId) }));
   });
 }
@@ -240,9 +275,8 @@ export async function queryHybridHealthCandidateNovelCount(params: HybridHealthO
   const db = await getDb();
   if (!db) return 0;
 
-  const whereClause = buildCandidateWhereClause(params);
-
   return tagDbError("candidateNovelCount", async () => {
+    const whereClause = buildCandidateWhereClause(params, await readyMetadata(db));
     let countQuery: any = db.select({ total: count() }).from(novels);
     if (whereClause) countQuery = countQuery.where(whereClause);
     const rows = await countQuery;
@@ -258,33 +292,34 @@ export async function queryHybridHealthCandidateNovelCount(params: HybridHealthO
  * order matches the input `novelIds` order (step A's sort), not whatever
  * order MySQL/TiDB happens to return IN(...) rows in.
  */
-export function buildAggregatesForNovelIdsQuery(dbInstance: any, novelIds: number[]) {
-  const notPlaintext = sql`(${EPISODE_EXISTS_SQL} AND NOT ${HAS_PLAINTEXT_SQL})`;
-  const isPlaintext = sql`(${EPISODE_EXISTS_SQL} AND ${HAS_PLAINTEXT_SQL})`;
+export function buildAggregatesForNovelIdsQuery(dbInstance: any, novelIds: number[], useMetadata = false) {
+  const { table, hasPlaintext, hasLegacyFile, isPurchased, episodeExists } = healthSource(useMetadata);
+  const notPlaintext = sql`(${episodeExists} AND NOT ${hasPlaintext})`;
+  const isPlaintext = sql`(${episodeExists} AND ${hasPlaintext})`;
 
   return dbInstance
     .select({
       novelId: novels.id,
       title: novels.title,
       publicationStatus: novels.publicationStatus,
-      totalEpisodes: caseCount(EPISODE_EXISTS_SQL),
+      totalEpisodes: caseCount(episodeExists),
       plaintextCount: caseCount(isPlaintext),
       missingPlaintextCount: caseCount(notPlaintext),
-      plaintextOnlyCount: caseCount(sql`(${isPlaintext} AND NOT ${HAS_LEGACY_FILE_SQL})`),
-      hybridCount: caseCount(sql`(${isPlaintext} AND ${HAS_LEGACY_FILE_SQL})`),
-      legacyOnlyCount: caseCount(sql`(${notPlaintext} AND ${HAS_LEGACY_FILE_SQL})`),
-      missingBothCount: caseCount(sql`(${notPlaintext} AND NOT ${HAS_LEGACY_FILE_SQL})`),
-      publishedMissingPlaintextCount: caseCount(sql`(${notPlaintext} AND ${episodes.isPublished} = 1)`),
-      purchasedMissingPlaintextCount: caseCount(sql`(${notPlaintext} AND ${IS_PURCHASED_SQL})`),
-      packageMissingPlaintextCount: caseCount(sql`(${notPlaintext} AND ${episodes.saleMode} = 'package')`),
-      chapterMissingPlaintextCount: caseCount(sql`(${notPlaintext} AND ${episodes.saleMode} = 'chapter')`),
+      plaintextOnlyCount: caseCount(sql`(${isPlaintext} AND NOT ${hasLegacyFile})`),
+      hybridCount: caseCount(sql`(${isPlaintext} AND ${hasLegacyFile})`),
+      legacyOnlyCount: caseCount(sql`(${notPlaintext} AND ${hasLegacyFile})`),
+      missingBothCount: caseCount(sql`(${notPlaintext} AND NOT ${hasLegacyFile})`),
+      publishedMissingPlaintextCount: caseCount(sql`(${notPlaintext} AND ${table.isPublished} = 1)`),
+      purchasedMissingPlaintextCount: caseCount(sql`(${notPlaintext} AND ${isPurchased})`),
+      packageMissingPlaintextCount: caseCount(sql`(${notPlaintext} AND ${table.saleMode} = 'package')`),
+      chapterMissingPlaintextCount: caseCount(sql`(${notPlaintext} AND ${table.saleMode} = 'chapter')`),
       // "Risky" = missing plaintext AND already exposed to a reader
       // (published) or a paying customer (purchased) - a missing-plaintext
       // draft nobody can see yet is not yet operationally risky.
-      riskyEpisodeCount: caseCount(sql`(${notPlaintext} AND (${episodes.isPublished} = 1 OR ${IS_PURCHASED_SQL}))`),
+      riskyEpisodeCount: caseCount(sql`(${notPlaintext} AND (${table.isPublished} = 1 OR ${isPurchased}))`),
     })
     .from(novels)
-    .leftJoin(episodes, eq(episodes.novelId, novels.id))
+    .leftJoin(table, eq(table.novelId, novels.id))
     .where(inArray(novels.id, novelIds))
     .groupBy(novels.id, novels.title, novels.publicationStatus);
 }
@@ -295,7 +330,7 @@ export async function queryHybridHealthAggregatesForNovelIds(novelIds: number[])
   if (!db) return [];
 
   return tagDbError("pageAggregates", async () => {
-    const rows = await buildAggregatesForNovelIdsQuery(db, novelIds);
+    const rows = await buildAggregatesForNovelIdsQuery(db, novelIds, await readyMetadata(db));
 
     const byId = new Map<number, NovelHealthAggregateRow>();
     for (const r of rows as any[]) {
@@ -345,21 +380,22 @@ export interface SummaryBatchRow {
  * `content`/`fileUrl` raw. The caller (hybridHealthService's bounded batch
  * loop) is responsible for calling this repeatedly and sequentially.
  */
-export function buildSummaryBatchQuery(dbInstance: any, cursor: number, batchSize: number) {
+export function buildSummaryBatchQuery(dbInstance: any, cursor: number, batchSize: number, useMetadata = false) {
+  const { table, hasPlaintext, hasLegacyFile, isPurchased } = healthSource(useMetadata);
   const clampedSize = Math.min(HYBRID_HEALTH_SUMMARY_MAX_BATCH_SIZE, Math.max(1, batchSize));
   return dbInstance
     .select({
-      episodeId: episodes.id,
-      novelId: episodes.novelId,
-      hasPlaintext: sql<number>`(CASE WHEN ${HAS_PLAINTEXT_SQL} THEN 1 ELSE 0 END)`,
-      hasLegacyFile: sql<number>`(CASE WHEN ${HAS_LEGACY_FILE_SQL} THEN 1 ELSE 0 END)`,
-      isPublished: episodes.isPublished,
-      saleMode: episodes.saleMode,
-      isPurchased: sql<number>`(CASE WHEN ${IS_PURCHASED_SQL} THEN 1 ELSE 0 END)`,
+      episodeId: table.id,
+      novelId: table.novelId,
+      hasPlaintext: sql<number>`(CASE WHEN ${hasPlaintext} THEN 1 ELSE 0 END)`,
+      hasLegacyFile: sql<number>`(CASE WHEN ${hasLegacyFile} THEN 1 ELSE 0 END)`,
+      isPublished: table.isPublished,
+      saleMode: table.saleMode,
+      isPurchased: sql<number>`(CASE WHEN ${isPurchased} THEN 1 ELSE 0 END)`,
     })
-    .from(episodes)
-    .where(gt(episodes.id, cursor))
-    .orderBy(asc(episodes.id))
+    .from(table)
+    .where(gt(table.id, cursor))
+    .orderBy(asc(table.id))
     .limit(clampedSize);
 }
 
@@ -371,7 +407,7 @@ export async function queryHybridHealthSummaryBatch(
   if (!db) return [];
 
   return tagDbError("summaryBatch", async () => {
-    const rows = await buildSummaryBatchQuery(db, cursor, batchSize);
+    const rows = await buildSummaryBatchQuery(db, cursor, batchSize, await readyMetadata(db));
 
     return (rows as any[]).map((r) => ({
       episodeId: Number(r.episodeId),
