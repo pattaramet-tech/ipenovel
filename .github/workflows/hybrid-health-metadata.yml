@@ -1,0 +1,92 @@
+name: Hybrid Health Metadata Qualification
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'server/services/hybridHealth*'
+      - 'server/hybridHealthPlaintextAudit.integration.test.ts'
+      - 'scripts/lib/hybridHealthMetadata*'
+      - 'scripts/bench-hybrid-health-*.ts'
+      - 'scripts/test-hybrid-health-metadata-*.ts'
+      - 'scripts/hybrid-health-metadata-operator*.ts'
+      - '.github/workflows/hybrid-health-metadata.yml'
+permissions:
+  contents: read
+jobs:
+  qualify:
+    name: Qualification (${{ matrix.engine }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: MySQL 8.0
+            image: mysql:8.0
+            health: mysqladmin
+          - engine: MySQL 8.4.11
+            image: mysql:8.4.11
+            health: mysqladmin
+          - engine: MariaDB 11.4.10
+            image: mariadb:11.4.10
+            health: mariadb-admin
+    services:
+      db:
+        image: ${{ matrix.image }}
+        env:
+          MYSQL_ROOT_PASSWORD: hh06-ci-fixture
+          MYSQL_ROOT_HOST: '%'
+          MYSQL_DATABASE: ipenovel_test
+          MARIADB_ROOT_PASSWORD: hh06-ci-fixture
+          MARIADB_DATABASE: ipenovel_test
+        ports:
+          - 13306:3306
+        options: >-
+          --health-cmd="${{ matrix.health }} ping -h localhost --silent"
+          --health-interval=10s --health-timeout=5s --health-retries=12
+    env:
+      TEST_DATABASE_URL: mysql://root:hh06-ci-fixture@127.0.0.1:13306/ipenovel_test
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - name: Unit regression
+        run: pnpm exec vitest run -c vitest.config.ts server/services/hybridHealthMetadataOperator.test.ts server/services/hybridHealthQueries.static.test.ts server/services/hybridHealthPerformance.test.ts server/services/hybridHealthService.test.ts client/src/pages/hybridHealthSummaryGate.test.ts client/src/pages/packageSplitSelection.test.ts server/packageSplitScanDates.test.ts server/packageSplitBulkPublishAdmin.static.test.ts server/hybrid-access-regression.test.ts server/services/episodePurchaseService.purchaseId.test.ts
+      - run: pnpm test:db:prepare
+      - name: Staging operator qualification in disposable fixture
+        env:
+          HH_BENCH_CONFIRM: DISPOSABLE_FIXTURE
+        run: pnpm exec tsx scripts/test-hybrid-health-metadata-operator.ts
+      - run: pnpm test:db:prepare
+      - name: Install shadow model in empty disposable fixture
+        env:
+          HH_BENCH_CONFIRM: DISPOSABLE_FIXTURE
+        run: pnpm exec tsx scripts/test-hybrid-health-metadata-fixture.ts
+      - name: Real database regressions with shadow enabled
+        env:
+          HYBRID_HEALTH_METADATA_ENABLED: '1'
+        run: pnpm exec vitest run -c vitest.integration.config.ts server/hybridHealthPlaintextAudit.integration.test.ts server/services/packageChapterSplit.integration.test.ts server/services/packageChapterSplitMigration.integration.test.ts server/services/packageChapterSplitBulkPublish.integration.test.ts server/notifications/s6PurchaseOrderRealDb.integration.test.ts
+      - run: pnpm test:db:prepare
+      - name: HTTP and metadata qualification
+        env:
+          HH_BENCH_CONFIRM: DISPOSABLE_FIXTURE
+        run: pnpm exec tsx scripts/bench-hybrid-health-metadata.ts
+      - name: Build fixture SPA
+        env:
+          VITE_PAYMENT_QR_IMAGE_URL: https://example.test/fixture-qr.png
+          NODE_ENV: production
+        run: pnpm exec vite build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Actual browser first-row smoke
+        env:
+          HH_BENCH_CONFIRM: DISPOSABLE_FIXTURE
+        run: pnpm exec tsx scripts/bench-hybrid-health-ui.ts

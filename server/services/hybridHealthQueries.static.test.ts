@@ -250,3 +250,23 @@ describe("regression guard: no full-catalog aggregation, no in-memory filtering"
     expect(querySource).not.toMatch(/\.slice\(offset/);
   });
 });
+
+describe("shadow metadata SQL shape", () => {
+  it("uses indexed compact rows for every overview filter and both purchase sources", () => {
+    const params = baseOverviewParams({status:"legacy_only",saleMode:"package",purchasedOnly:true,lookahead:true});
+    const query = buildCandidateNovelIdsQuery(db,params,true).toSQL();
+    expect(query.sql).toContain("hybridHealthMetadata");
+    expect(query.sql).toContain("hasPlaintext");
+    expect(query.sql).toContain("hasLegacyFile");
+    expect(query.sql).toContain("purchases");
+    expect(query.sql).toContain("episodePurchases");
+    expect(query.sql).not.toMatch(/TRIM\(|\x60episodes\x60|\x60content\x60|\x60fileUrl\x60/i);
+  });
+  it("does not read source text in aggregate or summary queries", () => {
+    for (const q of [buildAggregatesForNovelIdsQuery(db,[1,2],true),buildSummaryBatchQuery(db,0,250,true)]) {
+      const rendered=q.toSQL().sql;
+      expect(rendered).toContain("hybridHealthMetadata");
+      expect(rendered).not.toMatch(/TRIM\(|\x60episodes\x60|\x60content\x60|\x60fileUrl\x60/i);
+    }
+  });
+});
