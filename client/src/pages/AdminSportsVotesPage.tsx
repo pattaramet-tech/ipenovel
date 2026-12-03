@@ -646,7 +646,7 @@ export default function AdminSportsVotesPage() {
         {section === "import" && <Card>
           <CardHeader><CardTitle className="flex items-center gap-2"><Upload className="w-5 h-5" />นำเข้าแมตช์จาก Excel</CardTitle></CardHeader>
           <CardContent className="space-y-4">
-            <p className="text-sm text-slate-600">เลือกลีกและตรวจตัวอย่างก่อนนำเข้า ใช้รหัสทีม ชื่อทีม หรือ ID ที่อยู่ในลีกนั้น แมตช์ทั้งหมดบันทึกเป็นฉบับร่าง</p>
+            <p className="text-sm text-slate-600">เลือกลีกและตรวจตัวอย่างก่อนนำเข้า ใช้รหัสทีม ชื่อทีม หรือ ID ที่อยู่ในลีกนั้น ทีมที่อยู่ในแค็ตตาล็อกไม่ต้องใส่คอลัมน์รูป แมตช์ทั้งหมดบันทึกเป็นฉบับร่าง</p>
             <div className="grid md:grid-cols-[1fr_1fr_auto] gap-2 items-center">
               <Select value={bulkCompetitionId} onValueChange={value => { setBulkCompetitionId(value); setBulkErrors([]); }}><SelectTrigger><SelectValue placeholder="Competition for all imported fixtures" /></SelectTrigger><SelectContent>{competitions.filter((competition: any) => competition.isActive).map((competition: any) => <SelectItem key={competition.id} value={String(competition.id)}>{competition.name}</SelectItem>)}</SelectContent></Select>
               <Input type="file" accept=".xlsx,.xls,.csv" onChange={(e) => e.target.files?.[0] && handleBulkFile(e.target.files[0])} />
