@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { trpc } from "@/lib/trpc";
-import { useSearchParams } from "wouter";
+import { Link, useSearchParams } from "wouter";
 import { Search, Loader2 } from "lucide-react";
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { toast } from "sonner";
@@ -25,6 +25,7 @@ const NOVELS_LIST_CANONICAL = buildCanonicalUrl("/novels");
 
 const DEBOUNCE_DELAY = 500; // ms
 const PAGE_SIZE = 20;
+const SMART_SEARCH = import.meta.env.VITE_NOVEL_SMART_SEARCH === "true";
 
 // Mobile-first responsive grid - 2 columns on phones (matches a typical
 // novel-reading site layout), scaling up to 5 on wide desktop screens.
@@ -32,7 +33,7 @@ const CARD_GRID_CLASSES = "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:gri
 
 type StoryStatusFilter = "all" | "ongoing" | "finished";
 type ContentFilter = "all" | "free";
-type SortParam = "new" | "popular";
+type SortParam = "new" | "popular" | "relevance";
 
 export default function NovelsPage() {
   // wouter's useLocation() only ever returns the pathname, never the query
@@ -55,9 +56,18 @@ export default function NovelsPage() {
   const [searchTerm, setSearchTerm] = useState(() => searchParams.get("search") || "");
   const [debouncedSearch, setDebouncedSearch] = useState(() => searchParams.get("search") || "");
 
-  const sortParam = (searchParams.get("sort") as SortParam | null) || "new";
-  const filterParam = (searchParams.get("filter") as ContentFilter | null) || "all";
-  const storyStatusParam = (searchParams.get("storyStatus") as StoryStatusFilter | null) || "all";
+  const [composing, setComposing] = useState(false);
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const searchActive = SMART_SEARCH && Boolean(debouncedSearch.trim());
+  const sortUrl = searchParams.get("sort");
+  const sortParam: SortParam = sortUrl === "popular" || sortUrl === "new" ? sortUrl : searchActive ? "relevance" : "new";
+  const useSmartSearch = searchActive && sortParam !== "popular";
+  const rawCategory = searchParams.get("category");
+  const parsedCategory = rawCategory && /^\d{1,10}$/.test(rawCategory) ? Number(rawCategory) : 0;
+  const categoryIds = parsedCategory > 0 && parsedCategory <= 2147483647 ? [parsedCategory] : [];
+  const filterParam: ContentFilter = searchParams.get("filter") === "free" ? "free" : "all";
+  const storyUrl = searchParams.get("storyStatus");
+  const storyStatusParam: StoryStatusFilter = storyUrl === "finished" || storyUrl === "ongoing" ? storyUrl : "all";
   const searchUrlParam = searchParams.get("search") || "";
   // Page lives entirely in the URL (never local React state) so a refresh or
   // a shared /novels?page=3 link reproduces the same page, and browser
@@ -82,6 +92,7 @@ export default function NovelsPage() {
   // 1) in a single update - never accumulates duplicate query params since
   // URLSearchParams.set() replaces the existing value.
   useEffect(() => {
+    if (composing) return;
     const timer = setTimeout(() => {
       if (searchTerm === debouncedSearch) return;
       setDebouncedSearch(searchTerm);
@@ -92,6 +103,8 @@ export default function NovelsPage() {
           next.set("search", trimmed);
         } else {
           next.delete("search");
+          next.delete("category");
+          if (next.get("sort") === "relevance") next.delete("sort");
         }
         next.delete("page"); // any search change resets to page 1
         return next;
@@ -100,7 +113,7 @@ export default function NovelsPage() {
 
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchTerm]);
+  }, [searchTerm, composing]);
 
   const goToPage = useCallback(
     (page: number) => {
@@ -121,7 +134,7 @@ export default function NovelsPage() {
   // Memoize query input to prevent unnecessary refetches
   const queryInput = useMemo(
     () => ({
-      sort: sortParam,
+      sort: sortParam === "popular" ? "popular" as const : "new" as const,
       filter: filterParam,
       storyStatus: storyStatusParam === "all" ? undefined : storyStatusParam,
       search: debouncedSearch.trim() || undefined,
@@ -140,12 +153,25 @@ export default function NovelsPage() {
   // inline indicator). react-query's `data` always reflects queryInput (the
   // query key), so it's never the wrong page's data shown as current - the
   // previous page's data is only ever shown labeled as "loading" via isFetching.
-  const { data, isLoading, isFetching, isError, error, refetch } = trpc.novels.browse.useQuery(queryInput, {
+  const browse = trpc.novels.browse.useQuery(queryInput, {
+    enabled: !useSmartSearch,
     staleTime: 5 * 60 * 1000, // 5 minutes
     refetchOnWindowFocus: false,
     gcTime: 10 * 60 * 1000, // Keep cached data for 10 minutes
     placeholderData: keepPreviousData,
   });
+  const cleanSearch = debouncedSearch.trim().slice(0, 100);
+  const smart = trpc.novels.search.useQuery({
+    q: cleanSearch, page: Math.min(currentPage, 200), pageSize: PAGE_SIZE,
+    filter: filterParam, storyStatus: queryInput.storyStatus, categoryIds,
+    sort: sortParam === "new" ? "new" : "relevance",
+  }, { enabled: useSmartSearch, staleTime: 0, retry: false });
+  const suggestEnabled = SMART_SEARCH && suggestOpen && !composing && searchTerm.trim() === cleanSearch && cleanSearch.length >= 2;
+  const suggestions = trpc.novels.suggest.useQuery({ q: cleanSearch }, {
+    enabled: suggestEnabled, staleTime: 0, retry: false,
+  });
+  const { data: publicCategories } = trpc.categories.list.useQuery(undefined, { enabled: useSmartSearch });
+  const { data, isLoading, isFetching, isError, error, refetch } = useSmartSearch ? smart : browse;
   const novels = data?.items;
   const hasNextPage = data?.hasNextPage ?? false;
 
@@ -241,6 +267,7 @@ export default function NovelsPage() {
       setSearchParams((prev) => {
         const next = new URLSearchParams(prev);
         next.set("sort", newSort);
+        if (newSort === "popular") next.delete("category");
         next.delete("page"); // changing sort resets to page 1
         return next;
       });
@@ -288,17 +315,64 @@ export default function NovelsPage() {
           <div className="ipe-catalog-controls relative w-full sm:max-w-xl mb-4">
             <Search className="absolute left-3 top-3 w-5 h-5 text-slate-400" />
             <Input
-              placeholder={isThai ? "ค้นหานิยาย..." : "Search novels..."}
+              aria-label={SMART_SEARCH ? (isThai ? "ค้นหานิยาย" : "Search novels") : undefined}
+              placeholder={SMART_SEARCH
+                ? (isThai ? "ชื่อเรื่อง ผู้แต่ง แนว หรือชื่อตัวละคร" : "Title, author, genre or character")
+                : (isThai ? "ค้นหานิยาย..." : "Search novels...")}
               value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="pl-10"
+              onChange={(e) => { setSearchTerm(e.target.value); setSuggestOpen(true); }}
+              onCompositionStart={() => setComposing(true)}
+              onCompositionEnd={(e) => { setSearchTerm(e.currentTarget.value); setComposing(false); }}
+              onFocus={() => setSuggestOpen(true)}
+              onKeyDown={(e) => { if (e.key === "Escape") setSuggestOpen(false); }}
+              maxLength={SMART_SEARCH ? 100 : undefined}
+              className={SMART_SEARCH ? "pl-10 pr-14" : "pl-10"}
             />
+            {SMART_SEARCH && searchTerm && (
+              <button type="button" className="absolute right-2 top-2 rounded px-2 py-1 text-sm"
+                onClick={() => { setSearchTerm(""); setSuggestOpen(false); }}>
+                {isThai ? "ล้าง" : "Clear"}
+              </button>
+            )}
+            {suggestEnabled && !!suggestions.data?.length && (
+              <ul aria-label={isThai ? "นิยายแนะนำ" : "Suggested novels"} className="relative mt-2 rounded border bg-background p-2">
+                {suggestions.data.map(item => (
+                  <li key={item.id}>
+                    <Link href={`/novels/${item.id}`} className="block rounded px-3 py-2 hover:bg-muted focus-visible:outline">
+                      {item.title}
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
 
           {/* Filter/Sort Controls */}
           <div className="ipe-catalog-controls flex flex-wrap gap-2 sm:gap-3">
+            {useSmartSearch && !!publicCategories?.length && (
+              <label className="flex items-center gap-2 text-sm">
+                {isThai ? "หมวดหมู่" : "Category"}
+                <select className="rounded border bg-background p-2" value={categoryIds[0] ?? ""}
+                  onChange={(e) => {
+                    const value = e.currentTarget.value;
+                    setSearchParams(prev => {
+                      const next = new URLSearchParams(prev);
+                      if (value) next.set("category", value); else next.delete("category");
+                      next.delete("page");
+                      return next;
+                    });
+                  }}>
+                  <option value="">{isThai ? "ทุกหมวด" : "All categories"}</option>
+                  {publicCategories.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+                </select>
+              </label>
+            )}
             {/* Sort */}
             <div className="flex gap-1.5 sm:gap-2">
+              {searchActive && <Button variant={sortParam === "relevance" ? "default" : "outline"}
+                aria-pressed={sortParam === "relevance"} size="sm" onClick={() => handleSortChange("relevance")}>
+                {isThai ? "ตรงที่สุด" : "Best match"}
+              </Button>}
               <Button
                 variant={sortParam === "new" ? "default" : "outline"}
                 size="sm"

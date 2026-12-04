@@ -1,4 +1,6 @@
 import AdminLayout from "@/components/AdminLayout";
+import NovelSearchTermsEditor from "@/components/NovelSearchTermsEditor";
+import { useAuth } from "@/_core/hooks/useAuth";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -45,6 +47,8 @@ function isMissingProcedureError(error: unknown): boolean {
 
 export default function AdminNovelManagePage({ params }: AdminNovelManagePageProps) {
   const [, navigate] = useLocation();
+  const { user } = useAuth();
+  const canEditSearchTerms = user?.role === "admin" && import.meta.env.VITE_NOVEL_SMART_SEARCH === "true";
   const novelId = parseInt(params?.novelId || "0");
 
   const [openEpisodeDialog, setOpenEpisodeDialog] = useState(false);
@@ -261,6 +265,7 @@ export default function AdminNovelManagePage({ params }: AdminNovelManagePagePro
 
   return (
     <AdminLayout>
+      {canEditSearchTerms && <NovelSearchTermsEditor key={novelId} novelId={novelId} />}
       <div className="space-y-8">
         {/* Header */}
         <div className="flex items-center gap-4">
