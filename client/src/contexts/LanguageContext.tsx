@@ -18,6 +18,7 @@ export const translations: Record<Language, Record<string, string>> = {
   th: {
     // Navbar
     "nav.browse": "เรียกดู",
+    "nav.search": "ค้นหา",
     "nav.myNovels": "นวนิยายของฉัน",
     "nav.orders": "คำสั่งซื้อ",
     "nav.admin": "ผู้ดูแล",
@@ -572,6 +573,7 @@ export const translations: Record<Language, Record<string, string>> = {
   en: {
     // Navbar
     "nav.browse": "Browse",
+    "nav.search": "Search",
     "nav.myNovels": "My Novels",
     "nav.orders": "Orders",
     "nav.admin": "Admin",
