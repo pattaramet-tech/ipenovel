@@ -495,7 +495,7 @@ export default function AdminNovelsPage() {
                 <thead className="sticky top-0 z-10 bg-muted">
                   <tr>
                     <th scope="col" className="px-2 py-2"><input type="checkbox" aria-label="เลือกนิยายทั้งหมดในหน้านี้" checked={allChecked} disabled={isFetching || searchTerm.trim() !== search} ref={node => { if (node) node.indeterminate = someChecked && !allChecked; }} onChange={e => selection.update(currentPageIds, e.target.checked)} /></th>
-                    {["นิยาย", "สถานะ", "ตอนทั้งหมด", "เผยแพร่", "Draft", "แพ็ก", "อัปเดต", "จัดการ"].map(label => <th scope="col" className="whitespace-nowrap px-2 py-2" key={label}>{label}</th>)}
+                    {["นิยาย", "สถานะ", "ตอนทั้งหมด", "เผยแพร่", "Draft", "แพ็ก", "สร้าง / อัปเดต", "จัดการ"].map(label => <th scope="col" className="whitespace-nowrap px-2 py-2" key={label}>{label}</th>)}
                   </tr>
                 </thead>
                 <tbody>
@@ -518,7 +518,7 @@ export default function AdminNovelsPage() {
                         ? <Button size="sm" variant="link" aria-label={`ดู Draft ${novel.title}`} onClick={() => navigate(`/admin/episodes/${novel.id}?status=draft`)}>{novel.draftCount}</Button>
                         : 0}</td>
                       <td className="px-2 tabular-nums">{novel.packageCount}</td>
-                      <td className="whitespace-nowrap px-2 text-xs text-muted-foreground">{formatContentTimestamp(novel.updatedAt) ?? "—"}</td>
+                      <td className="whitespace-nowrap px-2 text-xs text-muted-foreground"><div>{formatContentTimestamp(novel.createdAt) ?? "—"}</div><div>{formatContentTimestamp(novel.displayUpdatedAt) ?? "—"}</div></td>
                       <td className="px-2">
                         <div className="flex">
                           <Button variant="ghost" size="sm" aria-label={`แก้ไข ${novel.title}`} onClick={() => handleEdit(novel)}><Edit2 className="w-4 h-4" /></Button>

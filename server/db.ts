@@ -911,7 +911,7 @@ export async function getAdminNovelManagementPage(params: AdminNovelManagementPa
   const [{ total }] = params.draft || params.unmappedPackages
     ? await db.select({ total: count() }).from(novels).leftJoin(stats, eq(stats.novelId, novels.id)).where(where)
     : await db.select({ total: count() }).from(novels).where(where);
-  return { novels: rows, total, page, pageSize, totalPages: Math.ceil(total / pageSize) };
+  return { novels: await withPublishedEpisodeUpdateTime(rows), total, page, pageSize, totalPages: Math.ceil(total / pageSize) };
 }
 
 export async function getNovelEpisodeStats(novelId: number) {
