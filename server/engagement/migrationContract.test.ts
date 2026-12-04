@@ -475,11 +475,16 @@ describe("0070_engagement_foundation migration contract", () => {
   });
 
   it("journal registers exactly one 0070 entry directly after 0069", () => {
-    const tags = journal.entries.map((e) => e.tag);
-    expect(tags.at(-1)).toBe("0070_engagement_foundation");
-    expect(tags.at(-2)).toBe("0069_package_upgrade_exec_lock");
-    expect(journal.entries.filter((e) => e.tag === "0070_engagement_foundation")).toHaveLength(1);
-    const last = journal.entries.at(-1)!;
-    expect(last.idx).toBe(70);
+    // This contract owns 0070's registration and predecessor, not the journal tail.
+    const matches = journal.entries.filter((entry) => entry.tag === "0070_engagement_foundation");
+    expect(matches).toHaveLength(1);
+    expect(matches[0].idx).toBe(70);
+
+    const position = journal.entries.indexOf(matches[0]);
+    expect(position).toBeGreaterThan(0);
+    expect(journal.entries[position - 1]).toMatchObject({
+      idx: 69,
+      tag: "0069_package_upgrade_exec_lock",
+    });
   });
 });
