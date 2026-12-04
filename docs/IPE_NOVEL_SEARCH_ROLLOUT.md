@@ -8,7 +8,7 @@ Search is additive: legacy novels.browse, reader, payment and entitlement contra
 - NOVEL_SEARCH_TERMS_ENABLED=1 is a separate server runtime opt-in. Keep it off until the target has verified migration 0071. Leave it unset during deployment if any replica lacks the table.
 - To roll back access to terms, turn off that server flag. To restore the old public/admin UI, rebuild and redeploy with the UI flag off. Leave the additive table and its editorial data in place. Do not drop it as part of ordinary rollback.
 - The search-only build is intended for an isolated preview. Verify DB identity and baseline, restore rehearsal and exact deployed revision. Apply migration only to the isolated staging DB with approval for that target. Verify admin authorization, archived and paid-content boundaries, search latency, mobile/desktop IME/suggestions/URL navigation, and Reader/Purchase regression before promotion.
-- The standard Production Staging workflow requires a candidate in main history. Main currently contains the paused Admin UX and Sports Vote release. Do not use that main release as an independent Search promotion or alter the workflow to bypass the gate. Either wait for the coordinated main release or review a separate Search-only qualification and promotion route.
+- Production Staging and promotion require the normal main-bound release gates. Requalify the exact combined release candidate, rather than relying on results from a standalone preview.
 - No raw search analytics included. A separate opt-in and retention design is needed if analytics are requested.
 
 ## Local qualification
