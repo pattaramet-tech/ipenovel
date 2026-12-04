@@ -115,11 +115,11 @@ test.describe("@local-fixture IPE-069R5C navbar roles × viewports (local fixtur
     });
   }
 
-  test("guest: Login CTA visible, no More/Account menus, Browse is active", async ({ page }) => {
+  test("guest: Login CTA visible, no More/Account menus, Search is active", async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await gotoOk(page, "/novels");
-    await expect(page.locator(".ipe-public-nav").getByText(/เรียกดู|Browse/)).toBeVisible();
-    await expect(page.locator(".ipe-public-nav .ipe-nav-link-active")).toHaveText(/เรียกดู|Browse/);
+    await expect(page.locator(".ipe-public-nav").getByText(/^(ค้นหา|Search)$/)).toBeVisible();
+    await expect(page.locator(".ipe-public-nav .ipe-nav-link-active")).toHaveText(/^(ค้นหา|Search)$/);
     await expect(page.locator("#ipe-more-menu")).toHaveCount(0);
     await expect(page.locator("#ipe-account-menu")).toHaveCount(0);
     await expect(page.locator(".ipe-public-nav").getByText(/เข้าสู่ระบบ|Login/)).toBeVisible();
@@ -478,7 +478,7 @@ test.describe("@local-fixture IPE-069R5L-R4B consolidated navbar repairs", () =>
     await gotoOk(page, "/novels");
     const toggle = page.locator(".ipe-public-nav [aria-controls='ipe-mobile-navigation']");
     await toggle.click();
-    const item = page.locator("#ipe-mobile-navigation").getByRole("button", { name: /เรียกดู|Browse/ });
+    const item = page.locator("#ipe-mobile-navigation").getByRole("button", { name: /^(ค้นหา|Search)$/ });
     await item.focus();
     await page.keyboard.press("Enter");
     await expect(page.locator("#ipe-mobile-navigation")).toHaveCount(0);

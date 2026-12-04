@@ -257,7 +257,7 @@ export default function Navbar() {
   // move into the "More" dropdown (auth-gated exactly like before - no route
   // or permission is added or removed).
   const primaryLinks = [
-    { label: t("nav.browse"), href: "/novels", icon: BookOpen },
+    { label: t("nav.search"), href: "/novels", icon: BookOpen },
     { label: t("nav.myNovels"), href: "/my-novels", auth: true, icon: BookOpen },
     { label: t("nav.orders"), href: "/orders", auth: true, icon: ShoppingCart },
   ];
