@@ -317,7 +317,7 @@ export default function NovelsPage() {
             <Input
               aria-label={SMART_SEARCH ? (isThai ? "ค้นหานิยาย" : "Search novels") : undefined}
               placeholder={SMART_SEARCH
-                ? (isThai ? "ชื่อเรื่อง ผู้แต่ง แนว หรือชื่อตัวละคร" : "Title, author, genre or character")
+                ? (isThai ? "ค้นหานิยาย: ชื่อเรื่อง ผู้แต่ง แนว หรือตัวละคร" : "Search novels by title, author, genre or character")
                 : (isThai ? "ค้นหานิยาย..." : "Search novels...")}
               value={searchTerm}
               onChange={(e) => { setSearchTerm(e.target.value); setSuggestOpen(true); }}
