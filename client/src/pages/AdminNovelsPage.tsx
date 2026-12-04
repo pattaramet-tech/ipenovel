@@ -5,7 +5,8 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { trpc } from "@/lib/trpc";
 import { Edit2, Plus, Trash2, BookOpen, ChevronRight, Upload, X } from "lucide-react";
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect } from "react";
+import { useScopedPageSelection } from "@/lib/useScopedPageSelection";
 import { toast } from "sonner";
 import { SectionHeader, StatusBadge, EmptyState, FormSection } from "@/components/AdminComponents";
 import { useAuth } from "@/_core/hooks/useAuth";
@@ -21,6 +22,18 @@ export default function AdminNovelsPage() {
   const [editingNovelId, setEditingNovelId] = useState<number | null>(null);
   const [searchTerm, setSearchTerm] = useState("");
   const [publicationFilter, setPublicationFilter] = useState<"all" | "published" | "archived">("all");
+  const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const [draftFilter, setDraftFilter] = useState<"all" | "with" | "without">("all");
+  const [storyFilter, setStoryFilter] = useState<"all" | "finished" | "ongoing">("all");
+  const [order, setOrder] = useState<"recent" | "draft">("recent");
+  const [unmappedPackages, setUnmappedPackages] = useState(false);
+  const selection = useScopedPageSelection(JSON.stringify([searchTerm, publicationFilter, draftFilter, storyFilter, order, unmappedPackages]));
+  useEffect(() => {
+    const timer = setTimeout(() => setSearch(searchTerm.trim()), 350);
+    return () => clearTimeout(timer);
+  }, [searchTerm]);
+  useEffect(() => setPage(1), [search, publicationFilter, draftFilter, storyFilter, order, unmappedPackages]);
   // IPE-063R4 (P2-B): the create-form Author preview must show the
   // authoritative DB-effective pen name (admin.authorProfile.get), not the
   // session account name — the server stores the effective name on create.
@@ -46,10 +59,19 @@ export default function AdminNovelsPage() {
   const [isUploadingCover, setIsUploadingCover] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const { data: novels, isLoading, refetch } = trpc.admin.novels.list.useQuery(
-    undefined,
-    { enabled: isCatalogOperatorRole(user?.role) }
-  );
+  const { data: list, isLoading, isFetching, isError, refetch } = trpc.admin.novels.managementPage.useQuery({
+    page, pageSize: 50, search: search || undefined,
+    publication: publicationFilter === "all" ? undefined : publicationFilter,
+    draft: draftFilter === "all" ? undefined : draftFilter,
+    story: storyFilter === "all" ? undefined : storyFilter,
+    order, unmappedPackages: unmappedPackages || undefined,
+  }, { enabled: isCatalogOperatorRole(user?.role) });
+  const novels = list?.novels ?? [];
+  const totalPages = Math.max(1, list?.totalPages ?? 1);
+  useEffect(() => { if (list && page > totalPages) setPage(totalPages); }, [list, page, totalPages]);
+  const currentPageIds = novels.map(novel => novel.id);
+  const allChecked = currentPageIds.length > 0 && currentPageIds.every(id => selection.selected.has(id));
+  const someChecked = currentPageIds.some(id => selection.selected.has(id));
 
   const createMutation = trpc.admin.novels.create.useMutation({
     onSuccess: () => {
@@ -164,18 +186,6 @@ export default function AdminNovelsPage() {
     );
   }
 
-  const filteredNovels = novels?.filter((n: any) => {
-    const normalizedSearch = searchTerm.toLowerCase();
-    const matchesSearch =
-      n.title.toLowerCase().includes(normalizedSearch) ||
-      (n.author || "").toLowerCase().includes(normalizedSearch);
-    const matchesStatus = 
-      publicationFilter === "all" ||
-      (publicationFilter === "published" && n.publicationStatus === "published") ||
-      (publicationFilter === "archived" && n.publicationStatus === "archived");
-    return matchesSearch && matchesStatus;
-  }) || [];
-
   const handleCreate = () => {
     if (!formData.title) {
       toast.error("Title is required");
@@ -222,13 +232,13 @@ export default function AdminNovelsPage() {
   };
 
   return (
-    <AdminLayout>
+    <AdminLayout compactTheme>
       <div className="space-y-8">
         {/* Header */}
         <div className="flex items-center justify-between">
           <div>
-            <h1 className="text-3xl font-bold text-slate-900">Novels</h1>
-            <p className="text-slate-600 mt-1">Manage your novel catalog</p>
+            <h1 className="text-3xl font-bold text-foreground">จัดการนิยาย</h1>
+            <p className="text-slate-600 mt-1">จัดการรายการนิยายและติดตามฉบับร่าง</p>
           </div>
           <Button onClick={() => setIsCreating(!isCreating)} size="lg">
             <Plus className="w-5 h-5 mr-2" />
@@ -410,7 +420,7 @@ export default function AdminNovelsPage() {
                 : "border-transparent text-slate-600 hover:text-slate-900"
             }`}
           >
-            All Novels
+            นิยายทั้งหมด
           </button>
           <button
             onClick={() => setPublicationFilter("published")}
@@ -420,7 +430,7 @@ export default function AdminNovelsPage() {
                 : "border-transparent text-slate-600 hover:text-slate-900"
             }`}
           >
-            Published
+            เผยแพร่แล้ว
           </button>
           <button
             onClick={() => setPublicationFilter("archived")}
@@ -430,114 +440,108 @@ export default function AdminNovelsPage() {
                 : "border-transparent text-slate-600 hover:text-slate-900"
             }`}
           >
-            Archived
+            เก็บถาวร
           </button>
         </div>
 
         {/* Search Bar */}
-        <div className="flex gap-4">
+        <div className="flex flex-wrap items-end gap-3">
           <Input
-            placeholder="Search by title or author..."
+            aria-label="ค้นนิยาย"
+            placeholder="ค้นจากชื่อเรื่องหรือผู้แต่ง"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             className="max-w-md"
           />
+          <label className="grid gap-1 text-sm">ฉบับร่าง
+            <select className="rounded-md border bg-background p-2" value={draftFilter} onChange={e => setDraftFilter(e.target.value as typeof draftFilter)}>
+              <option value="all">ทั้งหมด</option><option value="with">มี Draft</option><option value="without">ไม่มี Draft</option>
+            </select>
+          </label>
+          <label className="grid gap-1 text-sm">สถานะเรื่อง
+            <select className="rounded-md border bg-background p-2" value={storyFilter} onChange={e => setStoryFilter(e.target.value as typeof storyFilter)}>
+              <option value="all">ทั้งหมด</option><option value="ongoing">ยังไม่จบ</option><option value="finished">จบแล้ว</option>
+            </select>
+          </label>
+          <label className="grid gap-1 text-sm">เรียงตาม
+            <select className="rounded-md border bg-background p-2" value={order} onChange={e => setOrder(e.target.value as typeof order)}>
+              <option value="recent">อัปเดตล่าสุด</option><option value="draft">Draft มากไปน้อย</option>
+            </select>
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={unmappedPackages} onChange={e => setUnmappedPackages(e.target.checked)} /> มีแพ็กที่ยังไม่มีรายการแยก
+          </label>
+        </div>
+        <div className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
+          <span>{(list?.total ?? 0).toLocaleString("th-TH")} เรื่อง</span>
+          <span role="status">เลือก {selection.selected.size} เรื่อง</span>
+          <Button size="sm" variant="outline" disabled={!selection.selected.size || selection.selected.size > 100 || isFetching || searchTerm.trim() !== search}
+            onClick={() => navigate(`/admin/episodes?status=draft&novels=${Array.from(selection.selected).join(",")}`)}>
+            เปิด Draft ของเรื่องที่เลือก (สูงสุด 100 เรื่อง)
+          </Button>
+          {selection.selected.size > 0 && <Button size="sm" variant="ghost" onClick={selection.clear}>ล้างที่เลือก</Button>}
         </div>
 
-        {/* Novels Table */}
         {isLoading ? (
-          <div className="space-y-4">
-            {[...Array(5)].map((_, i) => (
-              <Skeleton key={i} className="h-20" />
-            ))}
-          </div>
-        ) : !filteredNovels || filteredNovels.length === 0 ? (
-          <EmptyState
-            icon={BookOpen}
-            title="No Novels"
-            description={searchTerm ? "No novels match your search" : "No novels yet. Create one to get started"}
-            action={!searchTerm ? <Button onClick={() => setIsCreating(true)}>Create First Novel</Button> : undefined}
-          />
+          <div className="space-y-2">{[1,2,3,4,5].map(i => <Skeleton key={i} className="h-10" />)}</div>
+        ) : isError ? (
+          <div role="alert" className="flex items-center gap-3">โหลดนิยายไม่สำเร็จ <Button onClick={() => void refetch()}>ลองใหม่</Button></div>
+        ) : novels.length === 0 ? (
+          <EmptyState icon={BookOpen} title="ไม่พบนิยาย" description="ไม่มีนิยายที่ตรงกับตัวกรอง" />
         ) : (
-          <div className="max-w-full overflow-x-auto rounded-lg border border-slate-200" role="region" aria-label="Novels table" tabIndex={0}>
-            <table className="w-full min-w-[64rem]">
-              <thead className="bg-slate-100 border-b border-slate-200">
-                <tr>
-                  <th className="px-6 py-3 text-left text-sm font-semibold text-slate-700">Title</th>
-                  <th className="px-6 py-3 text-left text-sm font-semibold text-slate-700">Author</th>
-                  <th className="px-6 py-3 text-left text-sm font-semibold text-slate-700">Status</th>
-                  <th className="px-6 py-3 text-left text-sm font-semibold text-slate-700">Story</th>
-                  <th className="px-6 py-3 text-left text-sm font-semibold text-slate-700">สร้างเมื่อ</th>
-                  <th className="px-6 py-3 text-left text-sm font-semibold text-slate-700">อัปเดตล่าสุด</th>
-                  <th className="px-6 py-3 text-left text-sm font-semibold text-slate-700">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredNovels.map((novel: any) => (
-                  <tr key={novel.id} className="border-b border-slate-200 hover:bg-slate-50">
-                    <td className="px-6 py-4">
-                      <div className="flex items-center gap-3">
-                        {novel.coverImageUrl && (
-                          <SafeImage
-                            src={novel.coverImageUrl}
-                            alt={novel.title}
-                            className="w-10 h-14 object-cover rounded"
-                          />
-                        )}
-                        <span className="font-medium text-slate-900">{novel.title}</span>
-                      </div>
-                    </td>
-                    <td className="px-6 py-4">
-                      <span className="text-sm text-slate-700">{novel.author || "Unassigned"}</span>
-                    </td>
-                    <td className="px-6 py-4">
-                      <span className={`inline-block px-3 py-1 rounded-full text-sm font-medium ${
-                        novel.publicationStatus === "published"
-                          ? "bg-green-100 text-green-800"
-                          : "bg-yellow-100 text-yellow-800"
-                      }`}>
-                        {novel.publicationStatus === "published" ? "Published" : "Archived"}
-                      </span>
-                    </td>
-                    <td className="px-6 py-4">
-                      <span className="text-sm text-slate-600 capitalize">{novel.storyStatus}</span>
-                    </td>
-                    <td className="px-6 py-4 text-xs text-slate-600">{formatContentTimestamp(novel.createdAt) ?? "—"}</td>
-                    <td className="px-6 py-4 text-xs text-slate-600">{formatContentTimestamp(novel.displayUpdatedAt) ?? "—"}</td>
-                    <td className="px-6 py-4">
-                      <div className="flex items-center gap-2">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => handleEdit(novel)}
-                        >
-                          <Edit2 className="w-4 h-4" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => navigate(`/admin/novels/${novel.id}`)}
-                        >
-                          <ChevronRight className="w-4 h-4" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => {
-                            if (confirm("Delete this novel?")) {
+          <>
+            <div className="max-h-[68vh] overflow-auto rounded-lg border" role="region" aria-label="ตารางนิยาย" tabIndex={0}>
+              <table className="w-full min-w-[51rem] text-left text-sm">
+                <thead className="sticky top-0 z-10 bg-muted">
+                  <tr>
+                    <th scope="col" className="px-2 py-2"><input type="checkbox" aria-label="เลือกนิยายทั้งหมดในหน้านี้" checked={allChecked} disabled={isFetching || searchTerm.trim() !== search} ref={node => { if (node) node.indeterminate = someChecked && !allChecked; }} onChange={e => selection.update(currentPageIds, e.target.checked)} /></th>
+                    {["นิยาย", "สถานะ", "ตอนทั้งหมด", "เผยแพร่", "Draft", "แพ็ก", "อัปเดต", "จัดการ"].map(label => <th scope="col" className="whitespace-nowrap px-2 py-2" key={label}>{label}</th>)}
+                  </tr>
+                </thead>
+                <tbody>
+                  {novels.map(novel => (
+                    <tr key={novel.id} className="border-t hover:bg-muted/50">
+                      <td className="px-2 py-1"><input type="checkbox" aria-label={`เลือก ${novel.title}`} checked={selection.selected.has(novel.id)} disabled={isFetching || searchTerm.trim() !== search} onChange={e => selection.update([novel.id], e.target.checked)} /></td>
+                      <td className="px-2 py-1">
+                        <div className="flex items-center gap-2">
+                          {novel.coverImageUrl && <SafeImage src={novel.coverImageUrl} alt="" className="h-9 w-7 shrink-0 rounded object-cover" />}
+                          <div className="min-w-0 max-w-60">
+                            <div className="truncate font-medium" title={novel.title}>{novel.title}</div>
+                            <div className="truncate text-xs text-muted-foreground">{novel.author || "ไม่ระบุผู้แต่ง"}</div>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-2 text-xs">{novel.publicationStatus === "published" ? "เผยแพร่" : "เก็บถาวร"} · {novel.storyStatus === "finished" ? "จบแล้ว" : "ยังไม่จบ"}</td>
+                      <td className="px-2 tabular-nums">{novel.episodeCount}</td>
+                      <td className="px-2 tabular-nums">{novel.publishedCount}</td>
+                      <td className="px-2 tabular-nums">{novel.draftCount > 0
+                        ? <Button size="sm" variant="link" aria-label={`ดู Draft ${novel.title}`} onClick={() => navigate(`/admin/episodes/${novel.id}?status=draft`)}>{novel.draftCount}</Button>
+                        : 0}</td>
+                      <td className="px-2 tabular-nums">{novel.packageCount}</td>
+                      <td className="whitespace-nowrap px-2 text-xs text-muted-foreground">{formatContentTimestamp(novel.updatedAt) ?? "—"}</td>
+                      <td className="px-2">
+                        <div className="flex">
+                          <Button variant="ghost" size="sm" aria-label={`แก้ไข ${novel.title}`} onClick={() => handleEdit(novel)}><Edit2 className="w-4 h-4" /></Button>
+                          <Button variant="ghost" size="sm" aria-label={`จัดการ ${novel.title}`} onClick={() => navigate(`/admin/novels/${novel.id}`)}><ChevronRight className="w-4 h-4" /></Button>
+                          <Button variant="ghost" size="sm" aria-label={`ลบ ${novel.title}`} onClick={() => {
+                            if (confirm("ต้องการลบนิยายเรื่องนี้หรือไม่?")) {
+                              selection.update([novel.id], false);
                               deleteMutation.mutate({ novelId: novel.id });
                             }
-                          }}
-                        >
-                          <Trash2 className="w-4 h-4 text-red-600" />
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                          }}><Trash2 className="w-4 h-4 text-destructive" /></Button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="flex items-center justify-center gap-3">
+              <Button variant="outline" disabled={page <= 1 || isFetching} onClick={() => setPage(p => p - 1)}>ก่อนหน้า</Button>
+              <span className="text-sm text-muted-foreground">หน้า {page} / {totalPages}</span>
+              <Button variant="outline" disabled={page >= totalPages || isFetching} onClick={() => setPage(p => p + 1)}>ถัดไป</Button>
+            </div>
+          </>
         )}
       </div>
     </AdminLayout>

@@ -26,6 +26,7 @@ import {
 
 interface AdminLayoutProps {
   children: React.ReactNode;
+  compactTheme?: boolean;
 }
 
 /** A small, centered, non-alarming placeholder shown while auth is resolving or a redirect is about to happen - never "Access Denied", which would otherwise flash for every legitimately logged-in admin on every fresh page load. */
@@ -40,7 +41,7 @@ function CenteredStatus({ text }: { text: string }) {
   );
 }
 
-export default function AdminLayout({ children }: AdminLayoutProps) {
+export default function AdminLayout({ children, compactTheme = false }: AdminLayoutProps) {
   // Every admin page renders through this one layout, so setting
   // noindex,nofollow here covers the entire /admin/* section in one place
   // instead of touching each of the 20+ individual admin page components.
@@ -248,14 +249,14 @@ export default function AdminLayout({ children }: AdminLayoutProps) {
   );
 
   return (
-    <div className="min-h-screen overflow-x-clip bg-slate-50">
+    <div className={`min-h-screen overflow-x-clip bg-slate-50 ${compactTheme ? "dark:bg-background dark:text-foreground" : ""}`}>
       {/* Mobile Top Bar */}
-      <header className="fixed inset-x-0 top-0 z-40 flex h-14 items-center border-b border-slate-200 bg-white px-2 shadow-sm sm:px-3 lg:hidden">
+      <header className={`fixed inset-x-0 top-0 z-40 flex h-14 items-center border-b border-slate-200 bg-white px-2 shadow-sm sm:px-3 lg:hidden ${compactTheme ? "dark:border-border dark:bg-card" : ""}`}>
         <Sheet open={mobileMenuOpen} onOpenChange={setMobileMenuOpen}>
           <SheetTrigger asChild>
             <Button
               variant="outline"
-              className="mr-2 min-h-11 shrink-0 gap-2 border-slate-300 px-3 font-semibold text-slate-800 shadow-sm"
+              className={`mr-2 min-h-11 shrink-0 gap-2 border-slate-300 px-3 font-semibold text-slate-800 shadow-sm ${compactTheme ? "dark:border-border dark:text-foreground" : ""}`}
               aria-label="Open Admin Menu"
             >
               <Menu className="h-5 w-5" aria-hidden="true" />
@@ -273,7 +274,7 @@ export default function AdminLayout({ children }: AdminLayoutProps) {
             {navigation}
           </SheetContent>
         </Sheet>
-        <h1 className="min-w-0 flex-1 truncate text-base font-semibold text-slate-900">
+        <h1 className={`min-w-0 flex-1 truncate text-base font-semibold text-slate-900 ${compactTheme ? "dark:text-foreground" : ""}`}>
           {currentPageTitle}
         </h1>
       </header>
@@ -286,10 +287,10 @@ export default function AdminLayout({ children }: AdminLayoutProps) {
       {/* Main Content */}
       <main className="min-w-0 pt-14 lg:ml-64 lg:pt-0">
         {/* Top Bar (Desktop) */}
-        <div className="sticky top-0 z-30 hidden border-b border-slate-200 bg-white px-6 py-4 lg:block">
+        <div className={`sticky top-0 z-30 hidden border-b border-slate-200 bg-white px-6 py-4 lg:block ${compactTheme ? "dark:border-border dark:bg-card" : ""}`}>
           <div className="flex items-center justify-between">
             <div>
-              <h2 className="text-2xl font-bold text-slate-900">
+              <h2 className={`text-2xl font-bold text-slate-900 ${compactTheme ? "dark:text-foreground" : ""}`}>
                 {currentPageTitle}
               </h2>
             </div>
@@ -297,7 +298,7 @@ export default function AdminLayout({ children }: AdminLayoutProps) {
               <Button
                 variant="outline"
                 size="sm"
-                className="text-slate-700 border-slate-300 hover:bg-slate-100"
+                className={`text-slate-700 border-slate-300 hover:bg-slate-100 ${compactTheme ? "dark:text-foreground dark:border-border dark:hover:bg-muted" : ""}`}
                 asChild
               >
                 <a href="/">
@@ -306,10 +307,10 @@ export default function AdminLayout({ children }: AdminLayoutProps) {
                 </a>
               </Button>
               <div className="text-right">
-                <p className="text-sm font-medium text-slate-900">
+                <p className={`text-sm font-medium text-slate-900 ${compactTheme ? "dark:text-foreground" : ""}`}>
                   {user?.name || "Admin"}
                 </p>
-                <p className="text-xs text-slate-600">
+                <p className={`text-xs text-slate-600 ${compactTheme ? "dark:text-foreground" : ""}`}>
                   {user?.role || "admin"}
                 </p>
               </div>

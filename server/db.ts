@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { SPLIT_MAPPING_DERIVATION } from "../shared/packageSplitMapping";
 import { readOwnedChapterWalletReceipts, readOwnedOrderReceipts } from "./services/purchaseHistory";
 import { isReceiptId } from "../shared/purchaseHistory";
 import { claimProviderTransaction, parseProviderSnapshot } from "./payments/providerClaim";
@@ -18,6 +19,7 @@ import {
   authIdentities,
   novels,
   episodes,
+  packageChapterMappings,
   episodePurchases,
   readingProgress,
   categories,
@@ -837,6 +839,81 @@ export async function getCategoriesByNovelId(novelId: number) {
  * the admin novel-manage page, which otherwise has no reason to load any
  * episode data up front.
  */
+export async function getSplitDraftCounts(packageIds: number[]) {
+  const picked = Array.from(new Set(packageIds)).slice(0, 50);
+  const db = await getDb();
+  if (!db || !picked.length) return new Map<number, number>();
+  const rows = await db.select({
+    packageId: packageChapterMappings.packageEpisodeId,
+    total: count(),
+  }).from(packageChapterMappings).innerJoin(episodes, and(
+    eq(episodes.id, packageChapterMappings.chapterEpisodeId),
+    eq(episodes.novelId, packageChapterMappings.novelId),
+    eq(episodes.saleMode, "chapter"), eq(episodes.isPublished, false),
+  )).where(and(
+    inArray(packageChapterMappings.packageEpisodeId, picked),
+    eq(packageChapterMappings.derivation, SPLIT_MAPPING_DERIVATION),
+  )).groupBy(packageChapterMappings.packageEpisodeId);
+  return new Map(rows.map(row => [row.packageId, row.total]));
+}
+
+export type AdminNovelManagementParams = {
+  page?: number;
+  pageSize?: number;
+  search?: string;
+  publication?: "published" | "archived";
+  story?: "finished" | "ongoing";
+  draft?: "with" | "without";
+  unmappedPackages?: boolean;
+  order?: "draft" | "recent";
+  ownerUserId?: number;
+};
+
+export async function getAdminNovelManagementPage(params: AdminNovelManagementParams = {}) {
+  const page = Math.max(1, params.page ?? 1);
+  const pageSize = Math.min(100, Math.max(1, params.pageSize ?? 50));
+  const db = await getDb();
+  if (!db) return { novels: [], page, pageSize, total: 0, totalPages: 0 };
+  const stats = db.select({
+    novelId: episodes.novelId,
+    total: sql<number>`COUNT(*)`.mapWith(Number).as("episode_total"),
+    drafts: sql<number>`SUM(CASE WHEN ${episodes.isPublished} = FALSE THEN 1 ELSE 0 END)`.mapWith(Number).as("episode_drafts"),
+    published: sql<number>`SUM(CASE WHEN ${episodes.isPublished} = TRUE THEN 1 ELSE 0 END)`.mapWith(Number).as("episode_published"),
+    packages: sql<number>`SUM(CASE WHEN ${episodes.saleMode} = 'package' THEN 1 ELSE 0 END)`.mapWith(Number).as("episode_packages"),
+    unmapped: sql<number>`SUM(CASE WHEN ${episodes.saleMode} = 'package' AND NOT EXISTS (
+      SELECT 1 FROM ${packageChapterMappings}
+      WHERE ${packageChapterMappings.packageEpisodeId} = ${sql.identifier("episodes")}.${sql.identifier("id")}
+        AND ${packageChapterMappings.derivation} = ${SPLIT_MAPPING_DERIVATION}
+    ) THEN 1 ELSE 0 END)`.mapWith(Number).as("episode_unmapped_packages"),
+  }).from(episodes).groupBy(episodes.novelId).as("episode_stats");
+  const draftCount = sql<number>`COALESCE(${stats.drafts}, 0)`.mapWith(Number);
+  const conditions = [];
+  if (params.ownerUserId != null) conditions.push(eq(novels.authorUserId, params.ownerUserId));
+  if (params.publication) conditions.push(eq(novels.publicationStatus, params.publication));
+  if (params.story) conditions.push(eq(novels.storyStatus, params.story));
+  if (params.draft === "with") conditions.push(sql`${draftCount} > 0`);
+  if (params.draft === "without") conditions.push(sql`${draftCount} = 0`);
+  if (params.unmappedPackages) conditions.push(sql`COALESCE(${stats.unmapped}, 0) > 0`);
+  if (params.search?.trim()) {
+    const pattern = `%${params.search.trim()}%`;
+    conditions.push(or(like(novels.title, pattern), like(novels.author, pattern)));
+  }
+  const where = and(...conditions);
+  const rows = await db.select({
+    ...getTableColumns(novels),
+    episodeCount: sql<number>`COALESCE(${stats.total}, 0)`.mapWith(Number),
+    draftCount,
+    publishedCount: sql<number>`COALESCE(${stats.published}, 0)`.mapWith(Number),
+    packageCount: sql<number>`COALESCE(${stats.packages}, 0)`.mapWith(Number),
+  }).from(novels).leftJoin(stats, eq(stats.novelId, novels.id)).where(where)
+    .orderBy(...(params.order === "draft" ? [desc(draftCount)] : []), desc(novels.updatedAt), asc(novels.id))
+    .limit(pageSize).offset((page - 1) * pageSize);
+  const [{ total }] = params.draft || params.unmappedPackages
+    ? await db.select({ total: count() }).from(novels).leftJoin(stats, eq(stats.novelId, novels.id)).where(where)
+    : await db.select({ total: count() }).from(novels).where(where);
+  return { novels: rows, total, page, pageSize, totalPages: Math.ceil(total / pageSize) };
+}
+
 export async function getNovelEpisodeStats(novelId: number) {
   const empty = { episodeCount: 0, packageCount: 0, chapterCount: 0, publishedCount: 0, draftCount: 0 };
   const db = await getDb();
@@ -1046,6 +1123,18 @@ export interface AdminEpisodesListParams {
   page?: number;
   pageSize?: number;
   novelId?: number;
+  novelIds?: number[];
+  episodeIds?: number[];
+  episodeFrom?: number;
+  episodeTo?: number;
+  splitOnly?: boolean;
+  sourcePackageId?: number;
+  contentState?: "with" | "without";
+  recovery?: "before_latest" | "between";
+  includeSplitOrigin?: boolean;
+  dateFrom?: string;
+  dateTo?: string;
+  dateField?: "created" | "updated" | "published";
   search?: string;
   sortBy?: "createdAt" | "updatedAt" | "episodeNumber" | "title" | "sortOrder";
   sortOrder?: "asc" | "desc";
@@ -1071,71 +1160,160 @@ export async function getAdminEpisodesList(params: AdminEpisodesListParams = {})
     return { episodes: [], total: 0, page, pageSize, totalPages: 0 };
   }
 
-  const offset = (page - 1) * pageSize;
+  return db.transaction(async db => {
+    const offset = (page - 1) * pageSize;
 
-  const conditions = [];
-  if (params.novelId) conditions.push(eq(episodes.novelId, params.novelId));
-  if (params.saleMode) conditions.push(eq(episodes.saleMode, params.saleMode));
-  if (params.isPublished !== undefined) conditions.push(eq(episodes.isPublished, params.isPublished));
-  if (params.search?.trim()) {
-    const pattern = `%${params.search.trim()}%`;
-    conditions.push(or(like(episodes.title, pattern), like(episodes.episodeNumber, pattern)));
-  }
-  if (params.ownerUserId != null) conditions.push(eq(novels.authorUserId, params.ownerUserId));
-  const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+    const conditions = [];
+    if (params.novelId) conditions.push(eq(episodes.novelId, params.novelId));
+    if (params.novelIds?.length) conditions.push(inArray(episodes.novelId, params.novelIds));
+    if (params.episodeIds?.length) conditions.push(inArray(episodes.id, params.episodeIds));
+    // Non-numeric package ranges are not silently cast to a single chapter number.
+    const numericEpisode = sql`CASE WHEN ${episodes.episodeNumber} REGEXP '^[0-9]{1,14}([.][0-9]{1,6})?$' THEN CAST(${episodes.episodeNumber} AS DECIMAL(20,6)) ELSE NULL END`;
+    if (params.episodeFrom !== undefined) conditions.push(sql`${numericEpisode} >= ${params.episodeFrom}`);
+    if (params.episodeTo !== undefined) conditions.push(sql`${numericEpisode} <= ${params.episodeTo}`);
+    if (params.dateFrom || params.dateTo) {
+      const field = params.dateField === "published" ? episodes.publishedAt : params.dateField === "updated" ? episodes.updatedAt : episodes.createdAt;
+      if (params.dateFrom) conditions.push(gte(field, new Date(`${params.dateFrom}T00:00:00+07:00`)));
+      if (params.dateTo) conditions.push(lt(field, new Date(new Date(`${params.dateTo}T00:00:00+07:00`).getTime() + 86400000)));
+    }
+    if (params.splitOnly || params.sourcePackageId) {
+      conditions.push(sql`EXISTS (
+        SELECT 1 FROM ${packageChapterMappings}
+        WHERE ${packageChapterMappings.chapterEpisodeId} = ${episodes.id}
+          AND ${packageChapterMappings.novelId} = ${episodes.novelId}
+          AND ${packageChapterMappings.derivation} = ${SPLIT_MAPPING_DERIVATION}
+          ${params.sourcePackageId ? sql`AND ${packageChapterMappings.packageEpisodeId} = ${params.sourcePackageId}` : sql``}
+      )`);
+    }
+    if (params.contentState) {
+      // SQL reports presence only; never return the episode text in management reads.
+      const hasText = sql`(${episodes.content} IS NOT NULL AND ${episodes.content} <> '')`;
+      conditions.push(params.contentState === "with" ? hasText : sql`NOT ${hasText}`);
+    }
+    // Aggregate the published neighborhood once, not once per matching draft.
+    const recoveryBounds = params.recovery ? (() => {
+      const neighbor = alias(episodes, "published_neighbor");
+      const number = sql`CASE WHEN ${neighbor.episodeNumber} REGEXP '^[0-9]{1,14}([.][0-9]{1,6})?$' THEN CAST(${neighbor.episodeNumber} AS DECIMAL(20,6)) ELSE NULL END`;
+      return db.select({
+        novelId: neighbor.novelId,
+        earliest: sql`MIN(${number})`.as("min_published_number"),
+        latest: sql`MAX(${number})`.as("max_published_number"),
+      }).from(neighbor).where(and(
+        eq(neighbor.saleMode, "chapter"), eq(neighbor.isPublished, true),
+        or(isNull(neighbor.publishedAt), sql`${neighbor.publishedAt} <= CURRENT_TIMESTAMP`),
+        params.novelId ? eq(neighbor.novelId, params.novelId) : undefined,
+        params.novelIds?.length ? inArray(neighbor.novelId, params.novelIds) : undefined,
+      )).groupBy(neighbor.novelId).as("published_bounds");
+    })() : undefined;
+    if (recoveryBounds) {
+      conditions.push(eq(episodes.isPublished, false), eq(episodes.saleMode, "chapter"),
+        sql`${recoveryBounds.latest} > ${numericEpisode}`);
+      if (params.recovery === "between") conditions.push(sql`${recoveryBounds.earliest} < ${numericEpisode}`);
+    }
+    if (params.saleMode) conditions.push(eq(episodes.saleMode, params.saleMode));
+    if (params.isPublished !== undefined) conditions.push(eq(episodes.isPublished, params.isPublished));
+    if (params.search?.trim()) {
+      const pattern = `%${params.search.trim()}%`;
+      conditions.push(or(like(episodes.title, pattern), like(episodes.episodeNumber, pattern)));
+    }
+    if (params.ownerUserId != null) conditions.push(eq(novels.authorUserId, params.ownerUserId));
+    const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
 
-  const sortColumns = {
-    createdAt: episodes.createdAt,
-    updatedAt: episodes.updatedAt,
-    episodeNumber: episodes.episodeNumber,
-    title: episodes.title,
-    sortOrder: episodes.sortOrder,
-  } as const;
-  const sortColumn = sortColumns[params.sortBy ?? "createdAt"] ?? episodes.createdAt;
-  const orderFn = params.sortOrder === "asc" ? asc : desc;
-
-  let listQuery: any = db
-    .select({
-      id: episodes.id,
-      novelId: episodes.novelId,
-      novelTitle: novels.title,
-      episodeNumber: episodes.episodeNumber,
-      title: episodes.title,
-      description: episodes.description,
-      price: episodes.price,
-      isFree: episodes.isFree,
-      saleMode: episodes.saleMode,
-      isPublished: episodes.isPublished,
-      publishedAt: episodes.publishedAt,
-      sortOrder: episodes.sortOrder,
-      wordCount: episodes.wordCount,
+    const sortColumns = {
       createdAt: episodes.createdAt,
       updatedAt: episodes.updatedAt,
-      hasContent: sql<boolean>`(${episodes.content} IS NOT NULL AND ${episodes.content} != '')`,
-      contentLength: sql<number>`COALESCE(LENGTH(${episodes.content}), 0)`,
-      hasLegacyFile: sql<boolean>`(${episodes.fileUrl} IS NOT NULL AND ${episodes.fileUrl} != '')`,
-    })
-    .from(episodes)
-    .leftJoin(novels, eq(episodes.novelId, novels.id));
-  if (whereClause) listQuery = listQuery.where(whereClause);
-  listQuery = listQuery.orderBy(orderFn(sortColumn)).limit(pageSize).offset(offset);
+      episodeNumber: episodes.episodeNumber,
+      title: episodes.title,
+      sortOrder: episodes.sortOrder,
+    } as const;
+    const sortColumn = sortColumns[params.sortBy ?? "createdAt"] ?? episodes.createdAt;
+    const orderFn = params.sortOrder === "asc" ? asc : desc;
 
-  let countQuery: any = db.select({ total: count() }).from(episodes);
-  if (params.ownerUserId != null) {
-    countQuery = countQuery.innerJoin(novels, eq(episodes.novelId, novels.id));
-  }
-  if (whereClause) countQuery = countQuery.where(whereClause);
+    const metadata = (ids: number[]) => db
+      .select({
+        id: episodes.id,
+        novelId: episodes.novelId,
+        novelTitle: novels.title,
+        episodeNumber: episodes.episodeNumber,
+        title: episodes.title,
+        description: episodes.description,
+        price: episodes.price,
+        isFree: episodes.isFree,
+        saleMode: episodes.saleMode,
+        isPublished: episodes.isPublished,
+        publishedAt: episodes.publishedAt,
+        sortOrder: episodes.sortOrder,
+        wordCount: episodes.wordCount,
+        createdAt: episodes.createdAt,
+        updatedAt: episodes.updatedAt,
+        hasContent: sql<boolean>`(${episodes.content} IS NOT NULL AND ${episodes.content} != '')`,
+        contentLength: sql<number>`COALESCE(LENGTH(${episodes.content}), 0)`,
+        hasLegacyFile: sql<boolean>`(${episodes.fileUrl} IS NOT NULL AND ${episodes.fileUrl} != '')`,
+      })
+      .from(episodes)
+      .leftJoin(novels, eq(episodes.novelId, novels.id))
+      .where(inArray(episodes.id, ids));
+    // Pick stable page IDs before evaluating content presence/length. Keeping
+    // blob-backed expressions out of the filtered/sorted query avoids scanning
+    // them for every matching chapter just to render one bounded page.
+    let listQuery: any = db.select({ id: episodes.id }).from(episodes);
+    if (params.ownerUserId != null) listQuery = listQuery.innerJoin(novels, eq(episodes.novelId, novels.id));
+    if (recoveryBounds) listQuery = listQuery.innerJoin(recoveryBounds, eq(recoveryBounds.novelId, episodes.novelId));
+    if (whereClause) listQuery = listQuery.where(whereClause);
+    listQuery = listQuery.orderBy(
+      ...(params.sortBy === "episodeNumber"
+        ? [asc(sql`${numericEpisode} IS NULL`), orderFn(numericEpisode), orderFn(episodes.episodeNumber)]
+        : [orderFn(sortColumn)]),
+      asc(episodes.id),
+    ).limit(pageSize).offset(offset);
 
-  const [rows, countRows] = await Promise.all([listQuery, countQuery]);
-  const total = Number(countRows[0]?.total) || 0;
+    let countQuery: any = db.select({ total: count() }).from(episodes);
+    if (params.ownerUserId != null) {
+      countQuery = countQuery.innerJoin(novels, eq(episodes.novelId, novels.id));
+    }
+    if (recoveryBounds) countQuery = countQuery.innerJoin(recoveryBounds, eq(recoveryBounds.novelId, episodes.novelId));
+    if (whereClause) countQuery = countQuery.where(whereClause);
 
-  return {
-    episodes: rows,
-    total,
-    page,
-    pageSize,
-    totalPages: Math.max(1, Math.ceil(total / pageSize)),
-  };
+    const [pageIds, countRows] = await Promise.all([listQuery, countQuery]);
+    const ids: number[] = pageIds.map((row: { id: number }) => row.id);
+    const result = ids.length ? await metadata(ids) : [];
+    const hydrated = new Map(result.map(row => [row.id, row]));
+    const rows = ids.flatMap(id => {
+      const row = hydrated.get(id);
+      return row ? [{ ...row, splitOriginRanges: [] as string[] }] : [];
+    });
+    if (params.includeSplitOrigin && rows.length) {
+      const origins = alias(episodes, "origin_package");
+      const mappings = await db.select({
+        id: packageChapterMappings.chapterEpisodeId,
+        packageId: packageChapterMappings.packageEpisodeId,
+        range: origins.episodeNumber,
+      }).from(packageChapterMappings).innerJoin(origins, and(
+        eq(origins.id, packageChapterMappings.packageEpisodeId),
+        eq(origins.novelId, packageChapterMappings.novelId),
+        eq(origins.saleMode, "package"),
+      )).where(and(
+        inArray(packageChapterMappings.chapterEpisodeId, rows.map((r: { id: number }) => r.id)),
+        eq(packageChapterMappings.derivation, SPLIT_MAPPING_DERIVATION),
+      )).orderBy(asc(packageChapterMappings.packageEpisodeId));
+      const byId = new Map<number, string[]>();
+      for (const mapping of mappings) {
+        const ranges = byId.get(mapping.id) ?? [];
+        if (!ranges.includes(mapping.range)) ranges.push(mapping.range);
+        byId.set(mapping.id, ranges);
+      }
+      for (const row of rows) row.splitOriginRanges = byId.get(row.id) ?? [];
+    }
+    const total = Number(countRows[0]?.total) || 0;
+
+    return {
+      episodes: rows,
+      total,
+      page,
+      pageSize,
+      totalPages: Math.max(1, Math.ceil(total / pageSize)),
+    };
+  }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 
 export async function createEpisode(data: {

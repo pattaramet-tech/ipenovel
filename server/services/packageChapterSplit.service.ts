@@ -46,7 +46,8 @@ import {
 
 export type DbHandle = any;
 
-export const SPLIT_MAPPING_DERIVATION = "content_heading_split";
+import { SPLIT_MAPPING_DERIVATION } from "../../shared/packageSplitMapping";
+export { SPLIT_MAPPING_DERIVATION } from "../../shared/packageSplitMapping";
 const PRICE_RE = /^\d{1,8}(\.\d{1,2})?$/;
 
 export type PackageSplitErrorCode =
