@@ -17,6 +17,7 @@ import * as db from "./db";
 import { listOwnedChapterPurchases } from "./services/purchaseHistory";
 import { readFinancialDashboard } from "./services/financialAnalytics";
 import { readPublicWeeklyNovels, readAdminWeeklyNovels, weeklyNovelRange } from "./services/weeklyNovelRanking";
+import { historicalSalesInputSchema, historicalSalesRange, readHistoricalSalesReport } from "./services/historicalSalesReport";
 import { salesRange } from "./services/financialAnalyticsDomain";
 import { customerMonthRange } from "./services/monthlyCustomerRankingDomain";
 import { readMonthlyCustomerRanking } from "./services/monthlyCustomerRanking";
@@ -3870,6 +3871,18 @@ export const appRouter = router({
         if(!database)throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"SALES_DATABASE_UNAVAILABLE"});
         try{return await readCampaignHistory(database,input.month);}
         catch(error){if(error instanceof CampaignError)throw new TRPCError({code:"BAD_REQUEST",message:error.message});throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"CAMPAIGN_HISTORY_FAILED"});}
+      }),
+      historicalSales: adminProcedure.input(historicalSalesInputSchema).query(async ({input})=>{
+        const now=new Date();
+        try{historicalSalesRange(input,now);}
+        catch{throw new TRPCError({code:"BAD_REQUEST",message:"INVALID_SALES_RANGE"});}
+        const database=await db.getDb();
+        if(!database)throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"SALES_DATABASE_UNAVAILABLE"});
+        try{return await readHistoricalSalesReport(database,input,now);}
+        catch(error){
+          if(error instanceof Error&&error.message==="SALES_REPORT_TOO_LARGE")throw new TRPCError({code:"PAYLOAD_TOO_LARGE",message:"SALES_REPORT_TOO_LARGE"});
+          throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"HISTORICAL_REPORT_UNAVAILABLE"});
+        }
       }),
       weeklyTopNovels: adminProcedure.input(z.object({weekStart:z.string().length(10).optional()}).strict()).query(async ({input}) => {
         const now=new Date();

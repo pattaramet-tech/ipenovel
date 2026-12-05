@@ -3,6 +3,7 @@ import AdminLayout from "@/components/AdminLayout";
 import MonthlyCustomerRanking from "@/components/MonthlyCustomerRanking";
 import CustomerCouponCampaign from "@/components/CustomerCouponCampaign";
 import AdminWeeklyNovels from "@/components/AdminWeeklyNovels";
+import HistoricalSalesReports from "@/components/HistoricalSalesReports";
 import { trpc } from "@/lib/trpc";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -58,6 +59,7 @@ export default function AdminAnalyticsPage(){
       <MonthlyCustomerRanking/>
       <CustomerCouponCampaign/>
       <AdminWeeklyNovels/>
+      <HistoricalSalesReports/>
       {report.isLoading&&<p role="status">กำลังคำนวณยอดจากข้อมูลการเงิน...</p>}
       {report.isError&&<Card className="p-4 text-sm text-destructive" role="alert">โหลดรายงานไม่สำเร็จ {report.error.message==="SALES_REPORT_TOO_LARGE"?"ช่วงข้อมูลใหญ่เกินขีดจำกัด กรุณาเลือกช่วงสั้นลง":""} <Button size="sm" variant="outline" onClick={()=>report.refetch()}>ลองใหม่</Button></Card>}
       {data&&!report.isError&&<>

@@ -145,7 +145,7 @@ export async function readFinancialDashboard(database:Database,input:SalesSelect
     const snapshot=aggregateSales(facts,range,options.detailDay);
     const novels=await enrichRanking(tx,snapshot,options.limit??20);
     const prior=previous?aggregateSales(facts,previous):null;
-    const {customers:_,ranking:__,...report}=snapshot;
+    const {customers:_,ranking:__,monthly:___,...report}=snapshot;
     return {...report,novels,previous:prior?{range:prior.range,totals:prior.totals,issues:prior.issues}:null,
       stats:{totalRevenue:report.totals.novelNet/100,totalPurchases:snapshot.ranking.reduce((n,x)=>n+x.purchaseCount,0),novelCount:snapshot.ranking.filter(x=>x.purchaseCount>0).length},
       methodology:"sales-v1",timezone:"Asia/Bangkok" as const};
