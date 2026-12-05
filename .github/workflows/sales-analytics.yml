@@ -1,9 +1,11 @@
 name: Sales Analytics Qualification
 on:
   pull_request:
-    branches: [main]
+    branches: [main, feat/sales-analytics]
     paths:
       - 'server/services/financialAnalytics*'
+      - 'server/services/monthlyCustomerRanking*'
+      - 'client/src/components/MonthlyCustomerRanking.tsx'
       - 'server/analytics-top-selling.integration.test.ts'
       - 'server/db.ts'
       - 'server/routers.ts'
@@ -58,7 +60,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - name: Financial arithmetic and calendar unit tests
-        run: pnpm exec vitest run -c vitest.config.ts server/services/financialAnalyticsDomain.test.ts
+        run: pnpm exec vitest run -c vitest.config.ts server/services/financialAnalyticsDomain.test.ts server/services/monthlyCustomerRankingDomain.test.ts
       - run: pnpm test:db:prepare
       - name: Representative HTTP benchmark (disposable database)
         env:

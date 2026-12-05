@@ -17,6 +17,8 @@ import * as db from "./db";
 import { listOwnedChapterPurchases } from "./services/purchaseHistory";
 import { readFinancialDashboard } from "./services/financialAnalytics";
 import { salesRange } from "./services/financialAnalyticsDomain";
+import { customerMonthRange } from "./services/monthlyCustomerRankingDomain";
+import { readMonthlyCustomerRanking } from "./services/monthlyCustomerRanking";
 import type { Novel } from "../drizzle/schema";
 import { resolvePublishedEpisodeDisplayUpdatedAt } from "./novelDisplayTimestamp";
 import * as leaseService from "./services/readingLease";
@@ -3841,6 +3843,24 @@ export const appRouter = router({
           if (!database) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "SALES_DATABASE_UNAVAILABLE" });
           const report = await readFinancialDashboard(database, input, { limit: input.limit });
           return { novels: report.novels, stats: report.stats, issues: report.issues };
+        }),
+      monthlyCustomers: adminProcedure
+        .input(z.object({
+          month: z.string().length(7),
+          metric: z.enum(["cashReceipts", "novelNet", "topupPrincipal"]).default("cashReceipts"),
+        }))
+        .query(async ({ input }) => {
+          const now = new Date();
+          try { customerMonthRange(input.month, now); }
+          catch { throw new TRPCError({code:"BAD_REQUEST",message:"INVALID_CUSTOMER_MONTH"}); }
+          const database = await db.getDb();
+          if (!database) throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"SALES_DATABASE_UNAVAILABLE"});
+          try { return await readMonthlyCustomerRanking(database,input.month,input.metric,now); }
+          catch(error) {
+            if(error instanceof Error && error.message==="SALES_REPORT_TOO_LARGE")
+              throw new TRPCError({code:"PAYLOAD_TOO_LARGE",message:"SALES_REPORT_TOO_LARGE"});
+            throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"SALES_REPORT_UNAVAILABLE"});
+          }
         }),
       dailyRevenue: adminProcedure
         .input(z.object({

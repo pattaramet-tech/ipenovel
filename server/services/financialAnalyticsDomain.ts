@@ -71,6 +71,12 @@ export function allocateSatang(total:number,weights:number[]):number[] {
   if(rest)throw new Error("INVALID_ALLOCATION");
   return result;
 }
+export type CustomerSales = {
+  userId: number; directOrders: number; topupPrincipal: number; novelNet: number;
+  orderNet: number; walletOrders: number; chapterSpend: number; walletRefund: number;
+  pointsDiscount: number; couponDiscount: number; topupBonus: number;
+  orders: number; topups: number; chapters: number;
+};
 export type SaleItem={id:number;novelId:number;episodeId:number;unitPrice:unknown;discountAmount:unknown;finalPrice:unknown};
 export type OrderFact={id:number;userId:number|null;subtotal:unknown;discountAmount:unknown;pointsDiscountAmount:unknown;totalAmount:unknown;status:string;paymentStatus:string;paymentState:string|null;source:string|null;at:number|null;items:SaleItem[];wallet:LedgerFact[];points:PointFact[]};
 export type LedgerFact={id:number;userId:number;type:string;referenceType:string|null;referenceId:number|null;amount:unknown;at:number|null};
@@ -111,7 +117,7 @@ export function orderAllocation(o:OrderFact) {
 export function aggregateSales(input:SalesInput,range:SalesRange,detailDay?:string) {
   const overall=bucket(), days=new Map<string,Bucket>(), issues=new Map<string,Issue>(), details:SalesDetail[]=[];
   const novels=new Map<number,{novelId:number;net:number;purchaseCount:number;episodes:Set<number>;buyers:Set<number>}>();
-  const customers=new Map<number,{userId:number;directOrders:number;topupPrincipal:number;novelNet:number}>();
+  const customers=new Map<number,CustomerSales>();
   const links=new Map<number,number>(), unresolved=new Set<number>();
   for(const m of input.merges){
     if(m.status==="cancelled")continue;
@@ -138,7 +144,12 @@ export function aggregateSales(input:SalesInput,range:SalesRange,detailDay?:stri
     if(buyer!==null){overall.buyers.add(buyer);d.buyers.add(buyer);}
     if(detailDay===day)details.push({kind,id,day,amount,userId:buyer});
   };
-  const customer=(uid:number|null,values:Partial<{directOrders:number;topupPrincipal:number;novelNet:number}>)=>{if(uid===null)return;const c=customers.get(uid)??{userId:uid,directOrders:0,topupPrincipal:0,novelNet:0};for(const [k,v] of Object.entries(values))if(v!==undefined){const key=k as "directOrders"|"topupPrincipal"|"novelNet";c[key]=sum([c[key],v]);}customers.set(uid,c);};
+  const customer=(uid:number|null,values:Partial<Omit<CustomerSales,"userId">>)=>{
+    if(uid===null)return;
+    const c=customers.get(uid)??{userId:uid,directOrders:0,topupPrincipal:0,novelNet:0,orderNet:0,walletOrders:0,chapterSpend:0,walletRefund:0,pointsDiscount:0,couponDiscount:0,topupBonus:0,orders:0,topups:0,chapters:0};
+    for(const [k,v] of Object.entries(values))if(v!==undefined){const key=k as keyof Omit<CustomerSales,"userId">;c[key]=sum([c[key],v]);}
+    customers.set(uid,c);
+  };
   const novel=(novelId:number,episodeId:number,amount:number,uid:number|null,purchase:boolean)=>{const n=novels.get(novelId)??{novelId,net:0,purchaseCount:0,episodes:new Set<number>(),buyers:new Set<number>()};n.net=sum([n.net,amount]);if(purchase){n.purchaseCount++;n.episodes.add(episodeId);if(uid!==null&&amount>0)n.buyers.add(uid);}novels.set(novelId,n);};
   const accounted=new Set<number>(), accountedPoints=new Set<number>(), seenOrders=new Set<number>(), seenTopups=new Set<number>(), seenChapters=new Set<number>();
   for(const o of input.orders) {
@@ -165,7 +176,7 @@ export function aggregateSales(input:SalesInput,range:SalesRange,detailDay?:stri
       if(!wallet&&!direct&&a.net>0)issue("ORDER_CHANNEL_UNVERIFIED",a.net);
       if(!pointsOk)issue("ORDER_POINTS_LEDGER_MISMATCH",a.points);
       emit(o.at,{orderGross:a.gross,couponDiscount:a.coupon,pointsDiscount:a.points,pointsUsed:pointsOk?a.points:0,orderNet:a.net,directOrders:direct?a.net:0,walletOrders:wallet?a.net:0,unknownChannelOrders:!wallet&&!direct?a.net:0,novelNet:a.net,cashReceipts:direct?a.net:0,orders:1},a.net>0?uid:null,"order",o.id,a.net);
-      customer(uid,{directOrders:direct?a.net:0,novelNet:a.net});
+      customer(uid,{directOrders:direct?a.net:0,novelNet:a.net,orderNet:a.net,walletOrders:wallet?a.net:0,pointsDiscount:a.points,couponDiscount:a.coupon,orders:1});
       for(const i of a.items)novel(i.novelId,i.episodeId,i.net,uid,true);
     }
     // Refunds are dated ledger movements, never inferred from order status.
@@ -175,7 +186,7 @@ export function aggregateSales(input:SalesInput,range:SalesRange,detailDay?:stri
       const amount=safeAmount(w.amount);const ok=wallet&&same(w.userId,o.userId)&&w.at!>=o.at&&amount>0&&amount<=refundable;
       if(!ok){if(inSalesRange(w.at,range))issue("ORDER_REFUND_UNVERIFIED",amount);continue;}
       accounted.add(w.id);const alloc=allocateSatang(amount,remaining);remaining=remaining.map((v,i)=>v-alloc[i]);refundable-=amount;
-      if(inSalesRange(w.at,range)){emit(w.at!,{walletRefund:amount,orderRefund:amount,novelNet:-amount},null,"order_refund",w.id,amount);customer(uid,{novelNet:-amount});a.items.forEach((i,j)=>novel(i.novelId,i.episodeId,-alloc[j],null,false));}
+      if(inSalesRange(w.at,range)){emit(w.at!,{walletRefund:amount,orderRefund:amount,novelNet:-amount},null,"order_refund",w.id,amount);customer(uid,{novelNet:-amount,walletRefund:amount});a.items.forEach((i,j)=>novel(i.novelId,i.episodeId,-alloc[j],null,false));}
     }
     let pointsRemaining=pointsOk?a.points:0;
     for(const p of o.points.filter(p=>p.type==="refund"&&p.at!==null&&p.at<=range.asOf).sort((a,b)=>a.at!-b.at!||a.id-b.id)){
@@ -196,7 +207,7 @@ export function aggregateSales(input:SalesInput,range:SalesRange,detailDay?:stri
       if(relevant||t.wallet.some(w=>inSalesRange(w.at,range)))issue("TOPUP_CREDIT_UNVERIFIED",principal);continue;
     }
     accounted.add(credits[0].id);
-    if(relevant){emit(t.at,{topupPrincipal:principal,topupBonus:bonus,cashReceipts:principal,topups:1},null,"topup",t.id,principal);customer(uid,{topupPrincipal:principal});}
+    if(relevant){emit(t.at,{topupPrincipal:principal,topupBonus:bonus,cashReceipts:principal,topups:1},null,"topup",t.id,principal);customer(uid,{topupPrincipal:principal,topupBonus:bonus,topups:1});}
   }
   // One actual debit can back at most one paid chapter record; detect legacy duplicates.
   const debitUses=new Map<number,number>(), chapterByRef=new Map<string,ChapterFact[]>();
@@ -210,7 +221,7 @@ export function aggregateSales(input:SalesInput,range:SalesRange,detailDay?:stri
     const valid=amount>0&&w!==null&&w.type==="debit"&&w.referenceType==="episode_purchase"&&w.referenceId===c.episodeId&&same(w.userId,c.userId)&&safeAmount(w.amount)===amount&&w.at!==null&&w.at<=range.asOf&&debitUses.get(w.id)===1;
     if(!valid){if(inSalesRange(at,range))issue("CHAPTER_DEBIT_UNVERIFIED",amount);continue;}
     accounted.add(w.id);const uid=canonical(c.userId);
-    if(inSalesRange(w.at,range)){emit(w.at!,{chapterSpend:amount,novelNet:amount,chapters:1},uid,"chapter",c.id,amount);customer(uid,{novelNet:amount});novel(c.novelId,c.episodeId,amount,uid,true);}
+    if(inSalesRange(w.at,range)){emit(w.at!,{chapterSpend:amount,novelNet:amount,chapters:1},uid,"chapter",c.id,amount);customer(uid,{novelNet:amount,chapterSpend:amount,chapters:1});novel(c.novelId,c.episodeId,amount,uid,true);}
     const key=w.userId+":"+c.episodeId;
     let refundable=amount;
     for(const refund of (refundsByRef.get(key)??[]).sort((a,b)=>a.at!-b.at!||a.id-b.id)){
@@ -218,7 +229,7 @@ export function aggregateSales(input:SalesInput,range:SalesRange,detailDay?:stri
       const n=safeAmount(refund.amount);
       if(chapterByRef.get(key)?.length!==1||refund.at<w.at!||n<=0||n>refundable){if(inSalesRange(refund.at,range))issue("CHAPTER_REFUND_UNVERIFIED",n);continue;}
       refundable-=n;accounted.add(refund.id);
-      if(inSalesRange(refund.at,range)){emit(refund.at,{walletRefund:n,chapterRefund:n,novelNet:-n},null,"chapter_refund",refund.id,n);customer(uid,{novelNet:-n});novel(c.novelId,c.episodeId,-n,null,false);}
+      if(inSalesRange(refund.at,range)){emit(refund.at,{walletRefund:n,chapterRefund:n,novelNet:-n},null,"chapter_refund",refund.id,n);customer(uid,{novelNet:-n,walletRefund:n});novel(c.novelId,c.episodeId,-n,null,false);}
     }
   }
   // Explicit audit trail for unclassified movements (including merged-away purchase records).

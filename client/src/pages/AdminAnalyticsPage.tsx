@@ -1,5 +1,6 @@
 import { useState } from "react";
 import AdminLayout from "@/components/AdminLayout";
+import MonthlyCustomerRanking from "@/components/MonthlyCustomerRanking";
 import { trpc } from "@/lib/trpc";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -52,6 +53,7 @@ export default function AdminAnalyticsPage(){
         </div>
         <p className="text-xs text-muted-foreground">{period==="custom"?custom.startDate+" ถึง "+custom.endDate:labels[period]} · ช่วงกำหนดเองสูงสุด 366 วัน</p>
       </Card>
+      <MonthlyCustomerRanking/>
       {report.isLoading&&<p role="status">กำลังคำนวณยอดจากข้อมูลการเงิน...</p>}
       {report.isError&&<Card className="p-4 text-sm text-destructive" role="alert">โหลดรายงานไม่สำเร็จ {report.error.message==="SALES_REPORT_TOO_LARGE"?"ช่วงข้อมูลใหญ่เกินขีดจำกัด กรุณาเลือกช่วงสั้นลง":""} <Button size="sm" variant="outline" onClick={()=>report.refetch()}>ลองใหม่</Button></Card>}
       {data&&!report.isError&&<>
