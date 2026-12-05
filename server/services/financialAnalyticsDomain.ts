@@ -114,8 +114,9 @@ export function orderAllocation(o:OrderFact) {
   }
   throw new Error("ORDER_ITEMS_MISMATCH");
 }
-export function aggregateSales(input:SalesInput,range:SalesRange,detailDay?:string,options:{verifiedNovelRanking?:boolean}={}) {
+export function aggregateSales(input:SalesInput,range:SalesRange,detailDay?:string,options:{verifiedNovelRanking?:boolean;monthlyBreakdown?:boolean}={}) {
   const overall=bucket(), days=new Map<string,Bucket>(), issues=new Map<string,Issue>(), details:SalesDetail[]=[];
+  const monthlyBuyers=new Map<string,Set<number>>();
   const novels=new Map<number,{novelId:number;net:number;purchaseCount:number;episodes:Set<number>;buyers:Set<number>}>();
   const customers=new Map<number,CustomerSales>();
   const links=new Map<number,number>(), unresolved=new Set<number>();
@@ -141,7 +142,9 @@ export function aggregateSales(input:SalesInput,range:SalesRange,detailDay?:stri
     if(!inSalesRange(at,range))return;
     const day=dayOf(at);const d=days.get(day)??bucket();days.set(day,d);
     for(const [k,v] of Object.entries(values))if(v!==undefined){add(overall.totals,k as keyof SalesTotals,v);add(d.totals,k as keyof SalesTotals,v);}
-    if(buyer!==null){overall.buyers.add(buyer);d.buyers.add(buyer);}
+    if(buyer!==null){overall.buyers.add(buyer);d.buyers.add(buyer);
+      if(options.monthlyBreakdown){const key=day.slice(0,7);const buyers=monthlyBuyers.get(key)??new Set<number>();buyers.add(buyer);monthlyBuyers.set(key,buyers);}
+    }
     if(detailDay===day)details.push({kind,id,day,amount,userId:buyer});
   };
   const customer=(uid:number|null,values:Partial<Omit<CustomerSales,"userId">>)=>{
@@ -247,6 +250,15 @@ export function aggregateSales(input:SalesInput,range:SalesRange,detailDay?:stri
   // Empty dates are represented as zero in bounded periods; all-time stays sparse.
   if(range.startDate!==null)for(let day=range.startDate;day<=range.endDate&&startOf(day)<range.end;day=shift(day,1))if(!days.has(day))days.set(day,bucket());
   const daily=Array.from(days).sort(([a],[b])=>a.localeCompare(b)).map(([day,d])=>({...d.totals,day,buyers:d.buyers.size}));
+  // Monthly distinct buyers cannot be obtained by summing daily counts.
+  const monthRows=new Map<string,SalesTotals&{month:string;firstDay:string;lastDay:string}>();
+  if(options.monthlyBreakdown)for(const d of daily){
+    const month=d.day.slice(0,7);
+    const m=monthRows.get(month)??{...totals(),month,firstDay:d.day,lastDay:d.day};
+    for(const key of Object.keys(totals()) as (keyof SalesTotals)[])if(key!=="buyers")add(m,key,d[key]);
+    m.buyers=monthlyBuyers.get(month)?.size??0;m.lastDay=d.day;monthRows.set(month,m);
+  }
+  const monthly=Array.from(monthRows.values());
   const ranking=Array.from(novels.values()).map(n=>({novelId:n.novelId,net:n.net,purchaseCount:n.purchaseCount,soldEpisodesCount:n.episodes.size,buyers:n.buyers.size})).sort((a,b)=>b.net-a.net||b.buyers-a.buyers||a.novelId-b.novelId);
-  return {range,totals:overall.totals,daily,ranking,customers:Array.from(customers.values()).map(c=>({...c,cashReceipts:sum([c.directOrders,c.topupPrincipal])})),issues:Array.from(issues.values()).sort((a,b)=>a.code.localeCompare(b.code)),detailCount:details.length,details:details.sort((a,b)=>a.kind.localeCompare(b.kind)||a.id-b.id).slice(0,200)};
+  return {range,totals:overall.totals,daily,monthly,ranking,customers:Array.from(customers.values()).map(c=>({...c,cashReceipts:sum([c.directOrders,c.topupPrincipal])})),issues:Array.from(issues.values()).sort((a,b)=>a.code.localeCompare(b.code)),detailCount:details.length,details:details.sort((a,b)=>a.kind.localeCompare(b.kind)||a.id-b.id).slice(0,200)};
 }

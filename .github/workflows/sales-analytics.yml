@@ -1,12 +1,16 @@
 name: Sales Analytics Qualification
 on:
   pull_request:
-    branches: [main, feat/sales-analytics, feat/sales-monthly-customers, feat/sales-customer-coupons]
+    branches: [main, feat/sales-analytics, feat/sales-monthly-customers, feat/sales-customer-coupons, feat/sales-weekly-novels]
     paths:
       - 'server/services/financialAnalytics*'
       - 'server/services/monthlyCustomerRanking*'
       - 'server/services/customerCouponCampaign*'
       - 'server/services/weeklyNovelRanking*'
+      - 'server/services/historicalSalesReport*'
+      - 'shared/historicalSalesCsv.ts'
+      - 'client/src/components/HistoricalSalesReports.tsx'
+      - 'scripts/bench-historical-sales.ts'
       - 'client/src/pages/Home.tsx'
       - 'client/src/main.tsx'
       - 'client/src/components/WeeklyTopNovels.tsx'
@@ -70,7 +74,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - name: Financial arithmetic and calendar unit tests
-        run: pnpm exec vitest run -c vitest.config.ts server/services/financialAnalyticsDomain.test.ts server/services/monthlyCustomerRankingDomain.test.ts server/services/customerCouponCampaignDomain.test.ts server/_core/migrateSchemaVerification.test.ts server/services/accountRecoveryDataClassification.test.ts server/services/adminUserDeletionClassification.test.ts server/services/orderService.couponSafety.test.ts server/services/weeklyNovelRanking.test.ts
+        run: pnpm exec vitest run -c vitest.config.ts server/services/financialAnalyticsDomain.test.ts server/services/monthlyCustomerRankingDomain.test.ts server/services/customerCouponCampaignDomain.test.ts server/_core/migrateSchemaVerification.test.ts server/services/accountRecoveryDataClassification.test.ts server/services/adminUserDeletionClassification.test.ts server/services/orderService.couponSafety.test.ts server/services/weeklyNovelRanking.test.ts server/services/historicalSalesReport.test.ts
       - run: pnpm test:db:prepare
       - name: Representative HTTP benchmark (disposable database)
         env:
@@ -80,6 +84,10 @@ jobs:
         env:
           SALES_BENCH_CONFIRM: DISPOSABLE_FIXTURE
         run: pnpm exec tsx scripts/bench-weekly-novels.ts
+      - name: Historical report and CSV benchmark
+        env:
+          SALES_BENCH_CONFIRM: DISPOSABLE_FIXTURE
+        run: pnpm exec tsx scripts/bench-historical-sales.ts
       - name: Preserve benchmark evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -88,6 +96,7 @@ jobs:
           path: |
             sales-analytics-benchmark-*.json
             sales-weekly-benchmark-*.json
+            sales-history-benchmark-*.json
           if-no-files-found: ignore
       - run: pnpm test:db:prepare
       - name: Campaign and account merge qualification
@@ -96,6 +105,7 @@ jobs:
           server/services/customerCouponCampaign.integration.test.ts
           server/accountMergeDataReconciliation.integration.test.ts
           server/services/weeklyNovelRanking.integration.test.ts
+          server/services/historicalSalesReport.integration.test.ts
       - name: Financial reconciliation and authorization regressions
         run: >-
           pnpm exec vitest run -c vitest.integration.config.ts
