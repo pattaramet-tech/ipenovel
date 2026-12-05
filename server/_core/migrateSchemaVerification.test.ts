@@ -79,6 +79,11 @@ describe("findMissingSchemaObjects - required object lists", () => {
   it("requires coupons.maxDiscountAmount/scope/ownerUserId and the daily check-in point-reward columns", () => {
     expect(REQUIRED_COLUMNS).toEqual([
       { table: "coupons", column: "maxDiscountAmount" },
+      { table: "coupons", column: "startsAt" },
+      { table: "coupons", column: "campaignMonth" },
+      { table: "coupons", column: "campaignPlanHash" },
+      { table: "coupons", column: "campaignReceipt" },
+      { table: "coupons", column: "campaignCreatedByAdminId" },
       { table: "coupons", column: "scope" },
       { table: "coupons", column: "ownerUserId" },
       { table: "dailyCheckins", column: "couponId" },
@@ -113,6 +118,8 @@ describe("findMissingSchemaObjects - required object lists", () => {
   it("requires coupons_ownerUserId_idx plus the dailyCheckins indexes and reward-grant idempotency guards", () => {
     expect(REQUIRED_INDEXES.map((i) => i.index)).toEqual([
       "coupons_ownerUserId_idx",
+      "coupons_campaign_month_owner_uq",
+      "coupons_campaign_plan_idx",
       "PRIMARY",
       "unique_daily_checkin_user_date_campaign",
       "unique_daily_checkins_coupon",

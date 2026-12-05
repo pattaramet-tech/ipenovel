@@ -2356,6 +2356,7 @@ export async function getActiveCouponsForCart(subtotal?: string | number, userId
     .where(
       and(
         eq(coupons.isActive, true),
+        or(isNull(coupons.startsAt), lte(coupons.startsAt, now)),
         or(isNull(coupons.expiresAt), gt(coupons.expiresAt, now)),
         or(
           isNull(coupons.maxUsageCount),
@@ -2532,6 +2533,7 @@ export async function updateCoupon(couponId: number, data: {
     throw new Error("Coupon not found");
   }
 
+  if (current.campaignMonth != null) throw new Error("Campaign coupons are immutable");
   const normalizedData: any = { ...data };
   let nextOwnerUserId: number | null = current.ownerUserId ?? null;
   if (data.code) {
@@ -2569,6 +2571,8 @@ export async function deleteCoupon(couponId: number) {
   const db = await getDb();
   if (!db) return;
 
+  const [current] = await db.select({campaignMonth:coupons.campaignMonth}).from(coupons).where(eq(coupons.id,couponId)).limit(1);
+  if (current?.campaignMonth != null) throw new Error("Campaign coupons cannot be deleted");
   // Never delete a coupon with real usage history, or one still linked to a
   // reward-issuance row at all (even unused) - deleting it would leave a
   // dangling sportsMatchRewards/dailyCheckins.couponId reference. Deactivate
@@ -2605,7 +2609,7 @@ export async function deleteCoupon(couponId: number) {
  * reproduced against a real disposable database, not a theoretical concern.
  */
 export async function lockCouponForUsage(couponId: number, tx: any) {
-  const rawResult: any = await tx.execute(sql`SELECT * FROM coupons WHERE id = ${couponId} FOR UPDATE`);
+  const rawResult: any = await tx.execute(sql`SELECT *, UNIX_TIMESTAMP(startsAt) AS campaignStartsEpoch, UNIX_TIMESTAMP(expiresAt) AS campaignExpiresEpoch FROM coupons WHERE id = ${couponId} FOR UPDATE`);
   const rows = Array.isArray(rawResult?.[0]) ? rawResult[0] : rawResult;
   if (!rows || rows.length === 0) throw new Error("Coupon not found");
   return rows[0];
@@ -2683,6 +2687,28 @@ export async function recordCouponUsage(
       throw new Error("Coupon usage limit reached");
     }
 
+    // For campaign awards, verify the bound order was created during the
+    // validity window. Delayed slip approval must honor an already quoted
+    // order price; new checkout after expiry is rejected by orderService.
+    // The caller already holds the user/order guards; do not invert the
+    // order -> coupon lock hierarchy by taking another order lock here.
+    if (coupon.campaignMonth != null) {
+      const now = Date.now() / 1000;
+      const starts = Number(coupon.campaignStartsEpoch), expires = Number(coupon.campaignExpiresEpoch);
+      if (!coupon.isActive || coupon.campaignStartsEpoch == null || coupon.campaignExpiresEpoch == null ||
+          !Number.isFinite(starts) || !Number.isFinite(expires) || starts > now || expires <= starts) {
+        throw new Error("Campaign coupon is outside its validity period");
+      }
+      const result = await lockedTx.execute(sql`SELECT userId,couponCodeSnapshot,UNIX_TIMESTAMP(createdAt) AS orderEpoch FROM orders WHERE id = ${orderId}`);
+      const order = result[0]?.[0];
+      const at = Number(order?.orderEpoch);
+      if (!order || order.userId !== userId || order.couponCodeSnapshot !== coupon.code ||
+          // TIMESTAMP(0) can round fractional values up on MySQL. Compare
+          // against the same precision; the validity window remains strict.
+          order.orderEpoch == null || !Number.isFinite(at) || at < starts || at >= expires || at > Math.round(now)) {
+        throw new Error("Campaign coupon order proof is invalid");
+      }
+    }
     const ownership = await resolveCouponOwnership(coupon, lockedTx);
     if (ownership.isOwnershipRestricted) {
       if (!userId || ownership.ownerUserId !== userId) {
@@ -9559,6 +9585,7 @@ export const ADMIN_USER_DELETE_CHECKS: Array<{
   { table: "workspaceGoogleConnections", reference: "Workspace Google Connections", category: "user_owned", from: workspaceGoogleConnections, condition: (id) => eq(workspaceGoogleConnections.userId, id) },
   { table: "workspaceEditorialWorkItems", reference: "Workspace Editorial Assignments", category: "user_owned", from: workspaceEditorialWorkItems, condition: (id) => eq(workspaceEditorialWorkItems.assigneeUserId, id) },
 
+  { table: "coupons", reference: "Customer Campaign Issuer", category: "audit_or_actor", coversColumns: ["campaignCreatedByAdminId"], from: coupons, condition: (id) => eq(coupons.campaignCreatedByAdminId, id) },
   { table: "orderHistory", reference: "Order History Actor References", category: "audit_or_actor", from: orderHistory, condition: (id) => eq(orderHistory.actorUserId, id) },
   { table: "payments", reference: "Payment/Admin Review References", category: "audit_or_actor", from: payments, condition: (id) => or(eq(payments.reviewedByUserId, id), eq(payments.approvedByAdminId, id)) },
   { table: "walletTopups", reference: "Wallet Review/Approval References", category: "audit_or_actor", from: walletTopups, condition: (id) => or(eq(walletTopups.reviewedByUserId, id), eq(walletTopups.approvedByAdminId, id)) },

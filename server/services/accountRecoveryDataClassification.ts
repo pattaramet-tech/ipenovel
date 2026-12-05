@@ -516,6 +516,7 @@ export const ACCOUNT_RECOVERY_USER_DATA_CLASSIFICATION: AccountRecoveryColumnCla
     category: "economic_hard_block",
     reason: "A personal coupon (scope=\"user\") is itself an unredeemed financial right belonging to the source account - previously NOT checked by findAccountRecoveryEconomicData; added as part of the empty-source-account invariant fix.",
   },
+  { table: "coupons", column: "campaignCreatedByAdminId", category: "deliberately_ignored", reason: "Immutable campaign issuing administrator attribution, not the customer financial right." },
   { table: "sportsMatchVotes", column: "userId", category: "economic_hard_block", reason: "Records real points spent on a wager, and may reference an issued reward coupon." },
   { table: "sportsMatchRewards", column: "userId", category: "economic_hard_block", reason: "A reward coupon issued to this user - a financial right." },
   { table: "dailyCheckinRewardGrants", column: "userId", category: "economic_hard_block", reason: "A granted points/coupon reward - a financial right, distinct from the check-in event itself (see dailyCheckins.userId below)." },

@@ -1,10 +1,14 @@
 name: Sales Analytics Qualification
 on:
   pull_request:
-    branches: [main, feat/sales-analytics]
+    branches: [main, feat/sales-analytics, feat/sales-monthly-customers]
     paths:
       - 'server/services/financialAnalytics*'
       - 'server/services/monthlyCustomerRanking*'
+      - 'server/services/customerCouponCampaign*'
+      - 'client/src/components/CustomerCouponCampaign.tsx'
+      - 'drizzle/0072_customer_coupon_campaign.sql'
+      - 'server/services/accountMergeDataReconciliationService.ts'
       - 'client/src/components/MonthlyCustomerRanking.tsx'
       - 'server/analytics-top-selling.integration.test.ts'
       - 'server/db.ts'
@@ -60,7 +64,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - name: Financial arithmetic and calendar unit tests
-        run: pnpm exec vitest run -c vitest.config.ts server/services/financialAnalyticsDomain.test.ts server/services/monthlyCustomerRankingDomain.test.ts
+        run: pnpm exec vitest run -c vitest.config.ts server/services/financialAnalyticsDomain.test.ts server/services/monthlyCustomerRankingDomain.test.ts server/services/customerCouponCampaignDomain.test.ts server/_core/migrateSchemaVerification.test.ts server/services/accountRecoveryDataClassification.test.ts server/services/adminUserDeletionClassification.test.ts server/services/orderService.couponSafety.test.ts
       - run: pnpm test:db:prepare
       - name: Representative HTTP benchmark (disposable database)
         env:
@@ -74,6 +78,11 @@ jobs:
           path: sales-analytics-benchmark-*.json
           if-no-files-found: ignore
       - run: pnpm test:db:prepare
+      - name: Campaign and account merge qualification
+        run: >-
+          pnpm exec vitest run -c vitest.integration.config.ts
+          server/services/customerCouponCampaign.integration.test.ts
+          server/accountMergeDataReconciliation.integration.test.ts
       - name: Financial reconciliation and authorization regressions
         run: >-
           pnpm exec vitest run -c vitest.integration.config.ts
@@ -85,3 +94,4 @@ jobs:
           server/services/packageUpgradeService.integration.test.ts
           server/payments/providerAutoApproval.integration.test.ts
           server/readerSessionControls.integration.test.ts
+          server/accountMergeGuardConcurrency.integration.test.ts

@@ -120,6 +120,7 @@ export const REQUIRED_TABLES = [
 ];
 export const REQUIRED_COLUMNS = [
   { table: "coupons", column: "maxDiscountAmount" },
+  ...["startsAt","campaignMonth","campaignPlanHash","campaignReceipt","campaignCreatedByAdminId"].map(column => ({table:"coupons",column})),
   // Coupon ownership scope (migration 0032, fix/coupon-owner-enforcement).
   // server/db.ts's createCoupon/updateCoupon/validateAndApplyCoupon read and
   // write these unconditionally - a database still at 0031 would fail every
@@ -164,6 +165,8 @@ export const REQUIRED_NULLABLE_COLUMNS = [
 
 export const REQUIRED_INDEXES = [
   { table: "coupons", index: "coupons_ownerUserId_idx" },
+  { table: "coupons", index: "coupons_campaign_month_owner_uq" },
+  { table: "coupons", index: "coupons_campaign_plan_idx" },
   { table: "dailyCheckins", index: "PRIMARY" },
   { table: "dailyCheckins", index: "unique_daily_checkin_user_date_campaign" },
   { table: "dailyCheckins", index: "unique_daily_checkins_coupon" },

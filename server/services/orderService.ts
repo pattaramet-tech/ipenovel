@@ -121,7 +121,10 @@ export async function validateAndApplyCoupon(couponCode: string, subtotal: strin
     throw new Error("Coupon is inactive");
   }
 
-  if (coupon.expiresAt && new Date(coupon.expiresAt) < new Date()) {
+  if (coupon.startsAt && new Date(coupon.startsAt).getTime() > Date.now()) {
+    throw new Error("Coupon has not started");
+  }
+  if (coupon.expiresAt && new Date(coupon.expiresAt).getTime() <= Date.now()) {
     throw new Error("Coupon has expired");
   }
 

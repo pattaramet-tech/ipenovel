@@ -115,6 +115,7 @@ export const ADMIN_USER_DELETION_CLASSIFICATION: AdminUserDeletionColumnClassifi
   { table: "dailyCheckins", column: "userId", category: "user_owned", reference: "Daily Check-ins", reason: "The check-in event record itself (date/streak)." },
 
   // ---- audit_or_actor: this account acted as an admin/reviewer/creator/requester elsewhere ----
+  { table: "coupons", column: "campaignCreatedByAdminId", category: "audit_or_actor", reference: "Customer Campaign Issuer", reason: "Preserve the administrator attribution of issued customer reward coupons." },
   { table: "orderHistory", column: "actorUserId", category: "audit_or_actor", reference: "Order History Actor References", reason: "Records this account performing an order status transition - deleting it would orphan that audit trail." },
   { table: "payments", column: "reviewedByUserId", category: "audit_or_actor", reference: "Payment/Admin Review References", reason: "This account reviewed a payment slip - an admin-actor reference that must survive." },
   { table: "payments", column: "approvedByAdminId", category: "audit_or_actor", reference: "Payment/Admin Review References", reason: "This account approved a payment - an admin-actor reference that must survive." },
