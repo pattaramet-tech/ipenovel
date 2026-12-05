@@ -72,11 +72,25 @@ try{
  server=app.listen(0,"127.0.0.1");await new Promise<void>((resolve,reject)=>{server.once("listening",resolve);server.once("error",reject);});
  const address=server.address();assert(address&&typeof address!=="string");
  const base="http://127.0.0.1:"+address.port+"/api/trpc/admin.analytics.dailyRevenue";
- async function request(value:any){const start=performance.now();const response=await fetch(base+"?input="+encodeURIComponent(JSON.stringify({json:value})));const body:any=await response.json();assert.equal(response.status,200,JSON.stringify(body).slice(0,250));return {ms:performance.now()-start,report:body.result.data.json};}
+ async function request(value:any,endpoint=base){const start=performance.now();const response=await fetch(endpoint+"?input="+encodeURIComponent(JSON.stringify({json:value})));const body:any=await response.json();assert.equal(response.status,200,JSON.stringify(body).slice(0,250));return {ms:performance.now()-start,report:body.result.data.json};}
  const sample=await request(input);assert.equal(sample.report.totals.orderGross,50000000);assert.equal(sample.report.totals.couponDiscount,1000000);assert.equal(sample.report.totals.pointsDiscount,625000);assert.equal(sample.report.totals.novelNet,48475000);assert.equal(sample.report.totals.topupPrincipal,16000000);assert.equal(sample.report.issues.length,0);
  const all=await request({period:"all",compare:false,limit:20});assert.equal(all.report.totals.orders,fixture.orders);assert.equal(all.report.issues.length,0);
  const percentile=(a:number[],p:number)=>a.slice().sort((x,y)=>x-y)[Math.ceil(a.length*p)-1];
- const measure=async(v:any,n:number)=>{const times:number[]=[];for(let i=0;i<n;i++)times.push((await request(v)).ms);return {samples:n,p50:percentile(times,.50),p95:percentile(times,.95),min:Math.min(...times),max:Math.max(...times),values:times};};
- const result={identity,fixture,month:await measure(input,20),all:await measure({period:"all",compare:false,limit:20},10),monthTotals:sample.report.totals,allTotals:all.report.totals,method:"actual HTTP tRPC, loopback fixed synthetic admin context, sequential warmed requests; auth service not benchmarked"};
+ const measure=async(v:any,n:number,endpoint=base)=>{const times:number[]=[];for(let i=0;i<n;i++)times.push((await request(v,endpoint)).ms);return {samples:n,p50:percentile(times,.50),p95:percentile(times,.95),min:Math.min(...times),max:Math.max(...times),values:times};};
+ const rankEndpoint=base.replace("dailyRevenue","monthlyCustomers");
+ const rankInput={month:"2026-10",metric:"cashReceipts"};
+ const rankSample=(await request(rankInput,rankEndpoint)).report;
+ // Independent oracle from deterministic seed contract: only October direct
+ // orders and principal credits, no wallet debits, bonuses or chapter spends.
+ const expectedCash=new Map<number,number>();
+ const addCash=(id:number,n:number)=>expectedCash.set(id,(expectedCash.get(id)??0)+n);
+ for(let i=5000;i<10000;i++)if(i%3!==0)addCash(D+i%fixture.users,(100-(i%5===0?10:0)-(i%4===0?5:0))*100);
+ for(let i=800;i<1600;i++)addCash(D+i%fixture.users,20000);
+ const expectedTop=Array.from(expectedCash).sort((a,b)=>b[1]-a[1]||a[0]-b[0]).slice(0,10);
+ assert.deepEqual(rankSample.customers.map((c:any)=>[c.userId,c.cashReceipts]),expectedTop);
+ assert.equal(rankSample.systemCashReceipts,sample.report.totals.cashReceipts);
+ assert.equal(rankSample.attributedCash,rankSample.systemCashReceipts);
+ assert.equal(rankSample.unattributedCash,0);assert.equal(rankSample.issues.length,0);
+ const result={identity,fixture,customerRanking:await measure(rankInput,20,rankEndpoint),customerTop10:expectedTop,month:await measure(input,20),all:await measure({period:"all",compare:false,limit:20},10),monthTotals:sample.report.totals,allTotals:all.report.totals,method:"actual HTTP tRPC, loopback fixed synthetic admin context, sequential warmed requests; auth service not benchmarked"};
  const suffix=String(identity.version).includes("MariaDB")?"maria":"mysql84";writeFileSync("sales-analytics-benchmark-"+suffix+".json",JSON.stringify(result,null,2));console.log(JSON.stringify(result,null,2));
 }finally{if(server)await new Promise<void>(resolve=>server.close(()=>resolve()));__setDbForTests(null);if(!committed)await c.rollback().catch(()=>{});await c.end();}

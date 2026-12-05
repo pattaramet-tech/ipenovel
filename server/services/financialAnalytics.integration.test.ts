@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { ensureVerifiedTestDb } from "../test-helpers/testDb";
 import { readSalesSnapshot,readFinancialDashboard } from "./financialAnalytics";
+import {readMonthlyCustomerSnapshot,readMonthlyCustomerRanking} from "./monthlyCustomerRanking";
 import { salesRange,moneyKeys } from "./financialAnalyticsDomain";
 import { appRouter } from "../routers";
 import type { TrpcContext } from "../_core/context";
@@ -24,6 +25,8 @@ describe("SALES-02 real financial read model",()=>{
    };
    try {
    const prior=await readSalesSnapshot(tx,salesRange(month,fixedNow));
+   const priorLeaders=await readMonthlyCustomerSnapshot(tx,"2026-12","cashReceipts",fixedNow);
+   const priorSpent=await readMonthlyCustomerSnapshot(tx,"2026-12","novelNet",fixedNow);
    const priorWeek=await readSalesSnapshot(tx,salesRange(week,fixedNow));
  const users=[];for(let i=1;i<=12;i++)users.push(await insert('INSERT INTO users(openId,name,role) VALUES (?,?,?)',[tag+'-user-'+i,'Fixture '+i,'user']));
  const a=await insert('INSERT INTO novels(title,slug,publicationStatus) VALUES (?,?,?)',['Fixture A',tag+'-a','published']);
@@ -82,6 +85,26 @@ describe("SALES-02 real financial read model",()=>{
    expect(weekly.totals.novelNet-priorWeek.totals.novelNet).toBe(65000);
    expect(monthly.customers.find(x=>x.userId===u1)?.cashReceipts).toBe(135000);
    expect(monthly.customers.find(x=>x.userId===u2)?.cashReceipts).toBe(52000);
+   const leaders=await readMonthlyCustomerSnapshot(tx,"2026-12","cashReceipts",fixedNow);
+   expect(leaders.customers).toHaveLength(10);
+   // Other integration files may leave legitimate synthetic transactions.
+   // Merge their pre-insert top ten with the independent fixture oracle.
+   const expected=[...priorLeaders.customers.map(c=>({userId:c.userId,cashReceipts:c.cashReceipts})),
+     {userId:u1,cashReceipts:135000},{userId:u2,cashReceipts:52000},
+     ...users.slice(2).map((userId,i)=>({userId,cashReceipts:(i+1)*1000}))].sort((a,b)=>b.cashReceipts-a.cashReceipts||a.userId-b.userId).slice(0,10);
+   expect(leaders.customers.map(c=>({userId:c.userId,cashReceipts:c.cashReceipts}))).toEqual(expected);
+   const first=leaders.customers.find(c=>c.userId===u1);
+   if(expected.some(c=>c.userId===u1))expect(first).toMatchObject({directOrders:35000,topupPrincipal:100000,cashReceipts:135000,walletOrders:18000,chapterSpend:8000,topupBonus:10000,pointsDiscount:7000,couponDiscount:10000,orders:2,topups:1});
+   if(expected.some(c=>c.userId===u2))expect(leaders.customers.find(c=>c.userId===u2)).toMatchObject({cashReceipts:52000,walletRefund:5000});
+   expect(leaders.eligibleCount-priorLeaders.eligibleCount).toBe(12);
+   expect(leaders.systemCashReceipts-leaders.attributedCash).toBe(leaders.unattributedCash);
+   expect(leaders.isClosedMonth).toBe(false);
+   expect(leaders.customers[0]).not.toHaveProperty("email");
+   expect(leaders.customers[0]).not.toHaveProperty("passwordHash");
+   const spent=await readMonthlyCustomerSnapshot(tx,"2026-12","novelNet",fixedNow);
+   const expectedSpend=[...priorSpent.customers.map(c=>({userId:c.userId,novelNet:c.novelNet})),{userId:u1,novelNet:61000},{userId:u2,novelNet:12000}].sort((a,b)=>b.novelNet-a.novelNet||a.userId-b.userId).slice(0,10);
+   expect(spent.customers.map(c=>({userId:c.userId,novelNet:c.novelNet}))).toEqual(expectedSpend);
+   expect((await readMonthlyCustomerSnapshot(tx,"2026-11","cashReceipts",fixedNow)).isClosedMonth).toBe(true);
    expect(monthly.issues.find(x=>x.code==="ORDER_APPROVAL_DATE_UNKNOWN")!.count-(prior.issues.find(x=>x.code==="ORDER_APPROVAL_DATE_UNKNOWN")?.count??0)).toBe(1);
    expect(monthly.issues.some(x=>x.code==="CHAPTER_DEBIT_UNVERIFIED")).toBe(true);
    expect(monthly.details.some(x=>x.kind==="order"&&x.id===mixed)).toBe(true);
@@ -119,7 +142,9 @@ describe("SALES-02 real financial read model",()=>{
   const ctx={req:{protocol:"https",headers:{}},res:{}} as TrpcContext;
   const unauth=appRouter.createCaller({...ctx,user:null});
   await expect(unauth.admin.analytics.dailyRevenue({period:"month",compare:false})).rejects.toMatchObject({code:"UNAUTHORIZED"});
+  await expect(unauth.admin.analytics.monthlyCustomers({month:"2026-12",metric:"cashReceipts"})).rejects.toMatchObject({code:"UNAUTHORIZED"});
   const reader=appRouter.createCaller({...ctx,user:{id:123456789,openId:"sales-reader",role:"user",name:"reader",email:null,loginMethod:"test",createdAt:new Date(),updatedAt:new Date(),lastSignedIn:new Date()} as TrpcContext["user"]});
   await expect(reader.admin.analytics.dailyRevenue({period:"month",compare:false})).rejects.toThrow();
+  await expect(reader.admin.analytics.monthlyCustomers({month:"2026-12",metric:"cashReceipts"})).rejects.toThrow();
  });
 });
