@@ -2255,6 +2255,20 @@ export async function getCouponByCode(code: string, tx?: any) {
   return result.length > 0 ? result[0] : undefined;
 }
 
+// Campaign coupons are held by the first non-cancelled order, including
+// rejected orders that can still receive a replacement slip. For an actual
+// checkout the caller holds the canonical user lock and requests a current
+// locking read; the cart preview is a read-only advisory check.
+export async function hasCampaignCouponOrder(userId: number, code: string, tx?: any, lock = false): Promise<boolean> {
+  if (lock && !tx) throw new Error("Campaign reservation requires a transaction");
+  const database = tx || await getDb();
+  if (!database) throw new Error("Database not available");
+  const query = database.select({ id: orders.id }).from(orders)
+    .where(and(eq(orders.userId,userId),eq(orders.couponCodeSnapshot,code),ne(orders.status,"cancelled"))).limit(1);
+  const result = lock ? await query.for("update") : await query;
+  return result.length > 0;
+}
+
 export async function getAllCoupons() {
   const db = await getDb();
   if (!db) return [];
@@ -2380,6 +2394,7 @@ export async function getActiveCouponsForCart(subtotal?: string | number, userId
     if (!userId) continue;
     if (ownership.ownerUserId !== userId) continue;
     if (ownership.rewardStatus && ownership.rewardStatus !== "issued") continue;
+    if (coupon.campaignMonth != null && await hasCampaignCouponOrder(userId,coupon.code)) continue;
     filteredResult.push(coupon);
   }
 

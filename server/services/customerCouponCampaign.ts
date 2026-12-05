@@ -114,7 +114,9 @@ export async function readCampaignHistory(db:Database,month:string,now=new Date(
       FROM couponUsages u INNER JOIN coupons c ON c.id=u.couponId LEFT JOIN orders o ON o.id=u.orderId LEFT JOIN payments p ON p.orderId=o.id
       WHERE c.campaignMonth=${month} LIMIT 10001`):[];
     if(usages.length>10000)throw new CampaignError("CAMPAIGN_HISTORY_TOO_LARGE");
-    const byPlan=new Map<string,{planHash:string;name:string;createdByAdminId:number;createdAt:number;issued:number;used:number;unused:number;expired:number;scheduled:number;unknown:number;budget:number;actualDiscount:number;remainingBudget:number;recipients:{couponId:number;originalUserId:number;ownerUserId:number;rank:number;state:string;actualDiscount:number}[]}>();
+    const holds=awards.length?await rows<{couponId:number;status:string}>(tx,sql`SELECT c.id AS couponId,o.status FROM coupons c INNER JOIN orders o ON o.userId=c.ownerUserId AND o.couponCodeSnapshot=c.code WHERE c.campaignMonth=${month} AND o.status<>'cancelled' LIMIT 10001`):[];
+    if(holds.length>10000)throw new CampaignError("CAMPAIGN_HISTORY_TOO_LARGE");
+    const byPlan=new Map<string,{planHash:string;name:string;createdByAdminId:number;createdAt:number;issued:number;used:number;unused:number;expired:number;scheduled:number;reserved:number;unknown:number;budget:number;actualDiscount:number;remainingBudget:number;recipients:{couponId:number;originalUserId:number;ownerUserId:number;rank:number;state:string;actualDiscount:number}[]}>();
     for(const a of awards){
       const receipt=JSON.parse(a.campaignReceipt);
       const cap=satang(a.discountType==="flat"?a.discountValue:a.maxDiscountAmount);
@@ -124,13 +126,19 @@ export async function readCampaignHistory(db:Database,month:string,now=new Date(
         actual=satang(used[0].discountAmount);
         if(actual>=0&&actual<=cap)state="used";else {actual=0;state="unknown";}
       }else if(used.length||a.usageCount!==0)state="unknown";
-      else if(!a.isActive||Number(a.expiresAt)<=+now/1000)state="expired";
-      else if(Number(a.startsAt)>+now/1000)state="scheduled";
-      const g=byPlan.get(a.campaignPlanHash)??{planHash:a.campaignPlanHash,name:String(receipt.name),createdByAdminId:a.campaignCreatedByAdminId,createdAt:Number(a.createdAt),issued:0,used:0,unused:0,expired:0,scheduled:0,unknown:0,budget:0,actualDiscount:0,remainingBudget:0,recipients:[]};
-      g.issued++;g[state as "used"|"unused"|"expired"|"scheduled"|"unknown"]++;
+      else {
+        const claims=holds.filter(h=>h.couponId===a.id);
+        // Existing priced orders may settle after the coupon expiry.
+        // Keep their entire cap reserved until use or terminal cancellation.
+        if(claims.length)state=claims.length===1&&["pending","rejected"].includes(claims[0].status)?"reserved":"unknown";
+        else if(!a.isActive||Number(a.expiresAt)<=+now/1000)state="expired";
+        else if(Number(a.startsAt)>+now/1000)state="scheduled";
+      }
+      const g=byPlan.get(a.campaignPlanHash)??{planHash:a.campaignPlanHash,name:String(receipt.name),createdByAdminId:a.campaignCreatedByAdminId,createdAt:Number(a.createdAt),issued:0,used:0,unused:0,expired:0,scheduled:0,reserved:0,unknown:0,budget:0,actualDiscount:0,remainingBudget:0,recipients:[]};
+      g.issued++;g[state as "used"|"unused"|"expired"|"scheduled"|"reserved"|"unknown"]++;
       g.budget+=cap;g.actualDiscount+=actual;
       // Unknown usage remains a reserved exposure, never treated as zero spend.
-      if(state==="unused"||state==="scheduled"||state==="unknown")g.remainingBudget+=cap;
+      if(state==="unused"||state==="scheduled"||state==="reserved"||state==="unknown")g.remainingBudget+=cap;
       g.recipients.push({couponId:a.id,originalUserId:receipt.originalUserId,ownerUserId:a.ownerUserId,rank:receipt.rank,state,actualDiscount:actual});
       byPlan.set(a.campaignPlanHash,g);
     }

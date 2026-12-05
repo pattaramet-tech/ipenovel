@@ -1,13 +1,14 @@
 import {describe,it,expect,afterAll,beforeAll,vi} from "vitest";
 import {sql,eq,inArray,and} from "drizzle-orm";
 import {randomUUID} from "node:crypto";
-import {coupons,couponUsages,users,orders,orderItems,payments,novels,episodes,accountMergeCases} from "../../drizzle/schema";
+import {coupons,couponUsages,users,orders,orderItems,payments,novels,episodes,accountMergeCases,carts,cartItems} from "../../drizzle/schema";
 import {ensureVerifiedTestDb} from "../test-helpers/testDb";
 import {createTestUser,createTestNovel,createTestEpisode} from "../test-helpers/fixtures";
 import {previewCustomerCampaign,applyCustomerCampaign,readCampaignHistory,__setCampaignInsertFaultForTests} from "./customerCouponCampaign";
 import type {CampaignInput} from "./customerCouponCampaignDomain";
-import {validateAndApplyCoupon} from "./orderService";
-import {getActiveCouponsForCart,recordCouponUsage,updateCoupon,deleteCoupon} from "../db";
+import {validateAndApplyCoupon,createOrderFromCart,quoteCartPricing} from "./orderService";
+import {resolveQrAmount} from "../payments/qrService";
+import {getActiveCouponsForCart,recordCouponUsage,updateCoupon,deleteCoupon,assertAccountMergeClassifiedMutationAllowed} from "../db";
 import {appRouter} from "../routers";
 import type {TrpcContext} from "../_core/context";
 import {getBangkokBusinessDate} from "../_core/timezone";
@@ -112,6 +113,45 @@ describe.sequential("SALES-04 campaign on real isolated schema",()=>{
    expect(future).toMatchObject({discountType:"flat",discountValue:"15.00",maxDiscountAmount:null});
    await expect(validateAndApplyCoupon(future.code,"100.00",undefined,c)).rejects.toThrow("not started");
    await expect(recordCouponUsage(future.id,c,allOrders[0])).rejects.toThrow("validity period");
+ });
+ it("reserves a campaign award before a transfer QR and denies a second persisted order",async()=>{
+   const [award]=await database.select().from(coupons).where(and(eq(coupons.campaignMonth,month),eq(coupons.ownerUserId,a)));
+   const cartId=insertId(await database.insert(carts).values({userId:a}));
+   const items=[{novelId:novel,episodeId:episode,price:"100.00"}];
+   await database.insert(cartItems).values({cartId,...items[0]});
+   const qr={kind:"cart" as const,couponCode:award.code};
+   const create=(slip?:string)=>database.transaction(async tx=>{
+     await assertAccountMergeClassifiedMutationAllowed(a,tx);
+     return createOrderFromCart(String(a),items,award.code,undefined,slip,tx);
+   });
+   try{
+     const quote=await quoteCartPricing(String(a),items,award.code);
+     expect(quote).toMatchObject({requiresOrderBeforePayment:true,totalAmount:80});
+     await expect(resolveQrAmount(a,qr)).rejects.toMatchObject({code:"BAD_REQUEST"});
+     await expect(create("synthetic-slip-not-uploaded")).rejects.toThrow("ก่อนชำระเงิน");
+     const results=await Promise.allSettled([create(),create()]);
+     const successes=results.filter((r):r is PromiseFulfilledResult<any>=>r.status==="fulfilled");
+     for(const r of successes)allOrders.push(r.value.id);
+     expect(successes).toHaveLength(1);
+     expect(results.filter(r=>r.status==="rejected")).toHaveLength(1);
+     const order=successes[0].value;
+     expect(order).toMatchObject({status:"pending",paymentStatus:"unpaid",totalAmount:"80.00"});
+     expect(await resolveQrAmount(a,{kind:"order",orderId:order.id})).toBe(8000);
+     await expect(resolveQrAmount(b,{kind:"order",orderId:order.id})).rejects.toMatchObject({code:"NOT_FOUND"});
+     await expect(validateAndApplyCoupon(award.code,"100.00",undefined,a)).rejects.toThrow("คำสั่งซื้อเดิม");
+     expect((await getActiveCouponsForCart("100",a)).map(x=>x.id)).not.toContain(award.id);
+     const afterExpiry=new Date(+award.expiresAt!+86400000);
+     const history=await readCampaignHistory(database,month,afterExpiry);
+     const group=history.campaigns.find(g=>g.recipients.some(r=>r.couponId===award.id));
+     expect(group).toMatchObject({reserved:1,remainingBudget:2500});
+     expect(group?.recipients.find(r=>r.couponId===award.id)?.state).toBe("reserved");
+     // Rejected orders can receive replacement slips and must retain the hold.
+     await database.update(orders).set({status:"rejected",paymentStatus:"rejected"}).where(eq(orders.id,order.id));
+     await expect(create()).rejects.toThrow("คำสั่งซื้อเดิม");
+     // Only terminal cancellation makes the unused award available again.
+     await database.update(orders).set({status:"cancelled"}).where(eq(orders.id,order.id));
+     expect((await validateAndApplyCoupon(award.code,"100.00",undefined,a)).discountAmount).toBe("20.00");
+   }finally{await database.delete(cartItems).where(eq(cartItems.cartId,cartId));await database.delete(carts).where(eq(carts.id,cartId));}
  });
  it("real coupon usage is consumed once and history uses the approved order's exact discount",async()=>{
    const [award]=await database.select().from(coupons).where(and(eq(coupons.campaignMonth,month),eq(coupons.ownerUserId,a)));

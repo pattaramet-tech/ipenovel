@@ -74,7 +74,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - name: Financial arithmetic and calendar unit tests
-        run: pnpm exec vitest run -c vitest.config.ts server/services/financialAnalyticsDomain.test.ts server/services/monthlyCustomerRankingDomain.test.ts server/services/customerCouponCampaignDomain.test.ts server/_core/migrateSchemaVerification.test.ts server/services/accountRecoveryDataClassification.test.ts server/services/adminUserDeletionClassification.test.ts server/services/orderService.couponSafety.test.ts server/services/weeklyNovelRanking.test.ts server/services/historicalSalesReport.test.ts
+        run: pnpm exec vitest run -c vitest.config.ts server/services/financialAnalyticsDomain.test.ts server/services/monthlyCustomerRankingDomain.test.ts server/services/customerCouponCampaignDomain.test.ts server/_core/migrateSchemaVerification.test.ts server/services/accountRecoveryDataClassification.test.ts server/services/adminUserDeletionClassification.test.ts server/services/orderService.couponSafety.test.ts server/services/weeklyNovelRanking.test.ts server/services/historicalSalesReport.test.ts server/payments/qrService.test.ts client/src/pages/checkoutOutcome.test.ts
       - run: pnpm test:db:prepare
       - name: Representative HTTP benchmark (disposable database)
         env:

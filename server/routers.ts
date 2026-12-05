@@ -1149,6 +1149,7 @@ export const appRouter = router({
               discountValue: coupon.discountValue ? String(coupon.discountValue).trim() : "0.00",
               minPurchaseAmount: coupon.minPurchaseAmount ? String(coupon.minPurchaseAmount).trim() : "0.00",
               expiresAt: coupon.expiresAt,
+              requiresOrderBeforePayment: coupon.campaignMonth != null,
             },
           };
         } catch (error: any) {
