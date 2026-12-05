@@ -16,6 +16,7 @@ import { isPackageScanDay } from "../shared/packageSplitScanDates";
 import * as db from "./db";
 import { listOwnedChapterPurchases } from "./services/purchaseHistory";
 import { readFinancialDashboard } from "./services/financialAnalytics";
+import { readPublicWeeklyNovels, readAdminWeeklyNovels, weeklyNovelRange } from "./services/weeklyNovelRanking";
 import { salesRange } from "./services/financialAnalyticsDomain";
 import { customerMonthRange } from "./services/monthlyCustomerRankingDomain";
 import { readMonthlyCustomerRanking } from "./services/monthlyCustomerRanking";
@@ -606,6 +607,12 @@ export const appRouter = router({
 
   // ============ HOME PAGE ============
   home: router({
+    weeklyTopNovels: publicProcedure.query(async () => {
+      const database = await db.getDb();
+      if (!database) throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"WEEKLY_RANKING_UNAVAILABLE"});
+      try { return await readPublicWeeklyNovels(database); }
+      catch { throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"WEEKLY_RANKING_UNAVAILABLE"}); }
+    }),
     getSections: publicProcedure.query(async () => {
       // Dev-only timing (no existing request-timing middleware is actually
       // wired into the tRPC pipeline in this repo - server/_core/
@@ -3863,6 +3870,15 @@ export const appRouter = router({
         if(!database)throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"SALES_DATABASE_UNAVAILABLE"});
         try{return await readCampaignHistory(database,input.month);}
         catch(error){if(error instanceof CampaignError)throw new TRPCError({code:"BAD_REQUEST",message:error.message});throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"CAMPAIGN_HISTORY_FAILED"});}
+      }),
+      weeklyTopNovels: adminProcedure.input(z.object({weekStart:z.string().length(10).optional()}).strict()).query(async ({input}) => {
+        const now=new Date();
+        try { weeklyNovelRange(input.weekStart,now); }
+        catch { throw new TRPCError({code:"BAD_REQUEST",message:"INVALID_WEEK_START"}); }
+        const database=await db.getDb();
+        if(!database)throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"WEEKLY_RANKING_UNAVAILABLE"});
+        try{return await readAdminWeeklyNovels(database,input.weekStart,now);}
+        catch{throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"WEEKLY_RANKING_UNAVAILABLE"});}
       }),
       monthlyCustomers: adminProcedure
         .input(z.object({

@@ -114,7 +114,7 @@ export function orderAllocation(o:OrderFact) {
   }
   throw new Error("ORDER_ITEMS_MISMATCH");
 }
-export function aggregateSales(input:SalesInput,range:SalesRange,detailDay?:string) {
+export function aggregateSales(input:SalesInput,range:SalesRange,detailDay?:string,options:{verifiedNovelRanking?:boolean}={}) {
   const overall=bucket(), days=new Map<string,Bucket>(), issues=new Map<string,Issue>(), details:SalesDetail[]=[];
   const novels=new Map<number,{novelId:number;net:number;purchaseCount:number;episodes:Set<number>;buyers:Set<number>}>();
   const customers=new Map<number,CustomerSales>();
@@ -177,7 +177,7 @@ export function aggregateSales(input:SalesInput,range:SalesRange,detailDay?:stri
       if(!pointsOk)issue("ORDER_POINTS_LEDGER_MISMATCH",a.points);
       emit(o.at,{orderGross:a.gross,couponDiscount:a.coupon,pointsDiscount:a.points,pointsUsed:pointsOk?a.points:0,orderNet:a.net,directOrders:direct?a.net:0,walletOrders:wallet?a.net:0,unknownChannelOrders:!wallet&&!direct?a.net:0,novelNet:a.net,cashReceipts:direct?a.net:0,orders:1},a.net>0?uid:null,"order",o.id,a.net);
       customer(uid,{directOrders:direct?a.net:0,novelNet:a.net,orderNet:a.net,walletOrders:wallet?a.net:0,pointsDiscount:a.points,couponDiscount:a.coupon,orders:1});
-      for(const i of a.items)novel(i.novelId,i.episodeId,i.net,uid,true);
+      if(!options.verifiedNovelRanking||(uid!==null&&(wallet||direct)&&pointsOk))for(const i of a.items)novel(i.novelId,i.episodeId,i.net,uid,true);
     }
     // Refunds are dated ledger movements, never inferred from order status.
     const refunds=orderWallet.filter(w=>w.type==="refund"&&w.at!==null&&w.at<=range.asOf).sort((x,y)=>x.at!-y.at!||x.id-y.id);

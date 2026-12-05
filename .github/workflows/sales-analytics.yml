@@ -1,11 +1,17 @@
 name: Sales Analytics Qualification
 on:
   pull_request:
-    branches: [main, feat/sales-analytics, feat/sales-monthly-customers]
+    branches: [main, feat/sales-analytics, feat/sales-monthly-customers, feat/sales-customer-coupons]
     paths:
       - 'server/services/financialAnalytics*'
       - 'server/services/monthlyCustomerRanking*'
       - 'server/services/customerCouponCampaign*'
+      - 'server/services/weeklyNovelRanking*'
+      - 'client/src/pages/Home.tsx'
+      - 'client/src/main.tsx'
+      - 'client/src/components/WeeklyTopNovels.tsx'
+      - 'client/src/components/AdminWeeklyNovels.tsx'
+      - 'scripts/bench-weekly-novels.ts'
       - 'client/src/components/CustomerCouponCampaign.tsx'
       - 'drizzle/0072_customer_coupon_campaign.sql'
       - 'server/services/accountMergeDataReconciliationService.ts'
@@ -64,18 +70,24 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - name: Financial arithmetic and calendar unit tests
-        run: pnpm exec vitest run -c vitest.config.ts server/services/financialAnalyticsDomain.test.ts server/services/monthlyCustomerRankingDomain.test.ts server/services/customerCouponCampaignDomain.test.ts server/_core/migrateSchemaVerification.test.ts server/services/accountRecoveryDataClassification.test.ts server/services/adminUserDeletionClassification.test.ts server/services/orderService.couponSafety.test.ts
+        run: pnpm exec vitest run -c vitest.config.ts server/services/financialAnalyticsDomain.test.ts server/services/monthlyCustomerRankingDomain.test.ts server/services/customerCouponCampaignDomain.test.ts server/_core/migrateSchemaVerification.test.ts server/services/accountRecoveryDataClassification.test.ts server/services/adminUserDeletionClassification.test.ts server/services/orderService.couponSafety.test.ts server/services/weeklyNovelRanking.test.ts
       - run: pnpm test:db:prepare
       - name: Representative HTTP benchmark (disposable database)
         env:
           SALES_BENCH_CONFIRM: DISPOSABLE_FIXTURE
         run: pnpm exec tsx scripts/bench-sales-analytics.ts
+      - name: Weekly public ranking HTTP benchmark
+        env:
+          SALES_BENCH_CONFIRM: DISPOSABLE_FIXTURE
+        run: pnpm exec tsx scripts/bench-weekly-novels.ts
       - name: Preserve benchmark evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: sales-benchmark-${{ matrix.engine }}
-          path: sales-analytics-benchmark-*.json
+          path: |
+            sales-analytics-benchmark-*.json
+            sales-weekly-benchmark-*.json
           if-no-files-found: ignore
       - run: pnpm test:db:prepare
       - name: Campaign and account merge qualification
@@ -83,6 +95,7 @@ jobs:
           pnpm exec vitest run -c vitest.integration.config.ts
           server/services/customerCouponCampaign.integration.test.ts
           server/accountMergeDataReconciliation.integration.test.ts
+          server/services/weeklyNovelRanking.integration.test.ts
       - name: Financial reconciliation and authorization regressions
         run: >-
           pnpm exec vitest run -c vitest.integration.config.ts
