@@ -1,4 +1,4 @@
-import {describe,it,expect,afterAll,beforeAll} from "vitest";
+import {describe,it,expect,afterAll,beforeAll,vi} from "vitest";
 import {sql,eq,inArray,and} from "drizzle-orm";
 import {randomUUID} from "node:crypto";
 import {coupons,couponUsages,users,orders,orderItems,payments,novels,episodes,accountMergeCases} from "../../drizzle/schema";
@@ -116,11 +116,27 @@ describe.sequential("SALES-04 campaign on real isolated schema",()=>{
  it("real coupon usage is consumed once and history uses the approved order's exact discount",async()=>{
    const [award]=await database.select().from(coupons).where(and(eq(coupons.campaignMonth,month),eq(coupons.ownerUserId,a)));
    const id=await sale(a,"100.00"),second=await sale(a,"100.00");
-   for(const oid of [id,second])await database.update(orders).set({discountAmount:"20.00",totalAmount:"80.00",couponCodeSnapshot:award.code,createdAt:new Date()}).where(eq(orders.id,oid));
-   const race=await Promise.allSettled([recordCouponUsage(award.id,a,id),recordCouponUsage(award.id,a,second)]);
-   expect(race.filter(x=>x.status==="fulfilled")).toHaveLength(1);
+   // A TIMESTAMP(0) column rounds fractional input on MySQL and may
+   // truncate on MariaDB. Reproduce the exact sub-second approval race.
+   const logicalNow=new Date(Math.floor(Date.now()/1000)*1000+750);
+   for(const oid of [id,second]){
+     await database.update(orders).set({discountAmount:"20.00",totalAmount:"80.00",couponCodeSnapshot:award.code,createdAt:logicalNow}).where(eq(orders.id,oid));
+     await database.update(payments).set({approvedAt:logicalNow}).where(eq(payments.orderId,oid));
+   }
+   const raw=await database.execute(sql`SELECT UNIX_TIMESTAMP(createdAt) AS epoch FROM orders WHERE id=${id}`);
+   const orderEpoch=Number((raw[0] as any[])[0].epoch);
+   const clock=vi.spyOn(Date,"now").mockReturnValue(logicalNow.getTime());
+   let race:PromiseSettledResult<Awaited<ReturnType<typeof recordCouponUsage>>>[];
+   try{
+     // A genuinely future-dated order within the coupon window is still denied.
+     await database.update(orders).set({createdAt:new Date(logicalNow.getTime()+60000)}).where(eq(orders.id,id));
+     await expect(recordCouponUsage(award.id,a,id)).rejects.toThrow("order proof");
+     await database.update(orders).set({createdAt:logicalNow}).where(eq(orders.id,id));
+     race=await Promise.allSettled([recordCouponUsage(award.id,a,id),recordCouponUsage(award.id,a,second)]);
+   }finally{clock.mockRestore();}
+   expect(race.filter(x=>x.status==="fulfilled"),JSON.stringify({orderEpoch,logicalNow:logicalNow.getTime()/1000,results:race.map(x=>x.status==="rejected"?String(x.reason):x.value)})).toHaveLength(1);
    const usage=await database.select().from(couponUsages).where(eq(couponUsages.couponId,award.id));expect(usage).toHaveLength(1);
-   const history=await readCampaignHistory(database,month,new Date());
+   const history=await readCampaignHistory(database,month,logicalNow);
    const group=history.campaigns.find(x=>x.recipients.some(r=>r.couponId===award.id));
    expect(group).toMatchObject({issued:2,used:1,unused:1,actualDiscount:2000,budget:5000,remainingBudget:2500});
  });

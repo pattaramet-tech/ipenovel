@@ -120,7 +120,7 @@ export async function readCampaignHistory(db:Database,month:string,now=new Date(
       const cap=satang(a.discountType==="flat"?a.discountValue:a.maxDiscountAmount);
       const used=usages.filter(u=>u.couponId===a.id);
       let actual=0;let state="unused";
-      if(used.length===1&&a.usageCount===1&&used[0].orderId!==null&&used[0].usageUserId===a.ownerUserId&&used[0].orderUserId===a.ownerUserId&&Number(used[0].codeMatches)===1&&used[0].status==="approved"&&used[0].paymentStatus==="approved"&&used[0].paymentState==="approved"&&used[0].approvedAt!==null&&Number(used[0].approvedAt)<=+now/1000){
+      if(used.length===1&&a.usageCount===1&&used[0].orderId!==null&&used[0].usageUserId===a.ownerUserId&&used[0].orderUserId===a.ownerUserId&&Number(used[0].codeMatches)===1&&used[0].status==="approved"&&used[0].paymentStatus==="approved"&&used[0].paymentState==="approved"&&used[0].approvedAt!==null&&Number(used[0].approvedAt)<=Math.round(+now/1000)){
         actual=satang(used[0].discountAmount);
         if(actual>=0&&actual<=cap)state="used";else {actual=0;state="unknown";}
       }else if(used.length||a.usageCount!==0)state="unknown";

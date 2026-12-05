@@ -2703,7 +2703,9 @@ export async function recordCouponUsage(
       const order = result[0]?.[0];
       const at = Number(order?.orderEpoch);
       if (!order || order.userId !== userId || order.couponCodeSnapshot !== coupon.code ||
-          order.orderEpoch == null || !Number.isFinite(at) || at < starts || at >= expires || at > now) {
+          // TIMESTAMP(0) can round fractional values up on MySQL. Compare
+          // against the same precision; the validity window remains strict.
+          order.orderEpoch == null || !Number.isFinite(at) || at < starts || at >= expires || at > Math.round(now)) {
         throw new Error("Campaign coupon order proof is invalid");
       }
     }
