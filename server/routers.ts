@@ -15,6 +15,8 @@ import { z } from "zod";
 import { isPackageScanDay } from "../shared/packageSplitScanDates";
 import * as db from "./db";
 import { listOwnedChapterPurchases } from "./services/purchaseHistory";
+import { readFinancialDashboard } from "./services/financialAnalytics";
+import { salesRange } from "./services/financialAnalyticsDomain";
 import type { Novel } from "../drizzle/schema";
 import { resolvePublishedEpisodeDisplayUpdatedAt } from "./novelDisplayTimestamp";
 import * as leaseService from "./services/readingLease";
@@ -3832,12 +3834,43 @@ export const appRouter = router({
       topSellingNovels: adminProcedure
         .input(z.object({
           period: z.enum(["all", "today", "7d", "month"]).default("all"),
-          limit: z.number().min(1).max(100).default(20),
+          limit: z.number().int().min(1).max(100).default(20),
         }))
         .query(async ({ input }) => {
-          const novels = await db.getTopSellingNovels(input.period, input.limit);
-          const stats = await db.getTopSellingNovelsStats(input.period);
-          return { novels, stats };
+          const database = await db.getDb();
+          if (!database) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "SALES_DATABASE_UNAVAILABLE" });
+          const report = await readFinancialDashboard(database, input, { limit: input.limit });
+          return { novels: report.novels, stats: report.stats, issues: report.issues };
+        }),
+      dailyRevenue: adminProcedure
+        .input(z.object({
+          period: z.enum(["all", "today", "yesterday", "7d", "week", "lastWeek", "month", "lastMonth", "custom"]).default("month"),
+          startDate: z.string().max(10).optional(),
+          endDate: z.string().max(10).optional(),
+          compare: z.boolean().default(true),
+          limit: z.number().int().min(1).max(100).default(20),
+          detailDay: z.string().max(10).optional(),
+        }))
+        .query(async ({ input }) => {
+          const now = new Date();
+          try {
+            salesRange(input, now);
+            if (input.detailDay) {
+              if (input.period !== "custom" || input.startDate !== input.detailDay || input.endDate !== input.detailDay)
+                throw new Error("INVALID_SALES_RANGE");
+            }
+          } catch {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "INVALID_SALES_RANGE" });
+          }
+          const database = await db.getDb();
+          if (!database) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "SALES_DATABASE_UNAVAILABLE" });
+          try {
+            return await readFinancialDashboard(database, input, { now, limit: input.limit, compare: input.compare, detailDay: input.detailDay });
+          } catch (error) {
+            if (error instanceof Error && error.message === "SALES_REPORT_TOO_LARGE")
+              throw new TRPCError({ code: "PAYLOAD_TOO_LARGE", message: "SALES_REPORT_TOO_LARGE" });
+            throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "SALES_REPORT_UNAVAILABLE" });
+          }
         }),
     }),
 

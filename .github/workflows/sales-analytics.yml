@@ -1,0 +1,85 @@
+name: Sales Analytics Qualification
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'server/services/financialAnalytics*'
+      - 'server/analytics-top-selling.integration.test.ts'
+      - 'server/db.ts'
+      - 'server/routers.ts'
+      - 'client/src/pages/AdminAnalyticsPage.tsx'
+      - 'server/payments/providerAutoApproval.integration.test.ts'
+      - 'scripts/bench-sales-analytics.ts'
+      - '.github/workflows/sales-analytics.yml'
+permissions:
+  contents: read
+jobs:
+  qualify:
+    name: Sales Analytics (${{ matrix.engine }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: MySQL 8.4.11
+            image: mysql:8.4.11
+            health: mysqladmin
+          - engine: MariaDB 11.4.10
+            image: mariadb:11.4.10
+            health: mariadb-admin
+    services:
+      db:
+        image: ${{ matrix.image }}
+        env:
+          MYSQL_ROOT_PASSWORD: sales-ci-fixture
+          MYSQL_ROOT_HOST: '%'
+          MYSQL_DATABASE: ipenovel_test
+          MARIADB_ROOT_PASSWORD: sales-ci-fixture
+          MARIADB_DATABASE: ipenovel_test
+        ports:
+          - 13306:3306
+        options: >-
+          --health-cmd="${{ matrix.health }} ping -h localhost --silent"
+          --health-interval=10s --health-timeout=5s --health-retries=12
+    env:
+      TEST_DATABASE_URL: mysql://root:sales-ci-fixture@127.0.0.1:13306/ipenovel_test
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - name: Financial arithmetic and calendar unit tests
+        run: pnpm exec vitest run -c vitest.config.ts server/services/financialAnalyticsDomain.test.ts
+      - run: pnpm test:db:prepare
+      - name: Representative HTTP benchmark (disposable database)
+        env:
+          SALES_BENCH_CONFIRM: DISPOSABLE_FIXTURE
+        run: pnpm exec tsx scripts/bench-sales-analytics.ts
+      - name: Preserve benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sales-benchmark-${{ matrix.engine }}
+          path: sales-analytics-benchmark-*.json
+          if-no-files-found: ignore
+      - run: pnpm test:db:prepare
+      - name: Financial reconciliation and authorization regressions
+        run: >-
+          pnpm exec vitest run -c vitest.integration.config.ts
+          server/services/financialAnalytics.integration.test.ts
+          server/analytics-top-selling.integration.test.ts
+          server/couponOwnership.integration.test.ts
+          server/notifications/s6PurchaseOrderRealDb.integration.test.ts
+          server/notifications/s6WalletTopupFinancialSafety.integration.test.ts
+          server/services/packageUpgradeService.integration.test.ts
+          server/payments/providerAutoApproval.integration.test.ts
+          server/readerSessionControls.integration.test.ts

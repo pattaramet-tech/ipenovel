@@ -65,14 +65,18 @@ describe("provider auto approval on real MariaDB", () => {
   const values=await Promise.all([persistAndAutoApprove("wallet",row,r),persistAndAutoApprove("wallet",row,r)]);
   expect(values.filter(v=>v.approvalOutcome==="APPROVED")).toHaveLength(1);
   expect((await db.select().from(walletAccounts).where(eq(walletAccounts.userId,row.userId)))[0].balance).toBe("110.00");
-  expect(await db.select().from(walletTransactions).where(eq(walletTransactions.referenceId,row.id))).toHaveLength(1);
+  const credits=await db.select().from(walletTransactions).where(and(eq(walletTransactions.referenceType,"topup"),eq(walletTransactions.referenceId,row.id),eq(walletTransactions.type,"topup_approved")));
+  expect(credits).toHaveLength(1);
+  expect(credits[0]).toMatchObject({userId:row.userId,amount:"110.00"});
   expect((await persistAndAutoApprove("wallet",row,r)).approvalOutcome).toBe("SKIPPED");
  });
  it("serializes manual and automatic wallet approval", async () => {
   const r=result(),row:any=await fixture("wallet",r);
   await Promise.allSettled([persistAndAutoApprove("wallet",row,r),approveWalletTopup(row.id,1)]);
   expect((await db.select().from(walletAccounts).where(eq(walletAccounts.userId,row.userId)))[0].balance).toBe("110.00");
-  expect(await db.select().from(walletTransactions).where(eq(walletTransactions.referenceId,row.id))).toHaveLength(1);
+  const credits=await db.select().from(walletTransactions).where(and(eq(walletTransactions.referenceType,"topup"),eq(walletTransactions.referenceId,row.id),eq(walletTransactions.type,"topup_approved")));
+  expect(credits).toHaveLength(1);
+  expect(credits[0]).toMatchObject({userId:row.userId,amount:"110.00"});
  });
  it("prevents the same bank transaction paying an order and a wallet", async () => {
   const a:any=await fixture("order"),b:any=await fixture("wallet"),r=await resultForOrder(a);

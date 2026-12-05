@@ -4304,156 +4304,18 @@ export async function getBrowseCatalog(params: {
  * Used for admin dashboard analytics
  */
 export async function getTopSellingNovels(period: "all" | "today" | "7d" | "month" = "all", limit: number = 20) {
-  const db = await getDb();
-  if (!db) throw new Error("Database not available");
-
-  // Calculate date range based on period
-  let dateFilter: any = null;
-  const now = new Date();
-  
-  if (period === "today") {
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    dateFilter = gte(orders.createdAt, startOfDay);
-  } else if (period === "7d") {
-    const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-    dateFilter = gte(orders.createdAt, sevenDaysAgo);
-  } else if (period === "month") {
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    dateFilter = gte(orders.createdAt, startOfMonth);
-  }
-
-  // Build sales subquery: aggregate approved orderItems by novelId
-  // This is the source of truth for revenue and purchase counts
-  const salesSubquery = db
-    .select({
-      novelId: orderItems.novelId,
-      totalRevenue: sql<string>`CAST(SUM(${orderItems.finalPrice}) AS DECIMAL(12,2))`.as("totalRevenue"),
-      purchaseCount: sql<number>`COUNT(${orderItems.id})`.as("purchaseCount"), // Count real sold line items
-      soldEpisodesCount: sql<number>`COUNT(DISTINCT ${orderItems.episodeId})`.as("soldEpisodesCount"),
-    })
-    .from(orderItems)
-    .innerJoin(orders, eq(orderItems.orderId, orders.id))
-    .innerJoin(payments, eq(orders.id, payments.orderId))
-    .where(
-      dateFilter
-        ? and(
-            eq(orders.status, "approved"),
-            eq(orders.paymentStatus, "approved"),
-            eq(payments.status, "approved"),
-            dateFilter
-          )
-        : and(
-            eq(orders.status, "approved"),
-            eq(orders.paymentStatus, "approved"),
-            eq(payments.status, "approved")
-          )
-    )
-    .groupBy(orderItems.novelId)
-    .as("sales");
-
-  // Build wishlist subquery: count distinct users per novel
-  const wishlistSubquery = db
-    .select({
-      novelId: wishlists.novelId,
-      wishlistCount: sql<number>`COUNT(DISTINCT ${wishlists.userId})`.as("wishlistCount"),
-    })
-    .from(wishlists)
-    .groupBy(wishlists.novelId)
-    .as("wishlists_agg");
-
-  // Join aggregated results back to novels table
-  const results: any[] = await db
-    .select({
-      novelId: novels.id,
-      novelTitle: novels.title,
-      coverImageUrl: novels.coverImageUrl,
-      totalRevenue: salesSubquery.totalRevenue,
-      purchaseCount: salesSubquery.purchaseCount,
-      soldEpisodesCount: salesSubquery.soldEpisodesCount,
-      wishlistCount: wishlistSubquery.wishlistCount,
-      createdAt: novels.createdAt,
-    })
-    .from(novels)
-    .innerJoin(salesSubquery, eq(novels.id, salesSubquery.novelId))
-    .leftJoin(wishlistSubquery, eq(novels.id, wishlistSubquery.novelId))
-    .orderBy(desc(salesSubquery.totalRevenue))
-    .limit(limit);
-
-  return results.map((row, index) => ({
-    rank: index + 1,
-    novelId: row.novelId,
-    novelTitle: row.novelTitle,
-    coverImageUrl: row.coverImageUrl,
-    totalRevenue: Number(row.totalRevenue) || 0,
-    purchaseCount: Number(row.purchaseCount) || 0,
-    soldEpisodesCount: Number(row.soldEpisodesCount) || 0,
-    wishlistCount: Number(row.wishlistCount) || 0,
-    createdAt: row.createdAt,
-  }));
+  const database = await getDb();
+  if (!database) throw new Error("Database not available");
+  const { readFinancialDashboard } = await import("./services/financialAnalytics");
+  return (await readFinancialDashboard(database, { period }, { limit })).novels;
 }
 
-/**
- * Get summary statistics for top selling novels dashboard
- */
+/** Compatibility wrapper for admin analytics. Uses the same corrected source. */
 export async function getTopSellingNovelsStats(period: "all" | "today" | "7d" | "month" = "all") {
-  const db = await getDb();
-  if (!db) throw new Error("Database not available");
-
-  // Calculate date range based on period
-  let dateFilter: any = null;
-  const now = new Date();
-  
-  if (period === "today") {
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    dateFilter = gte(orders.createdAt, startOfDay);
-  } else if (period === "7d") {
-    const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-    dateFilter = gte(orders.createdAt, sevenDaysAgo);
-  } else if (period === "month") {
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    dateFilter = gte(orders.createdAt, startOfMonth);
-  }
-
-  // Build sales subquery: aggregate approved orderItems to get real revenue and purchase counts
-  // This is the source of truth for financial metrics
-  const salesSubquery = db
-    .select({
-      totalRevenue: sql<string>`CAST(SUM(${orderItems.finalPrice}) AS DECIMAL(12,2))`.as("totalRevenue"),
-      totalPurchases: sql<number>`COUNT(${orderItems.id})`.as("totalPurchases"), // Count real sold line items
-      novelCount: sql<number>`COUNT(DISTINCT ${orderItems.novelId})`.as("novelCount"), // Count distinct novels with sales
-    })
-    .from(orderItems)
-    .innerJoin(orders, eq(orderItems.orderId, orders.id))
-    .innerJoin(payments, eq(orders.id, payments.orderId))
-    .where(
-      dateFilter
-        ? and(
-            eq(orders.status, "approved"),
-            eq(orders.paymentStatus, "approved"),
-            eq(payments.status, "approved"),
-            dateFilter
-          )
-        : and(
-            eq(orders.status, "approved"),
-            eq(orders.paymentStatus, "approved"),
-            eq(payments.status, "approved")
-          )
-    )
-    .as("sales_stats");
-
-  const result: any[] = await db
-    .select({
-      totalRevenue: salesSubquery.totalRevenue,
-      totalPurchases: salesSubquery.totalPurchases,
-      novelCount: salesSubquery.novelCount,
-    })
-    .from(salesSubquery);
-
-  return {
-    totalRevenue: Number(result[0]?.totalRevenue) || 0,
-    totalPurchases: Number(result[0]?.totalPurchases) || 0,
-    novelCount: Number(result[0]?.novelCount) || 0,
-  };
+  const database = await getDb();
+  if (!database) throw new Error("Database not available");
+  const { readFinancialDashboard } = await import("./services/financialAnalytics");
+  return (await readFinancialDashboard(database, { period }, { limit: 1 })).stats;
 }
 
 // ============ CLEANUP HELPERS (used in tests / admin) ============
