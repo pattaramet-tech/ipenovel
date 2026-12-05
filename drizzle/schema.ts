@@ -596,6 +596,11 @@ export const coupons = mysqlTable(
     usageCount: int("usageCount").default(0).notNull(),
     isActive: boolean("isActive").default(true).notNull(),
     expiresAt: timestamp("expiresAt"),
+    startsAt: timestamp("startsAt"),
+    campaignMonth: char("campaignMonth", { length: 7 }),
+    campaignPlanHash: char("campaignPlanHash", { length: 64 }),
+    campaignReceipt: text("campaignReceipt"),
+    campaignCreatedByAdminId: int("campaignCreatedByAdminId"),
     // Coupon ownership scope - added by migration 0032 (fix/coupon-owner-enforcement).
     // "global": usable by any user, subject only to the normal
     // isActive/expiresAt/usageCount/minPurchaseAmount checks - this is the
@@ -626,6 +631,8 @@ export const coupons = mysqlTable(
   (table) => ({
     codeIdx: uniqueIndex("coupons_code_idx").on(table.code),
     ownerUserIdIdx: index("coupons_ownerUserId_idx").on(table.ownerUserId),
+    campaignMonthOwnerUnique: uniqueIndex("coupons_campaign_month_owner_uq").on(table.campaignMonth, table.ownerUserId),
+    campaignPlanIdx: index("coupons_campaign_plan_idx").on(table.campaignPlanHash),
   })
 );
 

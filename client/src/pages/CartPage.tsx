@@ -115,7 +115,7 @@ export default function CartPage() {
 
       setAppliedCouponCode(normalizedCode);
       setDiscountAmount(result.discountAmount);
-      setAppliedCoupon(coupon || result.coupon || { code: normalizedCode });
+      setAppliedCoupon(result.coupon || coupon || { code: normalizedCode });
       setShowCouponPicker(false);
       toast.success(t("common.success"));
     } catch (error: any) {
@@ -266,10 +266,19 @@ export default function CartPage() {
     }
   };
 
-  const handleCheckout = () => {
-    if (slipBlocked) return;
+  const handleCheckout = async () => {
+    if (slipBlocked || createOrderMutation.isPending || walletCheckoutMutation.isPending) return;
     if (items.length === 0) {
       toast.error(t("cart.empty"));
+      return;
+    }
+    if (appliedCoupon?.requiresOrderBeforePayment) {
+      // Bind the campaign award to an order before displaying any payment QR.
+      // PaymentPage uploads the slip to that same order using the saved total.
+      try {
+        const order = await createOrderMutation.mutateAsync({couponCode:appliedCouponCode,pointsToRedeem:safePointsToRedeem>0?safePointsToRedeem.toFixed(2):undefined});
+        navigate(`/payment/${order.id}`);
+      } catch { /* mutation reports the error; no QR or transfer prompt */ }
       return;
     }
     setShowSlipUpload(true);
@@ -429,7 +438,7 @@ export default function CartPage() {
                   <Button
                     onClick={handleCheckout}
                     className="w-full bg-blue-600 hover:bg-blue-700"
-                    disabled={Boolean(slipBlocked) || isUploadingSlip || createOrderMutation.isPending}
+                    disabled={Boolean(slipBlocked) || isUploadingSlip || createOrderMutation.isPending || walletCheckoutMutation.isPending}
                   >
                     {isUploadingSlip ? t("common.loading") : t("cart.proceedToPayment")}
                   </Button>
@@ -437,7 +446,7 @@ export default function CartPage() {
                     onClick={() => walletCheckoutMutation.mutate({ couponCode: appliedCouponCode || undefined, pointsToRedeem: safePointsToRedeem > 0 ? safePointsToRedeem.toFixed(2) : undefined })}
                     variant="outline"
                     className="w-full"
-                    disabled={Boolean(allCheckoutBlocked) || walletCheckoutMutation.isPending}
+                    disabled={Boolean(allCheckoutBlocked) || walletCheckoutMutation.isPending || createOrderMutation.isPending}
                   >
                     {t("wallet.payWithWallet")}
                   </Button>

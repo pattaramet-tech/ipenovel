@@ -15,6 +15,14 @@ import { z } from "zod";
 import { isPackageScanDay } from "../shared/packageSplitScanDates";
 import * as db from "./db";
 import { listOwnedChapterPurchases } from "./services/purchaseHistory";
+import { readFinancialDashboard } from "./services/financialAnalytics";
+import { readPublicWeeklyNovels, readAdminWeeklyNovels, weeklyNovelRange } from "./services/weeklyNovelRanking";
+import { historicalSalesInputSchema, historicalSalesRange, readHistoricalSalesReport } from "./services/historicalSalesReport";
+import { salesRange } from "./services/financialAnalyticsDomain";
+import { customerMonthRange } from "./services/monthlyCustomerRankingDomain";
+import { readMonthlyCustomerRanking } from "./services/monthlyCustomerRanking";
+import { campaignInputSchema, CampaignError } from "./services/customerCouponCampaignDomain";
+import { previewCustomerCampaign, applyCustomerCampaign, readCampaignHistory } from "./services/customerCouponCampaign";
 import type { Novel } from "../drizzle/schema";
 import { resolvePublishedEpisodeDisplayUpdatedAt } from "./novelDisplayTimestamp";
 import * as leaseService from "./services/readingLease";
@@ -600,6 +608,12 @@ export const appRouter = router({
 
   // ============ HOME PAGE ============
   home: router({
+    weeklyTopNovels: publicProcedure.query(async () => {
+      const database = await db.getDb();
+      if (!database) throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"WEEKLY_RANKING_UNAVAILABLE"});
+      try { return await readPublicWeeklyNovels(database); }
+      catch { throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"WEEKLY_RANKING_UNAVAILABLE"}); }
+    }),
     getSections: publicProcedure.query(async () => {
       // Dev-only timing (no existing request-timing middleware is actually
       // wired into the tRPC pipeline in this repo - server/_core/
@@ -1135,6 +1149,7 @@ export const appRouter = router({
               discountValue: coupon.discountValue ? String(coupon.discountValue).trim() : "0.00",
               minPurchaseAmount: coupon.minPurchaseAmount ? String(coupon.minPurchaseAmount).trim() : "0.00",
               expiresAt: coupon.expiresAt,
+              requiresOrderBeforePayment: coupon.campaignMonth != null,
             },
           };
         } catch (error: any) {
@@ -3832,12 +3847,100 @@ export const appRouter = router({
       topSellingNovels: adminProcedure
         .input(z.object({
           period: z.enum(["all", "today", "7d", "month"]).default("all"),
-          limit: z.number().min(1).max(100).default(20),
+          limit: z.number().int().min(1).max(100).default(20),
         }))
         .query(async ({ input }) => {
-          const novels = await db.getTopSellingNovels(input.period, input.limit);
-          const stats = await db.getTopSellingNovelsStats(input.period);
-          return { novels, stats };
+          const database = await db.getDb();
+          if (!database) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "SALES_DATABASE_UNAVAILABLE" });
+          const report = await readFinancialDashboard(database, input, { limit: input.limit });
+          return { novels: report.novels, stats: report.stats, issues: report.issues };
+        }),
+      couponCampaignPreview: adminProcedure.input(campaignInputSchema).query(async ({input,ctx})=>{
+        const database=await db.getDb();
+        if(!database)throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"SALES_DATABASE_UNAVAILABLE"});
+        try{return await previewCustomerCampaign(database,input,ctx.user.id);}
+        catch(error){if(error instanceof CampaignError)throw new TRPCError({code:"BAD_REQUEST",message:error.message});throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"CAMPAIGN_PREVIEW_FAILED"});}
+      }),
+      couponCampaignApply: adminProcedure.input(z.object({campaign:campaignInputSchema,planHash:z.string().regex(/^[a-f0-9]{64}$/),confirmed:z.literal(true),financialReconciled:z.literal(true)})).mutation(async ({input,ctx})=>{
+        const database=await db.getDb();
+        if(!database)throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"SALES_DATABASE_UNAVAILABLE"});
+        try{return await applyCustomerCampaign(database,input.campaign,ctx.user.id,input.planHash,input.confirmed);}
+        catch(error){if(error instanceof CampaignError)throw new TRPCError({code:"CONFLICT",message:error.message});throw new TRPCError({code:"CONFLICT",message:"CAMPAIGN_APPLY_FAILED_REPREVIEW"});}
+      }),
+      couponCampaignHistory: adminProcedure.input(z.object({month:z.string().length(7)})).query(async ({input})=>{
+        const database=await db.getDb();
+        if(!database)throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"SALES_DATABASE_UNAVAILABLE"});
+        try{return await readCampaignHistory(database,input.month);}
+        catch(error){if(error instanceof CampaignError)throw new TRPCError({code:"BAD_REQUEST",message:error.message});throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"CAMPAIGN_HISTORY_FAILED"});}
+      }),
+      historicalSales: adminProcedure.input(historicalSalesInputSchema).query(async ({input})=>{
+        const now=new Date();
+        try{historicalSalesRange(input,now);}
+        catch{throw new TRPCError({code:"BAD_REQUEST",message:"INVALID_SALES_RANGE"});}
+        const database=await db.getDb();
+        if(!database)throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"SALES_DATABASE_UNAVAILABLE"});
+        try{return await readHistoricalSalesReport(database,input,now);}
+        catch(error){
+          if(error instanceof Error&&error.message==="SALES_REPORT_TOO_LARGE")throw new TRPCError({code:"PAYLOAD_TOO_LARGE",message:"SALES_REPORT_TOO_LARGE"});
+          throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"HISTORICAL_REPORT_UNAVAILABLE"});
+        }
+      }),
+      weeklyTopNovels: adminProcedure.input(z.object({weekStart:z.string().length(10).optional()}).strict()).query(async ({input}) => {
+        const now=new Date();
+        try { weeklyNovelRange(input.weekStart,now); }
+        catch { throw new TRPCError({code:"BAD_REQUEST",message:"INVALID_WEEK_START"}); }
+        const database=await db.getDb();
+        if(!database)throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"WEEKLY_RANKING_UNAVAILABLE"});
+        try{return await readAdminWeeklyNovels(database,input.weekStart,now);}
+        catch{throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"WEEKLY_RANKING_UNAVAILABLE"});}
+      }),
+      monthlyCustomers: adminProcedure
+        .input(z.object({
+          month: z.string().length(7),
+          metric: z.enum(["cashReceipts", "novelNet", "topupPrincipal"]).default("cashReceipts"),
+        }))
+        .query(async ({ input }) => {
+          const now = new Date();
+          try { customerMonthRange(input.month, now); }
+          catch { throw new TRPCError({code:"BAD_REQUEST",message:"INVALID_CUSTOMER_MONTH"}); }
+          const database = await db.getDb();
+          if (!database) throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"SALES_DATABASE_UNAVAILABLE"});
+          try { return await readMonthlyCustomerRanking(database,input.month,input.metric,now); }
+          catch(error) {
+            if(error instanceof Error && error.message==="SALES_REPORT_TOO_LARGE")
+              throw new TRPCError({code:"PAYLOAD_TOO_LARGE",message:"SALES_REPORT_TOO_LARGE"});
+            throw new TRPCError({code:"INTERNAL_SERVER_ERROR",message:"SALES_REPORT_UNAVAILABLE"});
+          }
+        }),
+      dailyRevenue: adminProcedure
+        .input(z.object({
+          period: z.enum(["all", "today", "yesterday", "7d", "week", "lastWeek", "month", "lastMonth", "custom"]).default("month"),
+          startDate: z.string().max(10).optional(),
+          endDate: z.string().max(10).optional(),
+          compare: z.boolean().default(true),
+          limit: z.number().int().min(1).max(100).default(20),
+          detailDay: z.string().max(10).optional(),
+        }))
+        .query(async ({ input }) => {
+          const now = new Date();
+          try {
+            salesRange(input, now);
+            if (input.detailDay) {
+              if (input.period !== "custom" || input.startDate !== input.detailDay || input.endDate !== input.detailDay)
+                throw new Error("INVALID_SALES_RANGE");
+            }
+          } catch {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "INVALID_SALES_RANGE" });
+          }
+          const database = await db.getDb();
+          if (!database) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "SALES_DATABASE_UNAVAILABLE" });
+          try {
+            return await readFinancialDashboard(database, input, { now, limit: input.limit, compare: input.compare, detailDay: input.detailDay });
+          } catch (error) {
+            if (error instanceof Error && error.message === "SALES_REPORT_TOO_LARGE")
+              throw new TRPCError({ code: "PAYLOAD_TOO_LARGE", message: "SALES_REPORT_TOO_LARGE" });
+            throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "SALES_REPORT_UNAVAILABLE" });
+          }
         }),
     }),
 

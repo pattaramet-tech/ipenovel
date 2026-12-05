@@ -121,12 +121,18 @@ export async function validateAndApplyCoupon(couponCode: string, subtotal: strin
     throw new Error("Coupon is inactive");
   }
 
-  if (coupon.expiresAt && new Date(coupon.expiresAt) < new Date()) {
+  if (coupon.startsAt && new Date(coupon.startsAt).getTime() > Date.now()) {
+    throw new Error("Coupon has not started");
+  }
+  if (coupon.expiresAt && new Date(coupon.expiresAt).getTime() <= Date.now()) {
     throw new Error("Coupon has expired");
   }
 
   if (coupon.maxUsageCount && coupon.usageCount >= coupon.maxUsageCount) {
     throw new Error("Coupon usage limit reached");
+  }
+  if (coupon.campaignMonth != null && userId && await db.hasCampaignCouponOrder(userId,normalizedCode,tx)) {
+    throw new Error("คูปองนี้ผูกกับคำสั่งซื้อเดิมแล้ว กรุณาตรวจสอบคำสั่งซื้อของคุณ");
   }
 
   const subtotalNum = normalizeMoneyAmount(subtotal, "subtotal");
@@ -208,9 +214,11 @@ export async function quoteCartPricing(
   // Apply coupon if provided
   let discountAmount = 0;
   let normalizedCouponCode: string | undefined;
+  let requiresOrderBeforePayment = false;
   if (couponCode) {
     const userIdForValidation = userIdNum || (userId ? parseInt(userId, 10) : undefined);
-    const { discountAmount: discount, normalizedCode } = await validateAndApplyCoupon(couponCode, subtotal.toString(), tx, userIdForValidation);
+    const { discountAmount: discount, normalizedCode, coupon } = await validateAndApplyCoupon(couponCode, subtotal.toString(), tx, userIdForValidation);
+    requiresOrderBeforePayment = coupon.campaignMonth != null;
     discountAmount = parseFloat(discount);
     normalizedCouponCode = normalizedCode;
   }
@@ -253,7 +261,7 @@ export async function quoteCartPricing(
   // Calculate total
   const totalAmount = Math.max(0, subtotal - discountAmount - pointsDiscountAmount);
 
-  return { userIdNumParsed, subtotal, discountAmount, pointsDiscountAmount, totalAmount, normalizedCouponCode };
+  return { userIdNumParsed, subtotal, discountAmount, pointsDiscountAmount, totalAmount, normalizedCouponCode, requiresOrderBeforePayment };
 }
 
 export async function createOrderFromCart(
@@ -265,8 +273,21 @@ export async function createOrderFromCart(
   tx?: any,
   userIdNum?: number
 ): Promise<any> {
-  const { userIdNumParsed, subtotal, discountAmount, pointsDiscountAmount, totalAmount, normalizedCouponCode } =
+  const { userIdNumParsed, subtotal, discountAmount, pointsDiscountAmount, totalAmount, normalizedCouponCode, requiresOrderBeforePayment } =
     await quoteCartPricing(userId, cartItems, couponCode, pointsToRedeem, tx, userIdNum);
+
+  if (requiresOrderBeforePayment) {
+    // Slip-first would let a single-use campaign award fund multiple
+    // transfers before an order claims it. Use the existing order-first
+    // payment page, or atomic wallet checkout. Keep ordinary coupons intact.
+    if (slipImageUrl) throw new Error("กรุณาสร้างคำสั่งซื้อก่อนชำระเงินด้วยคูปองแคมเปญ");
+    if (!tx || !normalizedCouponCode) throw new Error("Campaign reservation requires a transaction");
+    await db.assertAccountMergeClassifiedMutationAllowed(userIdNumParsed,tx);
+    // Current read, not a potentially stale repeatable-read snapshot.
+    if (await db.hasCampaignCouponOrder(userIdNumParsed,normalizedCouponCode,tx,true)) {
+      throw new Error("คูปองนี้ผูกกับคำสั่งซื้อเดิมแล้ว กรุณาตรวจสอบคำสั่งซื้อของคุณ");
+    }
+  }
 
   // Create order
   const result = await db.createOrder({

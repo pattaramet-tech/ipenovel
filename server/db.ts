@@ -2255,6 +2255,20 @@ export async function getCouponByCode(code: string, tx?: any) {
   return result.length > 0 ? result[0] : undefined;
 }
 
+// Campaign coupons are held by the first non-cancelled order, including
+// rejected orders that can still receive a replacement slip. For an actual
+// checkout the caller holds the canonical user lock and requests a current
+// locking read; the cart preview is a read-only advisory check.
+export async function hasCampaignCouponOrder(userId: number, code: string, tx?: any, lock = false): Promise<boolean> {
+  if (lock && !tx) throw new Error("Campaign reservation requires a transaction");
+  const database = tx || await getDb();
+  if (!database) throw new Error("Database not available");
+  const query = database.select({ id: orders.id }).from(orders)
+    .where(and(eq(orders.userId,userId),eq(orders.couponCodeSnapshot,code),ne(orders.status,"cancelled"))).limit(1);
+  const result = lock ? await query.for("update") : await query;
+  return result.length > 0;
+}
+
 export async function getAllCoupons() {
   const db = await getDb();
   if (!db) return [];
@@ -2356,6 +2370,7 @@ export async function getActiveCouponsForCart(subtotal?: string | number, userId
     .where(
       and(
         eq(coupons.isActive, true),
+        or(isNull(coupons.startsAt), lte(coupons.startsAt, now)),
         or(isNull(coupons.expiresAt), gt(coupons.expiresAt, now)),
         or(
           isNull(coupons.maxUsageCount),
@@ -2379,6 +2394,7 @@ export async function getActiveCouponsForCart(subtotal?: string | number, userId
     if (!userId) continue;
     if (ownership.ownerUserId !== userId) continue;
     if (ownership.rewardStatus && ownership.rewardStatus !== "issued") continue;
+    if (coupon.campaignMonth != null && await hasCampaignCouponOrder(userId,coupon.code)) continue;
     filteredResult.push(coupon);
   }
 
@@ -2532,6 +2548,7 @@ export async function updateCoupon(couponId: number, data: {
     throw new Error("Coupon not found");
   }
 
+  if (current.campaignMonth != null) throw new Error("Campaign coupons are immutable");
   const normalizedData: any = { ...data };
   let nextOwnerUserId: number | null = current.ownerUserId ?? null;
   if (data.code) {
@@ -2569,6 +2586,8 @@ export async function deleteCoupon(couponId: number) {
   const db = await getDb();
   if (!db) return;
 
+  const [current] = await db.select({campaignMonth:coupons.campaignMonth}).from(coupons).where(eq(coupons.id,couponId)).limit(1);
+  if (current?.campaignMonth != null) throw new Error("Campaign coupons cannot be deleted");
   // Never delete a coupon with real usage history, or one still linked to a
   // reward-issuance row at all (even unused) - deleting it would leave a
   // dangling sportsMatchRewards/dailyCheckins.couponId reference. Deactivate
@@ -2605,7 +2624,7 @@ export async function deleteCoupon(couponId: number) {
  * reproduced against a real disposable database, not a theoretical concern.
  */
 export async function lockCouponForUsage(couponId: number, tx: any) {
-  const rawResult: any = await tx.execute(sql`SELECT * FROM coupons WHERE id = ${couponId} FOR UPDATE`);
+  const rawResult: any = await tx.execute(sql`SELECT *, UNIX_TIMESTAMP(startsAt) AS campaignStartsEpoch, UNIX_TIMESTAMP(expiresAt) AS campaignExpiresEpoch FROM coupons WHERE id = ${couponId} FOR UPDATE`);
   const rows = Array.isArray(rawResult?.[0]) ? rawResult[0] : rawResult;
   if (!rows || rows.length === 0) throw new Error("Coupon not found");
   return rows[0];
@@ -2683,6 +2702,28 @@ export async function recordCouponUsage(
       throw new Error("Coupon usage limit reached");
     }
 
+    // For campaign awards, verify the bound order was created during the
+    // validity window. Delayed slip approval must honor an already quoted
+    // order price; new checkout after expiry is rejected by orderService.
+    // The caller already holds the user/order guards; do not invert the
+    // order -> coupon lock hierarchy by taking another order lock here.
+    if (coupon.campaignMonth != null) {
+      const now = Date.now() / 1000;
+      const starts = Number(coupon.campaignStartsEpoch), expires = Number(coupon.campaignExpiresEpoch);
+      if (!coupon.isActive || coupon.campaignStartsEpoch == null || coupon.campaignExpiresEpoch == null ||
+          !Number.isFinite(starts) || !Number.isFinite(expires) || starts > now || expires <= starts) {
+        throw new Error("Campaign coupon is outside its validity period");
+      }
+      const result = await lockedTx.execute(sql`SELECT userId,couponCodeSnapshot,UNIX_TIMESTAMP(createdAt) AS orderEpoch FROM orders WHERE id = ${orderId}`);
+      const order = result[0]?.[0];
+      const at = Number(order?.orderEpoch);
+      if (!order || order.userId !== userId || order.couponCodeSnapshot !== coupon.code ||
+          // TIMESTAMP(0) can round fractional values up on MySQL. Compare
+          // against the same precision; the validity window remains strict.
+          order.orderEpoch == null || !Number.isFinite(at) || at < starts || at >= expires || at > Math.round(now)) {
+        throw new Error("Campaign coupon order proof is invalid");
+      }
+    }
     const ownership = await resolveCouponOwnership(coupon, lockedTx);
     if (ownership.isOwnershipRestricted) {
       if (!userId || ownership.ownerUserId !== userId) {
@@ -4304,156 +4345,18 @@ export async function getBrowseCatalog(params: {
  * Used for admin dashboard analytics
  */
 export async function getTopSellingNovels(period: "all" | "today" | "7d" | "month" = "all", limit: number = 20) {
-  const db = await getDb();
-  if (!db) throw new Error("Database not available");
-
-  // Calculate date range based on period
-  let dateFilter: any = null;
-  const now = new Date();
-  
-  if (period === "today") {
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    dateFilter = gte(orders.createdAt, startOfDay);
-  } else if (period === "7d") {
-    const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-    dateFilter = gte(orders.createdAt, sevenDaysAgo);
-  } else if (period === "month") {
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    dateFilter = gte(orders.createdAt, startOfMonth);
-  }
-
-  // Build sales subquery: aggregate approved orderItems by novelId
-  // This is the source of truth for revenue and purchase counts
-  const salesSubquery = db
-    .select({
-      novelId: orderItems.novelId,
-      totalRevenue: sql<string>`CAST(SUM(${orderItems.finalPrice}) AS DECIMAL(12,2))`.as("totalRevenue"),
-      purchaseCount: sql<number>`COUNT(${orderItems.id})`.as("purchaseCount"), // Count real sold line items
-      soldEpisodesCount: sql<number>`COUNT(DISTINCT ${orderItems.episodeId})`.as("soldEpisodesCount"),
-    })
-    .from(orderItems)
-    .innerJoin(orders, eq(orderItems.orderId, orders.id))
-    .innerJoin(payments, eq(orders.id, payments.orderId))
-    .where(
-      dateFilter
-        ? and(
-            eq(orders.status, "approved"),
-            eq(orders.paymentStatus, "approved"),
-            eq(payments.status, "approved"),
-            dateFilter
-          )
-        : and(
-            eq(orders.status, "approved"),
-            eq(orders.paymentStatus, "approved"),
-            eq(payments.status, "approved")
-          )
-    )
-    .groupBy(orderItems.novelId)
-    .as("sales");
-
-  // Build wishlist subquery: count distinct users per novel
-  const wishlistSubquery = db
-    .select({
-      novelId: wishlists.novelId,
-      wishlistCount: sql<number>`COUNT(DISTINCT ${wishlists.userId})`.as("wishlistCount"),
-    })
-    .from(wishlists)
-    .groupBy(wishlists.novelId)
-    .as("wishlists_agg");
-
-  // Join aggregated results back to novels table
-  const results: any[] = await db
-    .select({
-      novelId: novels.id,
-      novelTitle: novels.title,
-      coverImageUrl: novels.coverImageUrl,
-      totalRevenue: salesSubquery.totalRevenue,
-      purchaseCount: salesSubquery.purchaseCount,
-      soldEpisodesCount: salesSubquery.soldEpisodesCount,
-      wishlistCount: wishlistSubquery.wishlistCount,
-      createdAt: novels.createdAt,
-    })
-    .from(novels)
-    .innerJoin(salesSubquery, eq(novels.id, salesSubquery.novelId))
-    .leftJoin(wishlistSubquery, eq(novels.id, wishlistSubquery.novelId))
-    .orderBy(desc(salesSubquery.totalRevenue))
-    .limit(limit);
-
-  return results.map((row, index) => ({
-    rank: index + 1,
-    novelId: row.novelId,
-    novelTitle: row.novelTitle,
-    coverImageUrl: row.coverImageUrl,
-    totalRevenue: Number(row.totalRevenue) || 0,
-    purchaseCount: Number(row.purchaseCount) || 0,
-    soldEpisodesCount: Number(row.soldEpisodesCount) || 0,
-    wishlistCount: Number(row.wishlistCount) || 0,
-    createdAt: row.createdAt,
-  }));
+  const database = await getDb();
+  if (!database) throw new Error("Database not available");
+  const { readFinancialDashboard } = await import("./services/financialAnalytics");
+  return (await readFinancialDashboard(database, { period }, { limit })).novels;
 }
 
-/**
- * Get summary statistics for top selling novels dashboard
- */
+/** Compatibility wrapper for admin analytics. Uses the same corrected source. */
 export async function getTopSellingNovelsStats(period: "all" | "today" | "7d" | "month" = "all") {
-  const db = await getDb();
-  if (!db) throw new Error("Database not available");
-
-  // Calculate date range based on period
-  let dateFilter: any = null;
-  const now = new Date();
-  
-  if (period === "today") {
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    dateFilter = gte(orders.createdAt, startOfDay);
-  } else if (period === "7d") {
-    const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-    dateFilter = gte(orders.createdAt, sevenDaysAgo);
-  } else if (period === "month") {
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    dateFilter = gte(orders.createdAt, startOfMonth);
-  }
-
-  // Build sales subquery: aggregate approved orderItems to get real revenue and purchase counts
-  // This is the source of truth for financial metrics
-  const salesSubquery = db
-    .select({
-      totalRevenue: sql<string>`CAST(SUM(${orderItems.finalPrice}) AS DECIMAL(12,2))`.as("totalRevenue"),
-      totalPurchases: sql<number>`COUNT(${orderItems.id})`.as("totalPurchases"), // Count real sold line items
-      novelCount: sql<number>`COUNT(DISTINCT ${orderItems.novelId})`.as("novelCount"), // Count distinct novels with sales
-    })
-    .from(orderItems)
-    .innerJoin(orders, eq(orderItems.orderId, orders.id))
-    .innerJoin(payments, eq(orders.id, payments.orderId))
-    .where(
-      dateFilter
-        ? and(
-            eq(orders.status, "approved"),
-            eq(orders.paymentStatus, "approved"),
-            eq(payments.status, "approved"),
-            dateFilter
-          )
-        : and(
-            eq(orders.status, "approved"),
-            eq(orders.paymentStatus, "approved"),
-            eq(payments.status, "approved")
-          )
-    )
-    .as("sales_stats");
-
-  const result: any[] = await db
-    .select({
-      totalRevenue: salesSubquery.totalRevenue,
-      totalPurchases: salesSubquery.totalPurchases,
-      novelCount: salesSubquery.novelCount,
-    })
-    .from(salesSubquery);
-
-  return {
-    totalRevenue: Number(result[0]?.totalRevenue) || 0,
-    totalPurchases: Number(result[0]?.totalPurchases) || 0,
-    novelCount: Number(result[0]?.novelCount) || 0,
-  };
+  const database = await getDb();
+  if (!database) throw new Error("Database not available");
+  const { readFinancialDashboard } = await import("./services/financialAnalytics");
+  return (await readFinancialDashboard(database, { period }, { limit: 1 })).stats;
 }
 
 // ============ CLEANUP HELPERS (used in tests / admin) ============
@@ -9697,6 +9600,7 @@ export const ADMIN_USER_DELETE_CHECKS: Array<{
   { table: "workspaceGoogleConnections", reference: "Workspace Google Connections", category: "user_owned", from: workspaceGoogleConnections, condition: (id) => eq(workspaceGoogleConnections.userId, id) },
   { table: "workspaceEditorialWorkItems", reference: "Workspace Editorial Assignments", category: "user_owned", from: workspaceEditorialWorkItems, condition: (id) => eq(workspaceEditorialWorkItems.assigneeUserId, id) },
 
+  { table: "coupons", reference: "Customer Campaign Issuer", category: "audit_or_actor", coversColumns: ["campaignCreatedByAdminId"], from: coupons, condition: (id) => eq(coupons.campaignCreatedByAdminId, id) },
   { table: "orderHistory", reference: "Order History Actor References", category: "audit_or_actor", from: orderHistory, condition: (id) => eq(orderHistory.actorUserId, id) },
   { table: "payments", reference: "Payment/Admin Review References", category: "audit_or_actor", from: payments, condition: (id) => or(eq(payments.reviewedByUserId, id), eq(payments.approvedByAdminId, id)) },
   { table: "walletTopups", reference: "Wallet Review/Approval References", category: "audit_or_actor", from: walletTopups, condition: (id) => or(eq(walletTopups.reviewedByUserId, id), eq(walletTopups.approvedByAdminId, id)) },

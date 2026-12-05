@@ -1,6 +1,6 @@
 import { trpc } from "@/lib/trpc";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { httpBatchLink } from "@trpc/client";
+import { httpBatchLink, httpLink, splitLink } from "@trpc/client";
 import { createRoot } from "react-dom/client";
 import superjson from "superjson";
 import App from "./App";
@@ -50,15 +50,12 @@ queryClient.getMutationCache().subscribe(event => {
 
 const trpcClient = trpc.createClient({
   links: [
-    httpBatchLink({
-      url: "/api/trpc",
-      transformer: superjson,
-      fetch(input, init) {
-        return globalThis.fetch(input, {
-          ...(init ?? {}),
-          credentials: "include",
-        });
-      },
+    // Weekly ranking has a separate read model and can have a cold cache.
+    // Never delay the existing Home sections/auth batch on that computation.
+    splitLink({
+      condition: op => op.path === "home.weeklyTopNovels",
+      true: httpLink({url:"/api/trpc",transformer:superjson,fetch(input,init){return globalThis.fetch(input,{...init,credentials:"include"});}}),
+      false: httpBatchLink({url:"/api/trpc",transformer:superjson,fetch(input,init){return globalThis.fetch(input,{...init,credentials:"include"});}}),
     }),
   ],
 });

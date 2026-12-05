@@ -362,6 +362,9 @@ async function assertNoAmbiguousRewardConflicts(
       .where(eq(dailyCheckinRewardGrants.userId, targetUserId)),
   ]);
 
+  // Preserve both historical awards; never silently create a duplicate monthly right.
+  const campaignConflict = await tx.execute(sql`SELECT s.id FROM coupons s INNER JOIN coupons t ON t.campaignMonth=s.campaignMonth WHERE s.ownerUserId=${sourceUserId} AND t.ownerUserId=${targetUserId} AND s.campaignMonth IS NOT NULL LIMIT 1`);
+  if (campaignConflict[0].length) throw new AccountMergeDataError("CUSTOMER_CAMPAIGN_CONFLICT", "Both accounts already received a reward for the same month");
   const targetMatchIds = new Set(
     targetVotes.map((row: any) => Number(row.matchId))
   );

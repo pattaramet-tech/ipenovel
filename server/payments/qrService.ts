@@ -33,6 +33,9 @@ export async function resolveQrAmount(userId: number, input: PaymentQrRequest): 
     if (!items.length) throw badAmount();
     return quoteCartPricing(String(userId), items, input.couponCode, input.pointsToRedeem, tx);
   });
+  if (quote.requiresOrderBeforePayment) {
+    throw new TRPCError({code:"BAD_REQUEST",message:"กรุณาสร้างคำสั่งซื้อก่อนชำระเงินด้วยคูปองแคมเปญ"});
+  }
   // Same pricing as checkout; convert its final currency precision to satang.
   try { return qrAmountSatang(quote.totalAmount.toFixed(2)); } catch { throw badAmount(); }
 }
