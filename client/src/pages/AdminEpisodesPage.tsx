@@ -4,10 +4,13 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { trpc } from "@/lib/trpc";
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
+import { useAuth } from "@/_core/hooks/useAuth";
 import { toast } from "sonner";
 import { Plus, Edit2, Trash2, Loader2, ArrowLeft, Search } from "lucide-react";
-import { useLocation } from "wouter";
+import { useLocation, useSearch } from "wouter";
+import { useScopedPageSelection } from "@/lib/useScopedPageSelection";
+import { csvCell } from "@/lib/adminManagementCsv";
 import {
   Dialog,
   DialogContent,
@@ -24,20 +27,36 @@ interface AdminEpisodesPageProps {
   };
 }
 
-type SortOption = "newest" | "oldest" | "title_asc" | "title_desc";
+type SortOption = "newest" | "oldest" | "title_asc" | "title_desc" | "number";
+type PublishFilter = "all" | "draft" | "published";
+const statusFromSearch = (search: string): PublishFilter => {
+  const status = new URLSearchParams(search).get("status");
+  return status === "draft" || status === "published" ? status : "all";
+};
 
-const SORT_OPTION_MAP: Record<SortOption, { sortBy: "createdAt" | "title"; sortOrder: "asc" | "desc" }> = {
+const SORT_OPTION_MAP: Record<SortOption, { sortBy: "createdAt" | "title" | "episodeNumber"; sortOrder: "asc" | "desc" }> = {
+  number: { sortBy: "episodeNumber", sortOrder: "asc" },
   newest: { sortBy: "createdAt", sortOrder: "desc" },
   oldest: { sortBy: "createdAt", sortOrder: "asc" },
   title_asc: { sortBy: "title", sortOrder: "asc" },
   title_desc: { sortBy: "title", sortOrder: "desc" },
 };
 
-const PAGE_SIZE = 50;
 const SEARCH_DEBOUNCE_MS = 400;
 
 export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
   const [, navigate] = useLocation();
+  const { user } = useAuth();
+  const urlSearch = useSearch();
+  const linkedNovels = useMemo(() => {
+    const raw = new URLSearchParams(urlSearch).get("novels");
+    if (!raw) return { ids: undefined, invalid: false };
+    const values = raw.split(",");
+    if (values.length > 100 || values.some(value => !/^[1-9]\d{0,9}$/.test(value) || Number(value) > 2147483647)) {
+      return { ids: undefined, invalid: true };
+    }
+    return { ids: Array.from(new Set(values.map(Number))), invalid: false };
+  }, [urlSearch]);
   const scopedNovelId = params?.novelId ? parseInt(params.novelId) : undefined;
   const isScoped = !!scopedNovelId;
 
@@ -46,6 +65,43 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
   const [debouncedSearchTerm, setDebouncedSearchTerm] = useState("");
   const [sortOption, setSortOption] = useState<SortOption>("newest");
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const fromPackage = useMemo(() => {
+    const raw = new URLSearchParams(urlSearch).get("packageId");
+    const id = raw && /^[1-9]\d{0,9}$/.test(raw) && Number(raw) <= 2147483647 ? Number(raw) : undefined;
+    return { id, invalid: Boolean(raw && !id) };
+  }, [urlSearch]);
+  const [splitOnly, setSplitOnly] = useState(false);
+  const [contentState, setContentState] = useState<"all" | "with" | "without">("all");
+  const [recovery, setRecovery] = useState<"all" | "before_latest" | "between">("all");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const [dateField, setDateField] = useState<"created" | "updated" | "published">("created");
+  const dateValid = !dateFrom || !dateTo || dateFrom <= dateTo;
+  const [rangeFrom, setRangeFrom] = useState("");
+  const [rangeTo, setRangeTo] = useState("");
+  const validNumber = (v: string) => !v || /^[0-9]{1,14}([.][0-9]{1,6})?$/.test(v);
+  const rangeValid = validNumber(rangeFrom) && validNumber(rangeTo) &&
+    (!rangeFrom || !rangeTo || Number(rangeFrom) <= Number(rangeTo));
+  const [density, setDensity] = useState<"compact" | "comfortable">("compact");
+  const [publication, setPublication] = useState<PublishFilter>(() => statusFromSearch(urlSearch));
+  const [saleMode, setSaleMode] = useState<"all" | "chapter" | "package">("all");
+  useEffect(() => {
+    setPublication(statusFromSearch(urlSearch));
+    setNovelFilter(scopedNovelId);
+  }, [urlSearch, scopedNovelId]);
+  const selectionScope = JSON.stringify([
+    scopedNovelId, novelFilter, searchTerm, publication, saleMode, sortOption, pageSize, urlSearch, rangeFrom, rangeTo, splitOnly, contentState, recovery, dateFrom, dateTo, dateField,
+  ]);
+  const selection = useScopedPageSelection(selectionScope);
+  const latestScope = useRef(selectionScope);
+  useEffect(() => { latestScope.current = selectionScope; }, [selectionScope]);
+  const [selectingFiltered, setSelectingFiltered] = useState(false);
+  const [publishPlan, setPublishPlan] = useState<{
+    ids: number[]; scope: string; planHash: string; publishableCount: number;
+    action: { kind: "publish" } | { kind: "draft" } | { kind: "price"; price: string };
+    items: { id: number; number: string; title: string; reason: string | null; currentPrice: string | null }[];
+  } | null>(null);
   const [openDialog, setOpenDialog] = useState(false);
   const [editingEpisodeId, setEditingEpisodeId] = useState<number | null>(null);
   const [editingEpisode, setEditingEpisode] = useState<any>(null);
@@ -75,27 +131,138 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
 
   useEffect(() => {
     setPage(1);
-  }, [debouncedSearchTerm, novelFilter, sortOption]);
+  }, [debouncedSearchTerm, novelFilter, sortOption, saleMode, publication, pageSize, rangeFrom, rangeTo, urlSearch, splitOnly, contentState, recovery, dateFrom, dateTo, dateField]);
 
   const utils = trpc.useUtils();
 
   const queryInput = useMemo(
     () => ({
       page,
-      pageSize: PAGE_SIZE,
-      novelId: novelFilter,
+      pageSize,
+      novelId: scopedNovelId ?? novelFilter,
+      novelIds: linkedNovels.ids,
+      episodeFrom: rangeValid && rangeFrom ? Number(rangeFrom) : undefined,
+      episodeTo: rangeValid && rangeTo ? Number(rangeTo) : undefined,
+      isPublished: recovery !== "all" ? false : publication === "all" ? undefined : publication === "published",
+      splitOnly: splitOnly || undefined,
+      sourcePackageId: fromPackage.id,
+      contentState: contentState === "all" ? undefined : contentState,
+      recovery: recovery === "all" ? undefined : recovery,
+      dateFrom: dateFrom || undefined,
+      dateTo: dateTo || undefined,
+      dateField,
+      includeSplitOrigin: true,
+      saleMode: saleMode === "all" ? undefined : saleMode,
       search: debouncedSearchTerm.trim() || undefined,
       ...SORT_OPTION_MAP[sortOption],
     }),
-    [page, novelFilter, debouncedSearchTerm, sortOption]
+    [page, pageSize, scopedNovelId, novelFilter, debouncedSearchTerm, publication, saleMode, sortOption, linkedNovels.ids, rangeValid, rangeFrom, rangeTo, splitOnly, fromPackage.id, contentState, recovery, dateFrom, dateTo, dateField]
   );
 
   // Lightweight, paginated, backend-filtered list - never ships full episode
   // content to the browser. See server/db.ts getAdminEpisodesList.
-  const { data: listData, isLoading } = trpc.admin.episodes.list.useQuery(queryInput);
+  const { data: listData, isLoading, isFetching, isError, refetch } = trpc.admin.episodes.list.useQuery(queryInput, { enabled: rangeValid && dateValid && !linkedNovels.invalid && !fromPackage.invalid });
   const episodesList = listData?.episodes ?? [];
+  const [bulkKind, setBulkKind] = useState<"publish" | "draft" | "price">("publish");
+  const [bulkPrice, setBulkPrice] = useState("");
+  const priceValid = /^\d{1,8}(\.\d{1,2})?$/.test(bulkPrice.trim()) && Number(bulkPrice) > 0;
+  const actionLabel = { publish: "เผยแพร่", draft: "เปลี่ยนเป็น Draft", price: "ปรับราคา" };
+  const publishPreview = trpc.admin.episodes.compactPublishPreview.useMutation();
+  const publishApply = trpc.admin.episodes.compactPublishApply.useMutation();
+  const reasonText: Record<string, string> = {
+    missing: "ไม่พบตอน", already_published: "เผยแพร่แล้ว",
+    package: "แพ็กต้องจัดการในหน้า Package Split", no_content: "ไม่มีเนื้อหาพร้อมเผยแพร่",
+    already_draft: "เป็น Draft อยู่แล้ว", paid_chapter: "ไม่ซ่อนตอนเสียเงินแบบกลุ่ม",
+    protected_access: "มีสิทธิ์ซื้อ ของขวัญ หรือลิงก์แพ็ก",
+    published_price: "ปรับราคาแบบกลุ่มได้เฉพาะ Draft", free_price: "ไม่เปลี่ยนตอนฟรีเป็นตอนเสียเงินแบบกลุ่ม",
+    same_price: "ราคาเท่าเดิม",
+  };
+  const selectFiltered = async () => {
+    const scope = selectionScope;
+    setSelectingFiltered(true);
+    try {
+      const result = await utils.admin.episodes.list.fetch({ ...queryInput, page: 1, pageSize: 100 });
+      if (latestScope.current !== scope) return;
+      if (result.total > 100) {
+        toast.error("เลือกทั้งหมดได้สูงสุด 100 ตอน กรุณากรองให้แคบลง");
+        return;
+      }
+      if (result.episodes.length !== result.total) {
+        toast.error("รายการเปลี่ยนระหว่างโหลด กรุณาเลือกใหม่");
+        return;
+      }
+      selection.clear();
+      selection.update(result.episodes.map((row: { id: number }) => row.id), true);
+    } catch {
+      toast.error("เลือกตอนตามตัวกรองไม่สำเร็จ");
+    } finally {
+      setSelectingFiltered(false);
+    }
+  };
+  const [exporting, setExporting] = useState(false);
+  const exportSelection = async () => {
+    const ids = Array.from(selection.selected);
+    const scope = selectionScope;
+    setExporting(true);
+    try {
+      const result = await utils.admin.episodes.list.fetch({ ...queryInput, page: 1, pageSize: 100, episodeIds: ids });
+      if (latestScope.current !== scope) return;
+      if (result.episodes.length !== ids.length || result.total !== ids.length) {
+        toast.error("บางตอนเปลี่ยนสถานะหรือไม่ตรงตัวกรอง กรุณาเลือกใหม่");
+        return;
+      }
+      const header = ["ID", "เลขตอน", "ชื่อตอน", "นิยาย", "สถานะ", "ประเภท", "ราคา"];
+      const rows = result.episodes.map((row: any) => [
+        row.id, row.episodeNumber, row.title, row.novelTitle,
+        row.isPublished ? "เผยแพร่แล้ว" : "Draft", row.saleMode === "package" ? "แพ็ก" : "รายบท", row.price,
+      ]);
+      const csv = [header, ...rows].map(row => row.map(csvCell).join(",")).join("\r\n");
+      const url = URL.createObjectURL(new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "ipenovel-selected-episodes.csv";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      toast.error("ส่งออกตอนที่เลือกไม่สำเร็จ");
+    } finally {
+      setExporting(false);
+    }
+  };
+  const previewPublish = async () => {
+    const scope = selectionScope;
+    const ids = Array.from(selection.selected);
+    try {
+      const action = bulkKind === "price" ? { kind: "price" as const, price: bulkPrice.trim() } : { kind: bulkKind };
+      const plan = await publishPreview.mutateAsync({ episodeIds: ids, action });
+      if (latestScope.current === scope) setPublishPlan({ ...plan, ids, scope });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "สร้างตัวอย่างไม่สำเร็จ");
+    }
+  };
+  const applyPublish = async () => {
+    if (!publishPlan || publishPlan.scope !== selectionScope) return;
+    try {
+      const result = await publishApply.mutateAsync({ episodeIds: publishPlan.ids, planHash: publishPlan.planHash, action: publishPlan.action });
+      toast.success(`${actionLabel[publishPlan.action.kind]}สำเร็จ ${result.published} ตอน · ข้าม ${result.items.length - result.published} ตอน`);
+      setPublishPlan(null);
+      selection.clear();
+      await utils.admin.episodes.list.invalidate();
+      await utils.admin.novels.managementPage.invalidate();
+    } catch (error) {
+      setPublishPlan(null);
+      toast.error(error instanceof Error ? error.message : "เผยแพร่ไม่สำเร็จ");
+    }
+  };
+  const visibleIds: number[] = episodesList.map((episode: { id: number }) => episode.id);
+  const allVisibleSelected = visibleIds.length > 0 && visibleIds.every(id => selection.selected.has(id));
+  const anyVisibleSelected = visibleIds.some(id => selection.selected.has(id));
+  const rowPadding = density === "compact" ? "py-1.5" : "py-3";
   const total = listData?.total ?? 0;
-  const totalPages = listData?.totalPages ?? 1;
+  const totalPages = Math.max(1, listData?.totalPages ?? 1);
+  useEffect(() => {
+    if (listData && page > totalPages) setPage(totalPages);
+  }, [listData, page, totalPages]);
 
   // Novel picker - capped list from the admin-scoped, paginated novel search
   // (never the full unlimited table) for both the filter dropdown and the
@@ -228,11 +395,11 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
     resetForm();
   };
 
-  const rangeStart = total === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
-  const rangeEnd = Math.min(page * PAGE_SIZE, total);
+  const rangeStart = total === 0 ? 0 : (page - 1) * pageSize + 1;
+  const rangeEnd = Math.min(page * pageSize, total);
 
   return (
-    <AdminLayout>
+    <AdminLayout compactTheme>
       <div className="space-y-6">
         {/* Header with Back Button if Scoped */}
         <div className="flex items-center justify-between">
@@ -248,22 +415,22 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
                 Back
               </Button>
             )}
-            <h1 className="truncate text-2xl font-bold text-slate-900 sm:text-3xl">
-              {isScoped ? "Episodes" : "All Episodes"}
+            <h1 className="truncate text-2xl font-bold text-foreground sm:text-3xl">
+              {isScoped ? "ตอนในเรื่อง" : "จัดการตอน"}
             </h1>
           </div>
         </div>
 
         {/* Filters and Create Button */}
         <div className="flex flex-col gap-4">
-          <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
+          <div className="flex flex-wrap items-center gap-3">
             {!isScoped && (
               <select
                 value={novelFilter || ""}
                 onChange={(e) => setNovelFilter(e.target.value ? parseInt(e.target.value) : undefined)}
-                className="min-h-11 w-full rounded-md border px-3 py-2 sm:w-auto"
+                className="min-h-10 min-w-0 max-w-full flex-1 rounded-md border bg-background px-3 sm:flex-none"
               >
-                <option value="">All Novels</option>
+                <option value="">นิยายทุกเรื่อง</option>
                 {novelOptions?.map((novel: any) => (
                   <option key={novel.id} value={novel.id}>
                     {novel.title}
@@ -281,7 +448,7 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
                   }}
                 >
                   <Plus className="w-4 h-4 mr-2" />
-                  Create Episode
+                  สร้างตอน
                 </Button>
               </DialogTrigger>
               <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
@@ -472,25 +639,25 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
 
           {/* Search and Sort Controls */}
           <div className="flex gap-4 items-end flex-wrap">
-            <div className="w-full min-w-0 flex-1 sm:min-w-64">
+            <div className="min-w-0 basis-full sm:min-w-64 sm:flex-1">
               <Label htmlFor="search" className="text-sm mb-2 block">
-                Search Episodes
+                ค้นหาตอน
               </Label>
               <div className="relative">
                 <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-muted-foreground" />
                 <Input
                   id="search"
                   type="text"
-                  placeholder="Search by title or episode number..."
+                  placeholder="ค้นจากชื่อหรือเลขตอน"
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
                   className="pl-10"
                 />
               </div>
             </div>
-            <div className="w-full sm:w-auto">
+            <div className="min-w-36 flex-1 sm:flex-none">
               <Label htmlFor="sort" className="text-sm mb-2 block">
-                Sort By
+                เรียงตาม
               </Label>
               <select
                 id="sort"
@@ -498,92 +665,153 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
                 onChange={(e) => setSortOption(e.target.value as SortOption)}
                 className="min-h-11 w-full rounded-md border px-3 py-2 sm:w-auto"
               >
-                <option value="newest">Newest First</option>
-                <option value="oldest">Oldest First</option>
+                <option value="number">เลขตอน (น้อยไปมาก)</option>
+                <option value="newest">สร้างล่าสุด</option>
+                <option value="oldest">สร้างเก่าสุด</option>
                 <option value="title_asc">Title A-Z</option>
                 <option value="title_desc">Title Z-A</option>
               </select>
             </div>
+            <label className="grid gap-2 text-sm">สถานะ
+              <select aria-label="สถานะ" className="rounded-md border bg-background p-2" value={publication} onChange={e => { setPublication(e.target.value as PublishFilter); if (e.target.value === "published") setRecovery("all"); }}>
+                <option value="all">ทุกสถานะ</option><option value="draft">ฉบับร่าง (Draft)</option><option value="published">เผยแพร่แล้ว</option>
+              </select>
+            </label>
+            <details className="w-full rounded-md border px-3 py-2">
+              <summary className="cursor-pointer text-sm font-medium">ตัวกรองเพิ่มเติมและรูปแบบตาราง</summary>
+              <div className="mt-3 flex flex-wrap items-end gap-3">
+            <label className="grid gap-2 text-sm">ประเภท
+              <select className="rounded-md border bg-background p-2" value={saleMode} onChange={e => setSaleMode(e.target.value as typeof saleMode)}>
+                <option value="all">ทุกประเภท</option><option value="chapter">รายบท</option><option value="package">แพ็ก</option>
+              </select>
+            </label>
+            <label className="grid gap-2 text-sm">เนื้อหา
+              <select className="rounded-md border bg-background p-2" value={contentState} onChange={e => setContentState(e.target.value as typeof contentState)}>
+                <option value="all">ทั้งหมด</option><option value="with">มีเนื้อหา</option><option value="without">ไม่มีเนื้อหา</option>
+              </select>
+            </label>
+            <label className="grid gap-2 text-sm">ค้น Draft ตกค้าง
+              <select className="rounded-md border bg-background p-2" value={recovery} onChange={e => {
+                const value = e.target.value as typeof recovery;
+                setRecovery(value);
+                if (value !== "all") { setPublication("draft"); setSaleMode("chapter"); }
+              }}>
+                <option value="all">ไม่จำกัด</option><option value="before_latest">ก่อนตอนล่าสุดที่เผยแพร่</option><option value="between">มีตอนเผยแพร่ประกบทั้งสองด้าน</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={splitOnly || Boolean(fromPackage.id)} disabled={Boolean(fromPackage.id)} onChange={e => setSplitOnly(e.target.checked)} />
+              จาก Package Split{fromPackage.id ? ` #${fromPackage.id}` : ""}
+            </label>
+            <label className="grid gap-2 text-sm">กรองตามวันที่
+              <select className="rounded-md border bg-background p-2" value={dateField} onChange={e => setDateField(e.target.value as typeof dateField)}>
+                <option value="created">สร้าง</option><option value="updated">อัปเดต</option><option value="published">เผยแพร่</option>
+              </select>
+            </label>
+            <label className="grid gap-2 text-sm">วันที่เริ่ม (ไทย)<Input type="date" value={dateFrom} onChange={e => setDateFrom(e.target.value)} /></label>
+            <label className="grid gap-2 text-sm">วันที่สิ้นสุด (ไทย)<Input type="date" value={dateTo} onChange={e => setDateTo(e.target.value)} /></label>
+            <label className="grid gap-2 text-sm">รายการต่อหน้า
+              <select className="rounded-md border bg-background p-2" value={pageSize} onChange={e => setPageSize(Number(e.target.value))}>
+                {[25, 50, 100].map(size => <option key={size} value={size}>{size}</option>)}
+              </select>
+            </label>
+            <label className="grid gap-2 text-sm">เลขตอนเริ่ม
+              <Input className="w-24" inputMode="decimal" value={rangeFrom} onChange={e => setRangeFrom(e.target.value)} />
+            </label>
+            <label className="grid gap-2 text-sm">เลขตอนสิ้นสุด
+              <Input className="w-24" inputMode="decimal" value={rangeTo} onChange={e => setRangeTo(e.target.value)} />
+            </label>
+            <label className="grid gap-2 text-sm">ความหนาแน่น
+              <select className="rounded-md border bg-background p-2" value={density} onChange={e => setDensity(e.target.value as typeof density)}>
+                <option value="compact">กะทัดรัด</option><option value="comfortable">สบายตา</option>
+              </select>
+            </label>
+              </div>
+            </details>
           </div>
         </div>
 
         {/* Episodes List */}
-        {isLoading ? (
+        {linkedNovels.invalid || fromPackage.invalid || !rangeValid || !dateValid ? (
+          <p role="alert" className="text-destructive">ตัวกรองไม่ถูกต้อง กรุณาตรวจช่วงเลขตอนและรายการนิยาย</p>
+        ) : isLoading ? (
           <div className="flex items-center justify-center h-64">
             <Loader2 className="w-8 h-8 animate-spin text-blue-600" />
           </div>
+        ) : isError ? (
+          <div role="alert" className="flex items-center gap-3">โหลดรายการไม่สำเร็จ <Button onClick={() => void refetch()}>ลองใหม่</Button></div>
         ) : episodesList.length === 0 ? (
           <Card className="p-8 text-center">
             <p className="text-muted-foreground">
-              {searchTerm.trim()
-                ? "No episodes match your search"
-                : isScoped
-                  ? "No episodes for this novel yet"
-                  : "No episodes found"}
+              ไม่พบตอนที่ตรงกับตัวกรอง
             </p>
           </Card>
         ) : (
-          <div className="grid gap-4">
-            <div className="text-sm text-muted-foreground">
-              Showing {rangeStart}-{rangeEnd} of {total} episode{total !== 1 ? "s" : ""}
+          <div className="space-y-3">
+            {linkedNovels.ids && (
+              <div className="flex items-center gap-2 text-sm">กรองเฉพาะ {linkedNovels.ids.length} เรื่อง
+                <Button size="sm" variant="ghost" onClick={() => navigate(`/admin/episodes?status=${publication}`)}>ล้างตัวกรองนิยายที่เลือก</Button>
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
+              <span>{rangeStart}–{rangeEnd} จาก {total.toLocaleString("th-TH")} ตอน</span>
+              <span role="status">เลือก {selection.selected.size} ตอน</span>
+              <Button size="sm" variant="outline" disabled={isFetching || selectingFiltered || searchTerm !== debouncedSearchTerm || total > 100} onClick={() => void selectFiltered()}>เลือกทั้งหมดตามตัวกรอง (สูงสุด 100)</Button>
+              <Button size="sm" variant="outline" disabled={selection.selected.size < 1 || selection.selected.size > 100 || exporting || selectingFiltered || isFetching}
+                onClick={() => void exportSelection()}>ส่งออก CSV</Button>
+              {user?.role === "admin" && selection.selected.size > 0 && <>
+                <select className="h-8 rounded-md border bg-background px-2" aria-label="การจัดการตอนที่เลือก" value={bulkKind} onChange={e => setBulkKind(e.target.value as typeof bulkKind)}>
+                  <option value="publish">เผยแพร่</option><option value="draft">เปลี่ยนเป็น Draft</option><option value="price">ปรับราคา Draft</option>
+                </select>
+                {bulkKind === "price" && <Input className="h-8 w-28" aria-label="ราคาใหม่" placeholder="ราคา (฿)" inputMode="decimal" value={bulkPrice} onChange={e => setBulkPrice(e.target.value)} />}
+                <Button size="sm" disabled={selection.selected.size > 100 || publishPreview.isPending || selectingFiltered || isFetching || (bulkKind === "price" && !priceValid)} onClick={() => void previewPublish()}>ตรวจตัวอย่าง</Button>
+              </>}
+              {selection.selected.size > 0 && <Button size="sm" variant="ghost" onClick={selection.clear}>ล้างที่เลือก</Button>}
             </div>
-            {episodesList.map((episode: any) => (
-              <Card key={episode.id} className="p-4">
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="font-semibold text-lg">{episode.title}</h3>
-                      <Badge variant={episode.isFree ? "default" : "secondary"}>
-                        {episode.isFree ? "Free" : `฿${episode.price}`}
-                      </Badge>
-                      <Badge variant="outline" className="text-xs">
-                        {episode.saleMode === "package" ? "แพ็กอ่านบนเว็บ" : "รายบท"}
-                      </Badge>
-                      {episode.hasContent && (
-                        <Badge variant="outline" className="text-xs">
-                          Content ✓
-                        </Badge>
-                      )}
-                      {!episode.isPublished && (
-                        <Badge variant="outline" className="text-xs bg-yellow-50">
-                          Draft
-                        </Badge>
-                      )}
-                    </div>
-                    <p className="text-sm text-muted-foreground mt-1">
-                      {!isScoped && `${episode.novelTitle} • `}Episode {episode.episodeNumber}
-                      {episode.wordCount && ` • ${episode.wordCount} words`}
-                    </p>
-                    {episode.description && (
-                      <p className="text-sm mt-1 text-slate-600">{episode.description}</p>
-                    )}
-                    <p className="text-xs text-muted-foreground mt-2">
-                      สร้าง: {formatContentTimestamp(episode.createdAt) ?? "—"} · อัปเดต: {formatContentTimestamp(episode.updatedAt) ?? "—"}
-                    </p>
-                  </div>
-                  <div className="flex shrink-0 gap-2 self-end sm:self-start">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => handleEdit(episode)}
-                    >
-                      <Edit2 className="w-4 h-4" />
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="destructive"
-                      onClick={() => {
-                        if (confirm("Are you sure you want to delete this episode?")) {
-                          deleteMutation.mutate({ episodeId: episode.id });
-                        }
-                      }}
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </Button>
-                  </div>
-                </div>
-              </Card>
-            ))}
+            <div className="max-h-[68vh] overflow-auto rounded-md border" role="region" aria-label="ตารางตอน" tabIndex={0}>
+              <table className="w-full min-w-[56rem] text-left text-sm">
+                <thead className="sticky top-0 z-10 bg-muted">
+                  <tr>
+                    <th scope="col" className="px-2 py-2"><input type="checkbox" aria-label="เลือกตอนทั้งหมดในหน้านี้" checked={allVisibleSelected} disabled={isFetching || searchTerm !== debouncedSearchTerm} ref={node => { if (node) node.indeterminate = anyVisibleSelected && !allVisibleSelected; }} onChange={e => selection.update(visibleIds, e.target.checked)} /></th>
+                    {["เลขตอน", "ชื่อตอน / นิยาย", "สถานะ", "ราคา", "ประเภท", "เนื้อหา", "แพ็กต้นทาง", "สร้าง / อัปเดต / เผยแพร่", "จัดการ"].map(label => (
+                      <th key={label} scope="col" className="px-2 py-2 font-semibold">{label}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {episodesList.map((episode: any) => (
+                    <tr key={episode.id} className="border-t hover:bg-muted/50">
+                      <td className={`px-2 ${rowPadding}`}><input type="checkbox" aria-label={`เลือกตอน ${episode.episodeNumber} ${episode.title}`} disabled={isFetching || searchTerm !== debouncedSearchTerm} checked={selection.selected.has(episode.id)} onChange={e => selection.update([episode.id], e.target.checked)} /></td>
+                      <td className="whitespace-nowrap px-2 tabular-nums">{episode.episodeNumber}</td>
+                      <td className="max-w-64 px-2">
+                        <div className="truncate font-medium" title={episode.title}>{episode.title}</div>
+                        {!isScoped && <div className="truncate text-xs text-muted-foreground">{episode.novelTitle}</div>}
+                      </td>
+                      <td className="px-2"><Badge variant={episode.isPublished ? "secondary" : "outline"}>{episode.isPublished ? "เผยแพร่แล้ว" : "Draft"}</Badge></td>
+                      <td className="whitespace-nowrap px-2 tabular-nums">{episode.isFree ? "ฟรี" : `฿${episode.price}`}</td>
+                      <td className="px-2">{episode.saleMode === "package" ? "แพ็ก" : "รายบท"}</td>
+                      <td className="px-2">{episode.hasContent ? "มีเนื้อหา" : episode.hasLegacyFile ? "มีไฟล์" : "ไม่มี"}</td>
+                      <td className="px-2 text-xs">{episode.splitOriginRanges?.join(", ") || "—"}</td>
+                      <td className="px-2 text-xs text-muted-foreground">
+                        <div>{formatContentTimestamp(episode.createdAt) ?? "—"}</div>
+                        <div>{formatContentTimestamp(episode.updatedAt) ?? "—"} / {formatContentTimestamp(episode.publishedAt) ?? "—"}</div>
+                      </td>
+                      <td className="px-2">
+                        <div className="flex">
+                          <Button size="sm" variant="ghost" aria-label={`แก้ไข ${episode.title}`} onClick={() => handleEdit(episode)}><Edit2 className="h-4 w-4" /></Button>
+                          <Button size="sm" variant="ghost" aria-label={`ลบ ${episode.title}`} onClick={() => {
+                            if (confirm("ต้องการลบตอนนี้หรือไม่?")) {
+                              selection.update([episode.id], false);
+                              deleteMutation.mutate({ episodeId: episode.id });
+                            }
+                          }}><Trash2 className="h-4 w-4 text-destructive" /></Button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
 
             {/* Pagination */}
             <div className="mt-2 flex flex-wrap items-center justify-center gap-2 sm:gap-4">
@@ -594,8 +822,8 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
               >
                 ก่อนหน้า
               </Button>
-              <span className="text-sm text-slate-600">
-                Page {page} of {totalPages}
+              <span className="text-sm text-muted-foreground">
+                หน้า {page} / {totalPages}
               </span>
               <Button
                 variant="outline"
@@ -607,6 +835,19 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
             </div>
           </div>
         )}
+        <Dialog open={Boolean(publishPlan && publishPlan.scope === selectionScope)} onOpenChange={open => { if (!open && !publishApply.isPending) setPublishPlan(null); }}>
+          <DialogContent aria-describedby="compact-publish-description" className="max-w-xl">
+            <DialogHeader><DialogTitle>ตรวจตัวอย่าง: {publishPlan && actionLabel[publishPlan.action.kind]}</DialogTitle></DialogHeader>
+            <p id="compact-publish-description">ทำได้ {publishPlan?.publishableCount ?? 0} ตอน รายการที่ไม่ผ่านเงื่อนไขจะไม่ถูกเปลี่ยน</p>
+            <ul className="max-h-64 overflow-auto divide-y text-sm">
+              {publishPlan?.items.map(item => <li key={item.id} className="py-1">{item.number} {item.title || `#${item.id}`} · {item.reason ? (reasonText[item.reason] ?? item.reason) : publishPlan.action.kind === "price" ? `฿${item.currentPrice} → ฿${publishPlan.action.price}` : "พร้อมดำเนินการ"}</li>)}
+            </ul>
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" disabled={publishApply.isPending} onClick={() => setPublishPlan(null)}>ยกเลิก</Button>
+              <Button disabled={!publishPlan?.publishableCount || publishApply.isPending} onClick={() => void applyPublish()}>ยืนยัน {publishPlan?.publishableCount ?? 0} ตอน</Button>
+            </div>
+          </DialogContent>
+        </Dialog>
       </div>
     </AdminLayout>
   );

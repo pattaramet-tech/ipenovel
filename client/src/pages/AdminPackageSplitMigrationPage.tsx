@@ -2,6 +2,7 @@ import { useState } from "react";
 import { selectVisiblePackages, clearVisiblePackages } from "./packageSplitSelection";
 import { toast } from "sonner";
 import { Loader2 } from "lucide-react";
+import { Link } from "wouter";
 import AdminLayout from "@/components/AdminLayout";
 import { parseChapterPriceOverrides } from "@/components/AdminPackageChapterSplitPanel";
 import { Button } from "@/components/ui/button";
@@ -313,13 +314,24 @@ export default function AdminPackageSplitMigrationPage() {
                     <td className="p-2 whitespace-nowrap">{new Intl.DateTimeFormat("th-TH", { timeZone: "Asia/Bangkok", dateStyle: "short", timeStyle: "short" }).format(new Date(dateField === "created" ? row.createdAt : row.updatedAt))}</td>
                     <td className="p-2">{STATUS_LABEL[row.status]}</td>
                     <td className="p-2">{row.createCount}</td>
-                    <td className="p-2 text-red-600">{row.issueCodes.join(", ") || "-"}</td>
+                    <td className="p-2 text-destructive">{row.issueCodes.length ? row.issueCodes.map(code => {
+                      const labels: Record<string, string> = {
+                        OVERLAPPING_PACKAGE: "ช่วงเลขตอนซ้อนกับแพ็กอื่น",
+                        PART_SEQUENCE_INVALID: "ลำดับตอนหรือพาร์ตไม่ต่อเนื่อง",
+                      };
+                      return <div key={code} title={code}>{labels[code] ? `${labels[code]} (${code})` : code}</div>;
+                    }) : "—"}</td>
                     <td className="p-2">
                       {row.status === "already_split" && (
-                        <Button variant="outline" className="h-8 text-xs" disabled={isBusy}
-                          onClick={() => runPublishAll(row.packageEpisodeId)}>
-                          เผยแพร่บททั้งหมด
-                        </Button>
+                        <div className="flex flex-wrap gap-2">
+                          <Button variant="outline" size="sm" asChild>
+                            <Link href={`/admin/episodes?status=draft&packageId=${row.packageEpisodeId}`}>ดู Draft จากแพ็กนี้ ({row.splitDraftCount})</Link>
+                          </Button>
+                          <Button variant="outline" className="h-8 text-xs" disabled={isBusy}
+                            onClick={() => runPublishAll(row.packageEpisodeId)}>
+                            เผยแพร่บททั้งหมด
+                          </Button>
+                        </div>
                       )}
                     </td>
                   </tr>

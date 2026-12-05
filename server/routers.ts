@@ -2258,6 +2258,21 @@ export const appRouter = router({
           return { url, key };
         }),
 
+      managementPage: authorCatalogProcedure
+        .input(z.object({
+          page: z.number().int().positive().max(100000).optional(),
+          pageSize: z.number().int().positive().max(100).optional(),
+          search: z.string().trim().max(200).optional(),
+          publication: z.enum(["published", "archived"]).optional(),
+          story: z.enum(["finished", "ongoing"]).optional(),
+          draft: z.enum(["with", "without"]).optional(),
+          unmappedPackages: z.boolean().optional(),
+          order: z.enum(["draft", "recent"]).optional(),
+        }))
+        .query(({ input, ctx }) => db.getAdminNovelManagementPage({
+          ...input, ownerUserId: catalogOwnerId(ctx.user),
+        })),
+
       // Lightweight novel detail for the admin manage page - deliberately
       // never fetches episodes (unlike the public novels.detail, which
       // pulls every episode column including mediumtext content via
@@ -2422,6 +2437,18 @@ export const appRouter = router({
             page: z.number().int().positive().optional(),
             pageSize: z.number().int().positive().max(100).optional(),
             novelId: z.number().optional(),
+            novelIds: z.array(z.number().int().positive().max(2147483647)).min(1).max(100).optional(),
+            episodeIds: z.array(z.number().int().positive().max(2147483647)).min(1).max(100).optional(),
+            episodeFrom: z.number().min(0).max(99999999999999).optional(),
+            episodeTo: z.number().min(0).max(99999999999999).optional(),
+            splitOnly: z.boolean().optional(),
+            sourcePackageId: z.number().int().positive().max(2147483647).optional(),
+            contentState: z.enum(["with", "without"]).optional(),
+            recovery: z.enum(["before_latest", "between"]).optional(),
+            includeSplitOrigin: z.boolean().optional(),
+            dateFrom: z.string().refine(isPackageScanDay, "วันที่เริ่มไม่ถูกต้อง").optional(),
+            dateTo: z.string().refine(isPackageScanDay, "วันที่สิ้นสุดไม่ถูกต้อง").optional(),
+            dateField: z.enum(["created", "updated", "published"]).optional(),
             search: z.string().trim().max(200).optional(),
             sortBy: z.enum(["createdAt", "updatedAt", "episodeNumber", "title", "sortOrder"]).optional(),
             sortOrder: z.enum(["asc", "desc"]).optional(),
@@ -2430,6 +2457,15 @@ export const appRouter = router({
           }).optional()
         )
         .query(async ({ input, ctx }) => {
+          if (input?.dateFrom && input.dateTo && input.dateFrom > input.dateTo) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "วันที่เริ่มต้องไม่มากกว่าวันที่สิ้นสุด" });
+          }
+          if (input?.recovery && input.isPublished === true) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "ตัวกรองตอนตกค้างใช้กับ Draft เท่านั้น" });
+          }
+          if (input?.episodeFrom !== undefined && input?.episodeTo !== undefined && input.episodeFrom > input.episodeTo) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "เลขตอนเริ่มต้นต้องไม่มากกว่าเลขตอนสิ้นสุด" });
+          }
           return db.getAdminEpisodesList({ ...(input ?? {}), ownerUserId: catalogOwnerId(ctx.user) });
         }),
 
@@ -2574,7 +2610,11 @@ export const appRouter = router({
           dateTo: z.string().refine(isPackageScanDay, "Invalid date").optional(),
           dateField: z.enum(["created", "updated"]).default("updated"),
         }).refine(({ dateFrom, dateTo }) => !dateFrom || !dateTo || dateFrom <= dateTo, { message: "Invalid date range", path: ["dateTo"] }))
-        .query(({ input }) => packageChapterSplitService.scanLegacyPackagesPage(input)),
+        .query(async ({ input }) => {
+          const result = await packageChapterSplitService.scanLegacyPackagesPage(input);
+          const counts = await db.getSplitDraftCounts(result.rows.filter(row => row.status === "already_split").map(row => row.packageEpisodeId));
+          return { ...result, rows: result.rows.map(row => ({ ...row, splitDraftCount: counts.get(row.packageEpisodeId) ?? 0 })) };
+        }),
 
       packageSplitBatchPreview: adminProcedure
         .input(z.object({
@@ -2614,6 +2654,19 @@ export const appRouter = router({
       // already-split package" confirmation dialog. Declared as a mutation
       // so the UI can fetch it on demand (button click) without a
       // query-key lifecycle; it never writes.
+      compactPublishPreview: adminProcedure
+        .input(z.object({ episodeIds: z.array(z.number().int().positive()).min(1).max(100), action: z.discriminatedUnion("kind", [z.object({ kind: z.literal("publish") }), z.object({ kind: z.literal("draft") }), z.object({ kind: z.literal("price"), price: z.string().trim().max(11) })]).optional() }))
+        .mutation(async ({ input, ctx }) => {
+          const { previewBulkEpisodePublish } = await import("./services/adminBulkEpisodePublish");
+          return previewBulkEpisodePublish(ctx.user.id, input.episodeIds, input.action);
+        }),
+      compactPublishApply: adminProcedure
+        .input(z.object({ episodeIds: z.array(z.number().int().positive()).min(1).max(100), action: z.discriminatedUnion("kind", [z.object({ kind: z.literal("publish") }), z.object({ kind: z.literal("draft") }), z.object({ kind: z.literal("price"), price: z.string().trim().max(11) })]).optional(), planHash: z.string().regex(/^[0-9a-f]{64}$/) }))
+        .mutation(async ({ input, ctx }) => {
+          const { applyBulkEpisodePublish } = await import("./services/adminBulkEpisodePublish");
+          return applyBulkEpisodePublish(ctx.user.id, input.episodeIds, input.planHash, input.action);
+        }),
+
       packageSplitPublishPreview: adminProcedure
         .input(z.object({ packageEpisodeId: z.number().int().positive() }))
         .mutation(({ input }) => packageChapterPublishService.previewPackageSplitPublish(input)),
