@@ -362,6 +362,27 @@ describe.sequential(
       expect(audits).toHaveLength(1);
     }, 30000);
 
+    it("preserves monthly campaign receipts on a successful ownership transfer", async () => {
+      const f=await createMergePair();
+      const t=requireTestDb();
+      const id=await createCoupon(f,f.sourceId);
+      const receipt=JSON.stringify({originalUserId:f.sourceId,name:"Fixture award",rank:1});
+      await t.update(coupons).set({campaignMonth:"2001-01",campaignPlanHash:"a".repeat(64),campaignReceipt:receipt,campaignCreatedByAdminId:7}).where(eq(coupons.id,id));
+      await reconcileAccountMergeData({caseId:f.caseId,actorAdminId:7});
+      expect(await readById(coupons,coupons.id,id)).toMatchObject({ownerUserId:f.targetId,campaignMonth:"2001-01",campaignReceipt:receipt,campaignCreatedByAdminId:7});
+    },30000);
+    it("fails closed if both accounts already have the same monthly award", async () => {
+      const f=await createMergePair();
+      const t=requireTestDb();
+      const a=await createCoupon(f,f.sourceId),b=await createCoupon(f,f.targetId);
+      for(const id of [a,b])await t.update(coupons).set({campaignMonth:"2001-01"}).where(eq(coupons.id,id));
+      await expect(reconcileAccountMergeData({caseId:f.caseId,actorAdminId:7})).rejects.toMatchObject({code:"CUSTOMER_CAMPAIGN_CONFLICT"});
+      expect((await readById(coupons,coupons.id,a)).ownerUserId).toBe(f.sourceId);
+      expect((await readById(coupons,coupons.id,b)).ownerUserId).toBe(f.targetId);
+      const receipts=await t.select().from(accountMergeDataReconciliations).where(eq(accountMergeDataReconciliations.mergeCaseId,f.caseId));
+      expect(receipts).toHaveLength(0);
+    },30000);
+
     it("dedupes overlapping purchases + wallet episode entitlements with immutable source->target mapping", async () => {
       const f = await createMergePair();
       const t = requireTestDb();

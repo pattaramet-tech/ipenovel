@@ -91,6 +91,14 @@ try{
  assert.equal(rankSample.systemCashReceipts,sample.report.totals.cashReceipts);
  assert.equal(rankSample.attributedCash,rankSample.systemCashReceipts);
  assert.equal(rankSample.unattributedCash,0);assert.equal(rankSample.issues.length,0);
- const result={identity,fixture,customerRanking:await measure(rankInput,20,rankEndpoint),customerTop10:expectedTop,month:await measure(input,20),all:await measure({period:"all",compare:false,limit:20},10),monthTotals:sample.report.totals,allTotals:all.report.totals,method:"actual HTTP tRPC, loopback fixed synthetic admin context, sequential warmed requests; auth service not benchmarked"};
+ const campaignEndpoint=base.replace("dailyRevenue","couponCampaignPreview");
+ const localDay=new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Bangkok",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());
+ const campaignInput={month:"2026-10",name:"Benchmark Preview Only",startDate:localDay,endDate:new Date(Date.parse(localDay+"T00:00:00Z")+30*86400000).toISOString().slice(0,10),selected:expectedTop.map(([userId])=>({userId,rule:{type:"percentage",value:"10",cap:"25",minimum:"50"}}))};
+ const campaignSample=(await request(campaignInput,campaignEndpoint)).report;
+ assert.deepEqual(campaignSample.recipients.map((c:any)=>[c.userId,c.cashReceipts]),expectedTop);
+ assert.equal(campaignSample.canApply,true);assert.equal(campaignSample.createCount,10);assert.equal(campaignSample.budget,25000);
+ const campaignPreview=await measure(campaignInput,20,campaignEndpoint);
+ assert(campaignPreview.p95<=500,"Campaign preview p95 exceeded 500 ms");
+ const result={identity,fixture,campaignPreview,customerRanking:await measure(rankInput,20,rankEndpoint),customerTop10:expectedTop,month:await measure(input,20),all:await measure({period:"all",compare:false,limit:20},10),monthTotals:sample.report.totals,allTotals:all.report.totals,method:"actual HTTP tRPC, loopback fixed synthetic admin context, sequential warmed requests; auth service not benchmarked"};
  const suffix=String(identity.version).includes("MariaDB")?"maria":"mysql84";writeFileSync("sales-analytics-benchmark-"+suffix+".json",JSON.stringify(result,null,2));console.log(JSON.stringify(result,null,2));
 }finally{if(server)await new Promise<void>(resolve=>server.close(()=>resolve()));__setDbForTests(null);if(!committed)await c.rollback().catch(()=>{});await c.end();}
