@@ -117,8 +117,8 @@ export async function loadSalesInput(db:Executor,r:SalesRange):Promise<SalesInpu
   };
 }
 /** Reusable internal read model. Customers and source records are never sent to public Home. */
-export async function readSalesSnapshot(db:Executor,range:SalesRange,detailDay?:string){
-  return aggregateSales(await loadSalesInput(db,range),range,detailDay);
+export async function readSalesSnapshot(db:Executor,range:SalesRange,detailDay?:string,options:{verifiedNovelRanking?:boolean}={}){
+  return aggregateSales(await loadSalesInput(db,range),range,detailDay,options);
 }
 type Snapshot=Awaited<ReturnType<typeof readSalesSnapshot>>;
 async function enrichRanking(db:Executor,snapshot:Snapshot,limit:number){

@@ -10,6 +10,7 @@ import { usePublicStorefrontPageThemeProps } from "@/contexts/PublicThemeContext
 import { toast } from "sonner";
 import React, { useMemo } from "react";
 import NovelCard from "@/components/NovelCard";
+import WeeklyTopNovels from "@/components/WeeklyTopNovels";
 import { useDocumentHead } from "@/hooks/useDocumentHead";
 import { buildCanonicalUrl, SITE_NAME } from "@/lib/seo";
 
@@ -225,6 +226,7 @@ export default function Home() {
         {!isLoading && (
           <BannerCarousel banners={banners} learnMoreLabel={t("home.learnMore") || "Learn More"} />
         )}
+        <WeeklyTopNovels language={language} />
         {/* Featured Novels Section - Popular */}
         <section className="mb-16 sm:mb-20">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-8">
