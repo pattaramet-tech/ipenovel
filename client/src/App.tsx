@@ -11,6 +11,8 @@ import MyNovelsPage from "@/pages/MyNovelsPage";
 import MyLibraryPage from "@/pages/MyLibraryPage";
 import ProfilePage from "@/pages/ProfilePage";
 import LoginPage from "@/pages/LoginPage";
+import AuthorRegisterPage from "@/pages/AuthorRegisterPage";
+import AdminAuthorRegistrationsPage from "@/pages/AdminAuthorRegistrationsPage";
 import UpgradeLoginPage from "@/pages/UpgradeLoginPage";
 import AccountRecoveryPage from "@/pages/AccountRecoveryPage";
 import AdminAccountRecoveryPage from "@/pages/AdminAccountRecoveryPage";
@@ -95,6 +97,8 @@ function Router() {
         <Route path={"/profile"} component={ProfilePage} />
         <Route path={"/profile/sessions"} component={CurrentLoginsPage} />
         <Route path={"/login"} component={LoginPage} />
+        <Route path="/register" component={AuthorRegisterPage} />
+        <Route path="/admin/author-registrations" component={AdminAuthorRegistrationsPage} />
         <Route path={"/account/upgrade-login"} component={UpgradeLoginPage} />
         <Route path={"/account/recovery"} component={AccountRecoveryPage} />
         <Route path={"/points"} component={PointsPage} />

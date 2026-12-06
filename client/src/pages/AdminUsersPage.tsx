@@ -246,6 +246,7 @@ export default function AdminUsersPage() {
       <div className="space-y-6">
         <div>
           <h1 className="text-2xl font-bold">Users</h1>
+          <Button variant="outline" onClick={() => window.location.assign("/admin/author-registrations")}>คำขอสมัครนักเขียน</Button>
           <p className="text-sm text-slate-600">Total: {total} users</p>
         </div>
 

@@ -69,6 +69,7 @@ const notificationsEventOutboxSource = fs.readFileSync(
  * to assign it a concrete production mutation boundary.
  */
 const productionGuardEvidence: Record<string, string[]> = {
+  authorRegistrations: ["assertAccountMergeClassifiedMutationAllowed(userId, tx)", "tx.insert(authorRegistrations)", "tx.update(authorRegistrations)"],
   orders: [
     "createOrder(data, guardedTx)",
     "withAccountMergeOrderMutationGuard(orderId",
@@ -254,6 +255,7 @@ const outsideEngagementIslandFiles = serverProductionFiles.filter(
 );
 
 const allProductionSources = [
+  fs.readFileSync(path.join(root, "services", "authorRegistration.ts"), "utf8"),
   dbSource,
   orderServiceSource,
   episodePurchaseSource,
