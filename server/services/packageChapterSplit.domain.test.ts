@@ -144,6 +144,28 @@ describe("splitPackageContent - fail-closed rules", () => {
     expect(codes(plan)).toContain("DUPLICATE_CHAPTER_NUMBER");
   });
 
+  it("keeps hash-number reactions as body text and preserves the original 50-chapter package", () => {
+    const numbers = Array.from({ length: 50 }, (_, i) => i + 151);
+    const content = pack(numbers, {
+      body: n => n === 157 ? '#1: “???”\n# ๑๕๗: "!?"' : 'เนื้อเรื่อง',
+      eol: "\r\n",
+    });
+    const plan = splitPackageContent({ episodeNumber: "151 - 200", content });
+    expect(plan.ok).toBe(true);
+    expect(plan.issues).toEqual([]);
+    expect(plan.chapters.map(c => c.chapterNumber)).toEqual(numbers);
+    expect(plan.chapters[6].content).toContain('#1: “???”');
+    expect(plan.chapters[6].bodyCharCount).toBe('#1: “???”\n# ๑๕๗: "!?".'.length - 1);
+    expect(plan.chapters.map(c => c.content).join("")).toBe(content);
+  });
+
+  it("preserves ordinary hash titles and still rejects real order errors", () => {
+    const valid = "#157: เปิดเรื่อง\n\nก\n\n#158: “ชื่อบท”\n\nข\n";
+    expect(splitPackageContent({ episodeNumber: "157 - 158", content: valid }).ok).toBe(true);
+    const invalid = "#157: เปิดเรื่อง\n\nก\n\n#159\n\nค\n\n#158\n\nข\n";
+    expect(codes(splitPackageContent({ episodeNumber: "157 - 159", content: invalid }))).toContain("OUT_OF_ORDER");
+  });
+
   it("reports out-of-order chapters", () => {
     const plan = splitPackageContent({ episodeNumber: "1 - 3", content: pack([1, 3, 2]) });
     expect(codes(plan)).toContain("OUT_OF_ORDER");
