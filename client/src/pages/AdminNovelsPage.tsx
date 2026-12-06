@@ -26,7 +26,7 @@ export default function AdminNovelsPage() {
   const [page, setPage] = useState(1);
   const [draftFilter, setDraftFilter] = useState<"all" | "with" | "without">("all");
   const [storyFilter, setStoryFilter] = useState<"all" | "finished" | "ongoing">("all");
-  const [order, setOrder] = useState<"recent" | "draft">("recent");
+  const [order, setOrder] = useState<"recent" | "draft" | "created_asc" | "created_desc">("recent");
   const [unmappedPackages, setUnmappedPackages] = useState(false);
   const selection = useScopedPageSelection(JSON.stringify([searchTerm, publicationFilter, draftFilter, storyFilter, order, unmappedPackages]));
   useEffect(() => {
@@ -465,7 +465,10 @@ export default function AdminNovelsPage() {
           </label>
           <label className="grid gap-1 text-sm">เรียงตาม
             <select className="rounded-md border bg-background p-2" value={order} onChange={e => setOrder(e.target.value as typeof order)}>
-              <option value="recent">อัปเดตล่าสุด</option><option value="draft">Draft มากไปน้อย</option>
+              <option value="recent">อัปเดตล่าสุด</option>
+              <option value="created_asc">วันที่ลงเรื่อง: เก่าไปใหม่</option>
+              <option value="created_desc">วันที่ลงเรื่อง: ใหม่ไปเก่า</option>
+              <option value="draft">Draft มากไปน้อย</option>
             </select>
           </label>
           <label className="flex items-center gap-2 text-sm">
