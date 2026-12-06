@@ -109,6 +109,16 @@ interface HeadingLine {
 
 const HEADING_RE =
   /^[ \t\u00a0\ufeff]*(?:บทที่|ตอนที่|chapter|#)[ \t\u00a0]*([0-9๐-๙]+)(\.[0-9๐-๙]+)?(?![0-9๐-๙])(.*)$/i;
+// A hash-number speaker label followed by a quoted punctuation-only reaction
+// (e.g. #1: “???”) is prose, not a new chapter. Keep ordinary hash titles,
+// decimal headings and sequence validation unchanged.
+const HASH_REACTION_RE =
+  /^[ \t\u00a0\ufeff]*#[ \t\u00a0]*[0-9๐-๙]+[ \t\u00a0]*:[ \t\u00a0]*(?:“[?!！？… .]+”|"[?!！？… .]+"|‘[?!！？… .]+’|'[?!！？… .]+')[ \t\u00a0]*$/;
+
+function matchChapterHeading(text: string): RegExpMatchArray | null {
+  return HASH_REACTION_RE.test(text) ? null : text.match(HEADING_RE);
+}
+
 const PART_MARKER_RE = /\(\s*([0-9๐-๙]+)\s*\/\s*([0-9๐-๙]+)\s*\)/;
 const THAI_DIGITS = "๐๑๒๓๔๕๖๗๘๙";
 
@@ -143,7 +153,7 @@ function splitSourceLines(content: string): SourceLine[] {
 }
 
 function parseHeading(line: SourceLine): HeadingLine | null {
-  const match = line.text.match(HEADING_RE);
+  const match = matchChapterHeading(line.text);
   if (!match) return null;
   const chapterNumber = Number(normalizeDigits(match[1]));
   const partMatch = (match[3] ?? "").match(PART_MARKER_RE);
@@ -172,7 +182,7 @@ export function parseSplitRange(episodeNumber: string): { start: number; end: nu
 function stripHeadingLines(chapterText: string): string {
   return chapterText
     .split("\n")
-    .filter((line) => !HEADING_RE.test(line.endsWith("\r") ? line.slice(0, -1) : line))
+    .filter((line) => !matchChapterHeading(line.endsWith("\r") ? line.slice(0, -1) : line))
     .join("\n")
     .trim();
 }
