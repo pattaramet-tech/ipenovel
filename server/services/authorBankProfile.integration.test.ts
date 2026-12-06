@@ -7,11 +7,18 @@ import type { TrpcContext } from "../_core/context";
 import { ensureVerifiedTestDb } from "../test-helpers/testDb";
 import { createTestUser } from "../test-helpers/fixtures";
 
-const caller=(id:number|null,role:"user"|"author"|"admin"="author")=>appRouter.createCaller({
+const rawCaller=(id:number|null,role:"user"|"author"|"admin"="author")=>appRouter.createCaller({
   user:id===null?null:{id,role} as TrpcContext["user"],
   req:{protocol:"https",headers:{}} as TrpcContext["req"],
   res:{} as TrpcContext["res"],
 }).authorBankProfile;
+const caller=(id:number|null,role:"user"|"author"|"admin"="author")=>{
+  const raw=rawCaller(id,role);
+  return {
+    get:(input:object={})=>raw.get({expectedAccountId:id??1,...input}),
+    save:(input:Omit<Parameters<typeof raw.save>[0],"expectedAccountId">)=>raw.save({expectedAccountId:id??1,...input}),
+  };
+};
 const details={bankName:"ธนาคารทดสอบ",accountHolder:"นายทดสอบ สมมติ",accountNumber:"0012345678",confirmed:true as const,expectedRevision:0};
 describe("self-scoped author bank profile",()=>{
   beforeAll(async()=>{await ensureVerifiedTestDb();});
@@ -25,6 +32,12 @@ describe("self-scoped author bank profile",()=>{
     await expect(caller(reader,"admin").save(details)).rejects.toMatchObject({code:"FORBIDDEN"});
     await expect(caller(author).save({...details,userId:reader} as any)).rejects.toMatchObject({code:"BAD_REQUEST"});
     await expect(caller(author).get({userId:reader} as any)).rejects.toMatchObject({code:"BAD_REQUEST"});
+    await expect(rawCaller(author).get({expectedAccountId:reader})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(rawCaller(author).save({...details,expectedAccountId:reader})).rejects.toMatchObject({code:"FORBIDDEN"});
+    const other=(await createTestUser({role:"author"})).id;
+    await expect(rawCaller(other).get({expectedAccountId:author})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(rawCaller(other).save({...details,expectedAccountId:author})).rejects.toMatchObject({code:"FORBIDDEN"});
+    expect(await caller(other).get()).toEqual({configured:false,revision:0});
   });
   it("encrypts at rest, masks every response and isolates accounts including legacy admin",async()=>{
     const author=(await createTestUser({role:"author"})).id, other=(await createTestUser({role:"author"})).id, admin=(await createTestUser({role:"admin"})).id;
