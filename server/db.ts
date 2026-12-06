@@ -17,6 +17,7 @@ import {
   InsertUser,
   users,
   authIdentities,
+  authorBankProfiles,
   authorRegistrations,
   novels,
   episodes,
@@ -8678,6 +8679,7 @@ const ACCOUNT_RECOVERY_USER_OWNED_DATA_CHECKS: Array<{
   table: string;
   check: (userId: number, db: any) => Promise<number>;
 }> = [
+  { table:"authorBankProfiles", check: async (userId, db) => (await db.select({id:authorBankProfiles.userId}).from(authorBankProfiles).where(eq(authorBankProfiles.userId,userId)).limit(1)).length },
   { table:"authorRegistrations", check: async (userId, db) => (await db.select({ id:authorRegistrations.userId }).from(authorRegistrations).where(eq(authorRegistrations.userId,userId)).limit(1)).length },
   { table: "novels", check: async (userId, db) => (await db.select({ id: novels.id }).from(novels).where(eq(novels.authorUserId, userId)).limit(1)).length },
   { table: "carts", check: async (userId, db) => (await db.select({ id: carts.id }).from(carts).where(eq(carts.userId, userId)).limit(1)).length },
@@ -9028,6 +9030,7 @@ const ACCOUNT_MERGE_TABLE_CHECKS: AccountMergeTableCheck[] = [
   },
 
   // ---- user_owned (direct) ----
+  { table:"authorBankProfiles", category:"user_owned", userIdColumnName:"userId", countFor:plainUserIdCount(authorBankProfiles,authorBankProfiles.userId), isSingleton:true },
   { table:"authorRegistrations", category:"user_owned", userIdColumnName:"userId", countFor:plainUserIdCount(authorRegistrations,authorRegistrations.userId), isSingleton:true },
   {
     // IPE-063R1: novel authorship (admin-as-Author) — mirrors the
@@ -9599,6 +9602,7 @@ export const ADMIN_USER_DELETE_CHECKS: Array<{
   { table: "adminGiftEntitlements", reference: "Admin Gift Entitlements", category: "economic", from: adminGiftEntitlements, condition: (id) => eq(adminGiftEntitlements.userId, id) },
   { table: "adminGiftWalletAdjustments", reference: "Admin Gift Wallet Adjustments", category: "economic", from: adminGiftWalletAdjustments, condition: (id) => eq(adminGiftWalletAdjustments.targetUserId, id) },
 
+  { table:"authorBankProfiles", reference:"Author Bank Profile", category:"user_owned", from:authorBankProfiles, condition:id=>eq(authorBankProfiles.userId,id), coversColumns:["userId"] },
   { table:"authorRegistrations", reference:"Author Registration", category:"user_owned", from:authorRegistrations, condition:id=>eq(authorRegistrations.userId,id), coversColumns:["userId"] },
   { table:"authorRegistrations", reference:"Author Registration Admin References", category:"audit_or_actor", from:authorRegistrations, condition:id=>or(eq(authorRegistrations.invitedByAdminId,id),eq(authorRegistrations.decidedByAdminId,id)), coversColumns:["invitedByAdminId","decidedByAdminId"] },
   { table: "carts", reference: "Cart", category: "user_owned", from: carts, condition: (id) => eq(carts.userId, id) },

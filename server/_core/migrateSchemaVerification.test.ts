@@ -74,11 +74,13 @@ describe("findMissingSchemaObjects - required object lists", () => {
       "workspaceEditorialWorkItems",
       "workspaceEditorialEpisodeStages",
       "authorRegistrations",
+      "authorBankProfiles",
     ]);
   });
 
   it("requires coupons.maxDiscountAmount/scope/ownerUserId and the daily check-in point-reward columns", () => {
     expect(REQUIRED_COLUMNS).toEqual([
+      ...["userId","encryptedDetails","revision","updatedAt"].map(column => ({table:"authorBankProfiles",column})),
       ...["userId","googleIdentityId","revision","status","invitedByAdminId","invitedAt","submittedAt","decidedByAdminId","decidedAt"].map(column => ({table:"authorRegistrations",column})),
       { table: "coupons", column: "maxDiscountAmount" },
       { table: "coupons", column: "startsAt" },

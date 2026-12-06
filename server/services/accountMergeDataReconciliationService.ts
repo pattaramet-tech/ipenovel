@@ -69,6 +69,7 @@ export const IPE007_UNSUPPORTED_DIRECT_TABLES = [
   // text) alive if an account is ever hard-deleted out-of-band.
   "novels",
   "authorRegistrations",
+  "authorBankProfiles",
   // IPE-PLUGIN-001B - plugin OAuth grants are explicit consent decisions by a
   // specific human account; re-parenting them onto a merge target would
   // fabricate consent the target never gave, so a source holding any of
