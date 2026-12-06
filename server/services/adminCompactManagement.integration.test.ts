@@ -45,6 +45,41 @@ describe("UX07 catalog management", () => {
     expect(all.total).toBe(2);
     expect(all.novels.map(n => n.id)).toEqual([first]);
   });
+  it("sorts novels by creation date across pages, not by updates, with stable ties and author scope", async () => {
+    const db = await ensureVerifiedTestDb();
+    const sortTag = uniqueTestTag("novel-sort");
+    const add = async (suffix: string, owner: number, created: string, updated: string) => {
+      const [row] = await db.insert(novels).values({
+        title: sortTag + " " + suffix, slug: sortTag + "-" + suffix,
+        author: "Sort fixture", authorUserId: owner,
+        createdAt: new Date(created), updatedAt: new Date(updated),
+      });
+      return Number(row.insertId);
+    };
+    const oldest = await add("old", authorId, "2024-01-01T00:00:00Z", "2024-04-01T00:00:00Z");
+    const tiedA = await add("tie-a", authorId, "2024-02-01T00:00:00Z", "2024-02-02T00:00:00Z");
+    const tiedB = await add("tie-b", authorId, "2024-02-01T00:00:00Z", "2024-02-03T00:00:00Z");
+    const newest = await add("new", outsiderId, "2024-03-01T00:00:00Z", "2024-03-02T00:00:00Z");
+    const api = caller(authorId, "admin").admin.novels;
+    const query = { search: sortTag, pageSize: 2 };
+    for (const [order, expected] of [
+      ["created_asc", [oldest, tiedA, tiedB, newest]],
+      ["created_desc", [newest, tiedB, tiedA, oldest]],
+    ] as const) {
+      const p1 = await api.managementPage({ ...query, order });
+      const p2 = await api.managementPage({ ...query, order, page: 2 });
+      expect(p1.total).toBe(4);
+      expect(p2.totalPages).toBe(2);
+      expect([...p1.novels, ...p2.novels].map(n => n.id)).toEqual(expected);
+    }
+    const recent = await api.managementPage({ search: sortTag, order: "recent" });
+    expect(recent.novels.map(n => n.id)).toEqual([oldest, newest, tiedB, tiedA]);
+    const scoped = await caller(authorId, "author").admin.novels.managementPage({
+      search: sortTag, order: "created_desc",
+    });
+    expect(scoped.total).toBe(3);
+    expect(scoped.novels.map(n => n.id)).toEqual([tiedB, tiedA, oldest]);
+  });
   it("applies filters and numeric ordering before pagination without returning content", async () => {
     const api = caller(authorId, "author").admin.episodes;
     const query = { novelIds: [first, second], isPublished: false, sortBy: "episodeNumber" as const, sortOrder: "asc" as const, pageSize: 1 };

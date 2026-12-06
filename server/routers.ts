@@ -2282,7 +2282,7 @@ export const appRouter = router({
           story: z.enum(["finished", "ongoing"]).optional(),
           draft: z.enum(["with", "without"]).optional(),
           unmappedPackages: z.boolean().optional(),
-          order: z.enum(["draft", "recent"]).optional(),
+          order: z.enum(["draft", "recent", "created_asc", "created_desc"]).optional(),
         }))
         .query(({ input, ctx }) => db.getAdminNovelManagementPage({
           ...input, ownerUserId: catalogOwnerId(ctx.user),

@@ -865,7 +865,7 @@ export type AdminNovelManagementParams = {
   story?: "finished" | "ongoing";
   draft?: "with" | "without";
   unmappedPackages?: boolean;
-  order?: "draft" | "recent";
+  order?: "draft" | "recent" | "created_asc" | "created_desc";
   ownerUserId?: number;
 };
 
@@ -899,6 +899,12 @@ export async function getAdminNovelManagementPage(params: AdminNovelManagementPa
     conditions.push(or(like(novels.title, pattern), like(novels.author, pattern)));
   }
   const where = and(...conditions);
+  // Sort the full filtered result before pagination, using a stable id tie-break.
+  const ordering = params.order === "created_asc"
+    ? [asc(novels.createdAt), asc(novels.id)]
+    : params.order === "created_desc"
+      ? [desc(novels.createdAt), desc(novels.id)]
+      : [...(params.order === "draft" ? [desc(draftCount)] : []), desc(novels.updatedAt), asc(novels.id)];
   const rows = await db.select({
     ...getTableColumns(novels),
     episodeCount: sql<number>`COALESCE(${stats.total}, 0)`.mapWith(Number),
@@ -906,7 +912,7 @@ export async function getAdminNovelManagementPage(params: AdminNovelManagementPa
     publishedCount: sql<number>`COALESCE(${stats.published}, 0)`.mapWith(Number),
     packageCount: sql<number>`COALESCE(${stats.packages}, 0)`.mapWith(Number),
   }).from(novels).leftJoin(stats, eq(stats.novelId, novels.id)).where(where)
-    .orderBy(...(params.order === "draft" ? [desc(draftCount)] : []), desc(novels.updatedAt), asc(novels.id))
+    .orderBy(...ordering)
     .limit(pageSize).offset((page - 1) * pageSize);
   const [{ total }] = params.draft || params.unmappedPackages
     ? await db.select({ total: count() }).from(novels).leftJoin(stats, eq(stats.novelId, novels.id)).where(where)
