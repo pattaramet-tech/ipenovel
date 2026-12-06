@@ -73,11 +73,13 @@ describe("findMissingSchemaObjects - required object lists", () => {
       "coupons",
       "workspaceEditorialWorkItems",
       "workspaceEditorialEpisodeStages",
+      "authorRegistrations",
     ]);
   });
 
   it("requires coupons.maxDiscountAmount/scope/ownerUserId and the daily check-in point-reward columns", () => {
     expect(REQUIRED_COLUMNS).toEqual([
+      ...["userId","googleIdentityId","revision","status","invitedByAdminId","invitedAt","submittedAt","decidedByAdminId","decidedAt"].map(column => ({table:"authorRegistrations",column})),
       { table: "coupons", column: "maxDiscountAmount" },
       { table: "coupons", column: "startsAt" },
       { table: "coupons", column: "campaignMonth" },

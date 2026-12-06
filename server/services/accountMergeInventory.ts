@@ -78,4 +78,4 @@ export const ACCOUNT_MERGE_EXCLUDED_INDIRECT_TABLES: Array<{
  * this list rather than re-deriving its own notion of which tables are
  * singletons.
  */
-export const ACCOUNT_MERGE_SINGLETON_TABLES: string[] = ["walletAccounts", "carts"];
+export const ACCOUNT_MERGE_SINGLETON_TABLES: string[] = ["walletAccounts", "carts", "authorRegistrations"];

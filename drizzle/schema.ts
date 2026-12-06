@@ -67,6 +67,20 @@ export const users = mysqlTable(
   })
 );
 
+export const authorRegistrations = mysqlTable("authorRegistrations", {
+  userId: int("userId").primaryKey(),
+  googleIdentityId: int("googleIdentityId").notNull(),
+  revision: int("revision").notNull().default(1),
+  status: mysqlEnum("status", ["invited","pending","approved","rejected"]).notNull(),
+  invitedByAdminId: int("invitedByAdminId").notNull(),
+  invitedAt: timestamp("invitedAt").defaultNow().notNull(),
+  submittedAt: timestamp("submittedAt"),
+  decidedByAdminId: int("decidedByAdminId"),
+  decidedAt: timestamp("decidedAt"),
+}, table => ({
+  userFk: foreignKey({name:"authorRegistrations_user_fk",columns:[table.userId],foreignColumns:[users.id]}).onDelete("cascade"),
+}));
+
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
 

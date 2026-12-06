@@ -1,3 +1,4 @@
+import { authorRegistrationRouter } from "./authorRegistrationRouter";
 import { novelSearchInput, searchNovelCatalog } from "./services/novelSearchCatalog";
 import { addNovelSearchTerm, listNovelSearchTerms, removeNovelSearchTerm, searchTermAddInput, searchTermListInput, searchTermRemoveInput } from "./services/novelSearchAdmin";
 import { COOKIE_NAME } from "@shared/const";
@@ -602,6 +603,7 @@ const notificationsRouter = createNotificationsRouter({
 });
 
 export const appRouter = router({
+  authorRegistration: authorRegistrationRouter,
   system: systemRouter,
   workspace: workspaceRouter,
   notifications: notificationsRouter,
