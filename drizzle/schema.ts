@@ -72,7 +72,7 @@ export const authorRegistrations = mysqlTable("authorRegistrations", {
   googleIdentityId: int("googleIdentityId").notNull(),
   revision: int("revision").notNull().default(1),
   status: mysqlEnum("status", ["invited","pending","approved","rejected"]).notNull(),
-  invitedByAdminId: int("invitedByAdminId").notNull(),
+  invitedByAdminId: int("invitedByAdminId"),
   invitedAt: timestamp("invitedAt").defaultNow().notNull(),
   submittedAt: timestamp("submittedAt"),
   decidedByAdminId: int("decidedByAdminId"),
