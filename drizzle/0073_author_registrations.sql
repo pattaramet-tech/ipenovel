@@ -1,6 +1,7 @@
 CREATE TABLE IF NOT EXISTS `authorRegistrations` (
   `userId` INT NOT NULL PRIMARY KEY,
   `googleIdentityId` INT NOT NULL,
+  `revision` INT NOT NULL DEFAULT 1,
   `status` ENUM('invited','pending','approved','rejected') NOT NULL,
   `invitedByAdminId` INT NOT NULL,
   `invitedAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,

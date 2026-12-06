@@ -21,7 +21,7 @@ export default function AuthorRegisterPage() {
         user.role !== "user" ? <><p>บัญชีนี้มีสิทธิ์อยู่แล้ว</p><Link href="/admin/novels">จัดการนิยาย</Link></> :
         status.isError ? <><p>ตรวจสอบสิทธิ์ไม่สำเร็จ</p><Button onClick={()=>status.refetch()}>ลองใหม่</Button></> :
         status.isLoading ? <p>กำลังตรวจสอบสิทธิ์...</p> :
-        status.data?.status === "invited" ? <><p>คุณได้รับสิทธิ์ยื่นสมัครนักเขียน กดส่งคำขอเพื่อรอ Admin อนุมัติ</p><Button disabled={submit.isPending} onClick={()=>submit.mutate()}>ส่งคำขอสมัคร</Button></> :
+        status.data?.status === "invited" ? <><p>คุณได้รับสิทธิ์ยื่นสมัครนักเขียน กดส่งคำขอเพื่อรอ Admin อนุมัติ</p><Button disabled={submit.isPending} onClick={()=>{if(status.data?.revision)submit.mutate({revision:status.data.revision});}}>ส่งคำขอสมัคร</Button></> :
         status.data?.status === "pending" ? <><p>ส่งคำขอแล้ว รอ Admin อนุมัติ</p><Button variant="outline" onClick={async()=>{await refresh();await status.refetch();}}>ตรวจสอบสถานะล่าสุด</Button></> :
         status.data?.status === "approved" ? <><p>คำขอได้รับอนุมัติแล้ว กรุณาตรวจสอบสิทธิ์บัญชีล่าสุด</p><Button variant="outline" onClick={()=>refresh()}>ตรวจสอบสิทธิ์</Button></> :
         status.data?.status === "rejected" ? <p>คำขอไม่ได้รับอนุมัติ กรุณาติดต่อผู้ดูแล</p> :

@@ -18,10 +18,10 @@ export default function AdminAuthorRegistrationsPage() {
     onSuccess: async () => { await utils.authorRegistration.list.invalidate(); toast.success("บันทึกสำเร็จ"); },
     onError: error => toast.error(error.message),
   });
-  const act = (userId: number, action:"invite"|"approve"|"reject") => {
+  const act = (userId: number, action:"invite"|"approve"|"reject", revision?:number) => {
     const text = action === "invite" ? "เปิดสิทธิ์สมัคร" : action === "approve" ? "อนุมัติ Role นักเขียน" : "ปฏิเสธคำขอ";
     if (window.confirm(text + " สำหรับ User ID " + userId + "?")) {
-      manage.mutate({userId,action,confirmText:action.toUpperCase()+" "+userId});
+      manage.mutate({userId,action,revision,confirmText:action.toUpperCase()+" "+userId});
     }
   };
   const labels = {invited:"เปิดสิทธิ์สมัครแล้ว",pending:"รออนุมัติ",approved:"อนุมัติแล้ว",rejected:"ปฏิเสธ"};
@@ -38,8 +38,8 @@ export default function AdminAuthorRegistrationsPage() {
     {list.data?.rows.map(row=><Card className="flex flex-wrap items-center justify-between gap-3 p-4" key={row.userId}>
       <div><p className="font-semibold">#{row.userId} {row.name ?? "ไม่มีชื่อ"}</p><p className="text-sm">{labels[row.status]} · Role: {row.role}</p></div>
       <div className="flex flex-wrap gap-2">
-        {row.role==="user" && row.status==="pending" && <Button disabled={manage.isPending} onClick={()=>act(row.userId,"approve")}>อนุมัติ</Button>}
-        {row.role==="user" && (row.status==="pending" || row.status==="invited") && <Button variant="outline" disabled={manage.isPending} onClick={()=>act(row.userId,"reject")}>ปฏิเสธ</Button>}
+        {row.role==="user" && row.status==="pending" && <Button disabled={manage.isPending} onClick={()=>act(row.userId,"approve",row.revision)}>อนุมัติ</Button>}
+        {row.role==="user" && (row.status==="pending" || row.status==="invited") && <Button variant="outline" disabled={manage.isPending} onClick={()=>act(row.userId,"reject",row.revision)}>ปฏิเสธ</Button>}
         {row.role==="user" && row.status==="rejected" && <Button variant="outline" disabled={manage.isPending} onClick={()=>act(row.userId,"invite")}>เปิดสิทธิ์ใหม่</Button>}
       </div>
     </Card>)}

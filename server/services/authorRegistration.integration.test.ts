@@ -13,7 +13,7 @@ const caller = (id: number | null, role: "user" | "author" | "admin" = "user") =
     req: { protocol:"https", headers:{} } as TrpcContext["req"],
     res: {} as TrpcContext["res"],
   }).authorRegistration;
-const manage = (userId:number, action:"invite"|"approve"|"reject") => ({userId,action,confirmText:action.toUpperCase()+" "+userId});
+const manage = (userId:number, action:"invite"|"approve"|"reject",revision=1) => ({userId,action,revision,confirmText:action.toUpperCase()+" "+userId});
 async function linkedUser() {
   const db=await ensureVerifiedTestDb();
   const {id}=await createTestUser();
@@ -35,11 +35,11 @@ describe("restricted author registration",()=>{
     other=await linkedUser();
   });
   it("denies guest, non-admin and unsolicited applications",async()=>{
-    await expect(caller(null).submit()).rejects.toMatchObject({code:"UNAUTHORIZED"});
+    await expect(caller(null).submit({revision:1})).rejects.toMatchObject({code:"UNAUTHORIZED"});
     await expect(caller(user).manage(manage(user,"invite"))).rejects.toMatchObject({code:"FORBIDDEN"});
     await expect(caller(user).list({})).rejects.toMatchObject({code:"FORBIDDEN"});
-    await expect(caller(user).submit()).rejects.toMatchObject({code:"FORBIDDEN"});
-    expect(await caller(user).status()).toEqual({status:"not_invited"});
+    await expect(caller(user).submit({revision:1})).rejects.toMatchObject({code:"FORBIDDEN"});
+    expect(await caller(user).status()).toEqual({status:"not_invited",revision:null});
   });
   it("requires a real linked Google account and explicit admin confirmation",async()=>{
     const unlinked=(await createTestUser()).id;
@@ -51,13 +51,13 @@ describe("restricted author registration",()=>{
   });
   it("invites only the target; approval requires pending; duplicate submit is serialized",async()=>{
     expect(await caller(admin,"admin").manage(manage(user,"invite"))).toEqual({status:"invited"});
-    expect(await caller(user).status()).toEqual({status:"invited"});
-    expect(await caller(other).status()).toEqual({status:"not_invited"});
-    await expect(caller(other).submit()).rejects.toMatchObject({code:"FORBIDDEN"});
+    expect(await caller(user).status()).toEqual({status:"invited",revision:1});
+    expect(await caller(other).status()).toEqual({status:"not_invited",revision:null});
+    await expect(caller(other).submit({revision:1})).rejects.toMatchObject({code:"FORBIDDEN"});
     await expect(caller(admin,"admin").manage(manage(user,"approve"))).rejects.toMatchObject({code:"CONFLICT"});
-    const attempts=await Promise.allSettled([caller(user).submit(),caller(user).submit()]);
+    const attempts=await Promise.allSettled([caller(user).submit({revision:1}),caller(user).submit({revision:1})]);
     expect(attempts.filter(x=>x.status==="fulfilled")).toHaveLength(1);
-    expect(await caller(user).status()).toEqual({status:"pending"});
+    expect(await caller(user).status()).toEqual({status:"pending",revision:1});
     const list=await caller(admin,"admin").list({});
     expect(list.rows).toEqual(expect.arrayContaining([expect.objectContaining({userId:user,status:"pending",role:"user"})]));
     expect(list.rows.find(row=>row.userId===user)).not.toHaveProperty("googleIdentityId");
@@ -88,16 +88,19 @@ describe("restricted author registration",()=>{
   it("rejects/reopens without changing role; rejects a replaced Google identity",async()=>{
     expect(await caller(admin,"admin").manage(manage(other,"invite"))).toEqual({status:"invited"});
     expect(await caller(admin,"admin").manage(manage(other,"reject"))).toEqual({status:"rejected"});
-    await expect(caller(other).submit()).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(caller(other).submit({revision:1})).rejects.toMatchObject({code:"FORBIDDEN"});
     await caller(admin,"admin").manage(manage(other,"invite"));
-    await caller(other).submit();
+    await expect(caller(other).submit({revision:1})).rejects.toMatchObject({code:"CONFLICT"});
+    await caller(other).submit({revision:2});
+    await expect(caller(admin,"admin").manage(manage(other,"approve",1))).rejects.toMatchObject({code:"CONFLICT"});
+    await expect(caller(admin,"admin").manage(manage(other,"reject",1))).rejects.toMatchObject({code:"CONFLICT"});
     const db=await ensureVerifiedTestDb();
     await db.delete(authIdentities).where(eq(authIdentities.userId,other));
     const tag=uniqueTestTag("changed");
     await db.insert(authIdentities).values({userId:other,provider:"google",providerSubject:tag,emailAtLink:tag+"@example.test"});
-    expect(await caller(other).status()).toEqual({status:"not_invited"});
-    await expect(caller(admin,"admin").manage(manage(other,"approve"))).rejects.toMatchObject({code:"FORBIDDEN"});
+    expect(await caller(other).status()).toEqual({status:"not_invited",revision:null});
+    await expect(caller(admin,"admin").manage(manage(other,"approve",2))).rejects.toMatchObject({code:"FORBIDDEN"});
     expect(await roleOf(other)).toBe("user");
-    expect(await caller(admin,"admin").manage(manage(other,"reject"))).toEqual({status:"rejected"});
+    expect(await caller(admin,"admin").manage(manage(other,"reject",2))).toEqual({status:"rejected"});
   });
 });
