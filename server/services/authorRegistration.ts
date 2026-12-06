@@ -1,9 +1,9 @@
-import { and, desc, eq, lt } from "drizzle-orm";
+import { desc, eq, lt } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { authorRegistrations, users } from "../../drizzle/schema";
 import * as db from "../db";
 
-type AdminAction = "invite" | "approve" | "reject";
+type AdminAction = "approve" | "reject";
 const fail = (code: "FORBIDDEN" | "NOT_FOUND" | "CONFLICT", message: string): never => {
   throw new TRPCError({ code, message });
 };
@@ -17,10 +17,14 @@ export async function ownRegistration(userId: number) {
   const conn = await database();
   const [row] = await conn.select({ status: authorRegistrations.status, revision: authorRegistrations.revision, googleIdentityId: authorRegistrations.googleIdentityId })
     .from(authorRegistrations).where(eq(authorRegistrations.userId, userId));
-  const identity = row ? await db.getAuthIdentityByUserAndProvider(userId, "google") : undefined;
-  return row && identity?.id === row.googleIdentityId
-    ? {status: row.status, revision: row.revision}
-    : {status: "not_invited" as const, revision: null};
+  const identity = await db.getAuthIdentityByUserAndProvider(userId, "google");
+  if (!identity) return {status:"google_required" as const, revision:null};
+  if (!row) return {status:"eligible" as const, revision:0};
+  // Old invitation rows are not a prerequisite or an authorization grant.
+  if (row.status === "invited") return {status:"eligible" as const, revision:row.revision};
+  if (row.status === "rejected") return {status:"rejected" as const, revision:row.revision};
+  if (identity.id !== row.googleIdentityId) return {status:"identity_changed" as const, revision:null};
+  return {status:row.status, revision:row.revision};
 }
 export async function listRegistrations(actorAdminId: number, beforeUserId?: number) {
   const conn = await database();
@@ -46,17 +50,24 @@ export async function submitRegistration(userId: number, expectedRevision: numbe
     if (!identity) return fail("FORBIDDEN", "Linked Google account required");
     const [row] = await tx.select().from(authorRegistrations)
       .where(eq(authorRegistrations.userId, userId)).for("update");
-    if (!row || row.status !== "invited" || row.googleIdentityId !== identity.id) return fail("FORBIDDEN", "Author registration unavailable");
-    if (row.revision !== expectedRevision) return fail("CONFLICT", "Registration cycle changed");
-    await tx.update(authorRegistrations).set({ status: "pending", submittedAt: new Date() })
-      .where(and(eq(authorRegistrations.userId, userId), eq(authorRegistrations.status, "invited")));
-    return { status: "pending" as const };
+    if ((row?.revision ?? 0) !== expectedRevision) return fail("CONFLICT", "Registration cycle changed");
+    if (row && row.status !== "invited" && row.status !== "rejected") {
+      return fail("CONFLICT", "Registration already submitted");
+    }
+    const values = {status:"pending" as const, googleIdentityId:identity.id,
+      revision:(row?.revision ?? 0)+1, submittedAt:new Date(), decidedByAdminId:null, decidedAt:null};
+    if (row) {
+      // Preserve historical invitation attribution on existing rows.
+      await tx.update(authorRegistrations).set(values).where(eq(authorRegistrations.userId,userId));
+    } else {
+      await tx.insert(authorRegistrations).values({userId,invitedByAdminId:null,...values});
+    }
+    return {status:"pending" as const};
   });
 }
-export async function manageRegistration(actorAdminId: number, userId: number, action: AdminAction, expectedRevision?: number) {
+export async function manageRegistration(actorAdminId: number, userId: number, action: AdminAction, expectedRevision: number) {
   const conn = await database();
   return conn.transaction(async tx => {
-    // Preserve the existing admin role-update lock hierarchy.
     await db.lockAdminRoleRows(tx);
     const locked = new Map<number, Awaited<ReturnType<typeof db.lockUserRowForUpdate>>>();
     for (const id of Array.from(new Set([actorAdminId, userId])).sort((a,b) => a-b)) {
@@ -69,24 +80,11 @@ export async function manageRegistration(actorAdminId: number, userId: number, a
     await db.assertAccountMergeClassifiedMutationAllowed(userId, tx);
     const [row] = await tx.select().from(authorRegistrations)
       .where(eq(authorRegistrations.userId, userId)).for("update");
-    const now = new Date();
-    if (action === "invite") {
-      if (row && row.status !== "rejected") return fail("CONFLICT", "Registration already exists");
-      const identity = await db.getAuthIdentityByUserAndProvider(userId, "google", tx);
-      if (!identity) return fail("FORBIDDEN", "Linked Google account required");
-      const values = { status: "invited" as const, googleIdentityId: identity.id, revision: (row?.revision ?? 0) + 1, invitedByAdminId: actorAdminId,
-        invitedAt: now, submittedAt: null, decidedByAdminId: null, decidedAt: null };
-      if (row) await tx.update(authorRegistrations).set(values).where(eq(authorRegistrations.userId, userId));
-      else await tx.insert(authorRegistrations).values({ userId, ...values });
-      return { status: "invited" as const };
-    }
-    if (!row || (action === "approve" ? row.status !== "pending" : !["invited","pending"].includes(row.status))) {
-      return fail("CONFLICT", "Registration state changed");
-    }
+    if (!row || row.status !== "pending") return fail("CONFLICT", "Registration state changed");
     if (row.revision !== expectedRevision) return fail("CONFLICT", "Registration cycle changed");
     if (action === "approve") {
       const identity = await db.getAuthIdentityByUserAndProvider(userId, "google", tx);
-      if (!identity || identity.id !== row.googleIdentityId) return fail("FORBIDDEN", "Invited Google identity no longer matches");
+      if (!identity || identity.id !== row.googleIdentityId) return fail("FORBIDDEN", "Submitted Google identity no longer matches");
       const applied = await db.updateAdminUserFields({userId, expectedRole:"user", role:"author"}, tx);
       if (!applied) return fail("CONFLICT", "Account state changed");
       await db.insertAdminUserAuditLog({
@@ -96,7 +94,7 @@ export async function manageRegistration(actorAdminId: number, userId: number, a
       }, tx);
     }
     const status = action === "approve" ? "approved" as const : "rejected" as const;
-    await tx.update(authorRegistrations).set({status, decidedAt: now, decidedByAdminId: actorAdminId})
+    await tx.update(authorRegistrations).set({status, decidedAt: new Date(), decidedByAdminId: actorAdminId})
       .where(eq(authorRegistrations.userId, userId));
     return {status};
   });

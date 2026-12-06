@@ -519,6 +519,13 @@
       "when": 1795000002000,
       "tag": "0073_author_registrations",
       "breakpoints": true
+    },
+    {
+      "idx": 74,
+      "version": "5",
+      "when": 1795000003000,
+      "tag": "0074_author_self_registration",
+      "breakpoints": true
     }
   ]
 }
