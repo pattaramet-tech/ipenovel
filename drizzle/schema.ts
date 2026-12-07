@@ -77,7 +77,9 @@ export const authorRegistrations = mysqlTable("authorRegistrations", {
   submittedAt: timestamp("submittedAt"),
   decidedByAdminId: int("decidedByAdminId"),
   decidedAt: timestamp("decidedAt"),
+  encryptedApplication: text("encryptedApplication"),
 }, table => ({
+  statusUserIdx: index("authorRegistrations_status_user_idx").on(table.status,table.userId),
   userFk: foreignKey({name:"authorRegistrations_user_fk",columns:[table.userId],foreignColumns:[users.id]}).onDelete("cascade"),
 }));
 
