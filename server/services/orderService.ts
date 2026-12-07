@@ -1,4 +1,6 @@
 import * as db from "../db";
+import {recordOrderEarnings} from "./authorEarningsLedger";
+import {retryEarningsDeadlock} from "./earningsDeadlockRetry";
 import { findDuplicatePayments, validateDuplicateException } from "../payments/duplicateException";
 import { payments, orders } from "../../drizzle/schema";
 import { eq } from "drizzle-orm";
@@ -354,7 +356,7 @@ export async function approvePayment(paymentId: number, approvedBy: string, admi
   }
   const database = await db.getDb();
   if (!database) throw new Error("Database not available");
-  return database.transaction((newTx: any) => approvePaymentInTx(paymentId, approvedBy, adminLabel, newTx, duplicateException));
+  return retryEarningsDeadlock(()=>database.transaction((newTx: any) => approvePaymentInTx(paymentId, approvedBy, adminLabel, newTx, duplicateException)));
 }
 
 async function approvePaymentInTx(paymentId: number, approvedBy: string, adminLabel: string | undefined, tx: any, duplicateException?: { confirmed: boolean; reason: string; confirmationKey: string }): Promise<{ message: string }> {
@@ -430,6 +432,7 @@ async function approvePaymentInTx(paymentId: number, approvedBy: string, adminLa
   // Finalize order completion (points, purchases, coupon usage)
   if (order.userId) {
     await finalizeOrderCompletion(order.id, order.userId, tx);
+    await recordOrderEarnings(tx,order.id);
     // IPE-NOTIFICATIONS P3-B: emit the order_completed receipt inside THIS
     // transaction, only after finalizeOrderCompletion succeeded (the
     // receipt asserts "purchases_finalized"). The UNIQUE event key makes an

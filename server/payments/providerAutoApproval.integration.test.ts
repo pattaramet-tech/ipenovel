@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { getTestDb } from "../test-helpers/testDb";
-import { users, novels, episodes, orderItems, purchases, pointsTransactions, orders, payments, walletTopups, walletAccounts, walletTransactions, settings, paymentProviderClaims } from "../../drizzle/schema";
+import { users, novels, episodes, orderItems, purchases, pointsTransactions, orders, payments, walletTopups, walletAccounts, walletTransactions, settings, paymentProviderClaims, authorEarningsLedger } from "../../drizzle/schema";
 import { persistAndAutoApprove } from "./providerAutoApproval";
 import { AUTO_APPROVE_KEY, saveAutoPolicy } from "./autoApprovalSettings";
 import { createOrder, approveWalletTopup, updateOrder, updatePayment } from "../db";
@@ -33,6 +33,10 @@ async function fixture(type: "order" | "wallet", snapshot?: PaymentProviderVerif
  }
  const created = await createOrder({userId,subtotal:"100.00",discountAmount:"0.00",pointsDiscountAmount:"0.00",totalAmount:"100.00"});
  const orderId = created!.id;
+ const [{id:authorUserId}]=await db.insert(users).values({openId:randomUUID(),role:"author"}).$returningId();
+ const [{id:novelId}]=await db.insert(novels).values({title:"Synthetic provider novel",slug:randomUUID(),authorUserId}).$returningId();
+ const [{id:episodeId}]=await db.insert(episodes).values({novelId,title:"Synthetic episode",episodeNumber:"1",price:"100.00"}).$returningId();
+ await db.insert(orderItems).values({orderId,novelId,episodeId,unitPrice:"100.00",finalPrice:"100.00"});
  expect((await db.select().from(orders).where(eq(orders.id,orderId)))[0].orderNumber).toMatch(/^\d{11}$/);
  const [{id}] = await db.insert(payments).values({...common,orderId,ocrConfidence:0,ocrDecision:"needs_review"}).$returningId();
  return (await db.select().from(payments).where(eq(payments.id,id)))[0];
@@ -86,13 +90,14 @@ describe("provider auto approval on real MariaDB", () => {
  });
  it("grants purchased episodes and loyalty points exactly once", async () => {
   const row:any=await fixture("order"),r=await resultForOrder(row);
-  const [{id:novelId}]=await db.insert(novels).values({title:"Synthetic IPE040",slug:randomUUID()}).$returningId();
-  const [{id:episodeId}]=await db.insert(episodes).values({novelId,title:"Synthetic episode",episodeNumber:"1",price:"100.00"}).$returningId();
-  await db.insert(orderItems).values({orderId:row.orderId,novelId,episodeId,unitPrice:"100.00",finalPrice:"100.00"});
+  const [item]=await db.select().from(orderItems).where(eq(orderItems.orderId,row.orderId));
   await Promise.all([persistAndAutoApprove("order",row,r),persistAndAutoApprove("order",row,r)]);
   expect(await db.select().from(purchases).where(eq(purchases.orderId,row.orderId))).toHaveLength(1);
   const points=await db.select().from(pointsTransactions).where(eq(pointsTransactions.referenceId,row.orderId));
   expect(points).toHaveLength(1);expect(Number(points[0].amount)).toBe(1);
+  const entries=await db.select().from(authorEarningsLedger).where(eq(authorEarningsLedger.orderId,row.orderId));
+  expect(entries).toHaveLength(1);
+  expect(entries[0]).toMatchObject({sourceId:item.id,attribution:"author",grossSatang:"10000",authorSatang:"5000",paymentId:row.id});
  });
  it("keeps manual order approval idempotent against automatic approval", async () => {
   const r=result(),row:any=await fixture("order",r);

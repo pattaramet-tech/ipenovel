@@ -3,6 +3,7 @@ import { orderTransferWindowReason } from "./orderTransferWindow";
 import { payments, walletTopups, orders } from "../../drizzle/schema";
 import * as db from "../db";
 import { approvePayment } from "../services/orderService";
+import {retryEarningsDeadlock} from "../services/earningsDeadlockRetry";
 import { readAutoPolicy } from "./autoApprovalSettings";
 import type { PaymentProviderVerificationResult } from "../services/paymentProviderVerificationService";
 
@@ -27,7 +28,7 @@ export async function persistAndAutoApprove(type: Subject, initial: any, result:
    reviewReason: value.approvalReason ?? "PROVIDER_REVIEW_REQUIRED" }).where(eq(table.id, initial.id));
  };
  try {
-  return await guard(initial.id, undefined, async tx => {
+  return await retryEarningsDeadlock(()=>guard(initial.id, undefined, async tx => {
    const [row] = await tx.select().from(table).where(eq(table.id, initial.id)).limit(1).for("update");
    if (!row || !pending(row.status)) return { ...result, approvalOutcome: "SKIPPED", approvalReason: "ALREADY_PROCESSED" };
    // Optimistic submission check only; never a legacy/R2 URL identity policy.
@@ -60,7 +61,7 @@ export async function persistAndAutoApprove(type: Subject, initial: any, result:
    const approved = { ...next, approvalOutcome: "APPROVED", approvalReason: "PROVIDER_AUTO_APPROVED", approvalCheckedAt: new Date().toISOString() };
    await write(tx, approved);
    return approved;
-  });
+  }));
  } catch (error) {
   // Approval transaction rolled back. Keep verification separate from financial failure.
   const failed = { ...result, approvalPolicyRevision, approvalOutcome: "ERROR", approvalReason: safeReason(error), approvalCheckedAt: new Date().toISOString() };

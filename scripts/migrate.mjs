@@ -120,8 +120,10 @@ export const REQUIRED_TABLES = [
   "authorRegistrations",
   "authorBankProfiles",
   "authorRevenueRateChanges",
+  "authorEarningsLedger",
 ];
 export const REQUIRED_COLUMNS = [
+  ...["id","sourceType","sourceId","orderId","paymentId","walletTransactionId","novelId","episodeId","authorUserId","attribution","reviewReason","rateChangeId","shareBps","grossSatang","couponSatang","pointsSatang","netSatang","authorSatang","websiteSatang","periodStart","recognizedAt","createdAt","methodology"].map(column => ({table:"authorEarningsLedger",column})),
   ...["id","userId","actorAdminId","effectiveDate","shareBps","createdAt"].map(column => ({table:"authorRevenueRateChanges",column})),
   ...["userId","encryptedDetails","revision","updatedAt"].map(column => ({table:"authorBankProfiles",column})),
   ...["userId","googleIdentityId","revision","status","invitedByAdminId","invitedAt","submittedAt","decidedByAdminId","decidedAt","encryptedApplication"].map(column => ({table:"authorRegistrations",column})),
@@ -170,6 +172,8 @@ export const REQUIRED_NULLABLE_COLUMNS = [
 ];
 
 export const REQUIRED_INDEXES = [
+  { table: "authorEarningsLedger", index: "authorEarningsLedger_source_unique" },
+  { table: "authorEarningsLedger", index: "authorEarningsLedger_author_period_idx" },
   { table: "coupons", index: "coupons_ownerUserId_idx" },
   { table: "coupons", index: "coupons_campaign_month_owner_uq" },
   { table: "coupons", index: "coupons_campaign_plan_idx" },

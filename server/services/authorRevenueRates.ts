@@ -1,4 +1,4 @@
-import { and,desc,eq,gt,lte } from "drizzle-orm";
+import { and,desc,eq,gt,lte,sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { authorRevenueRateChanges } from "../../drizzle/schema";
 import * as db from "../db";
@@ -24,10 +24,14 @@ async function authorize(tx:Transaction,actorAdminId:number,userId:number){
 }
 // The ledger in AUTHOR-06 must resolve the rate at the actual business date
 // and snapshot the returned changeId/shareBps, never recalculate a settled entry.
-export async function resolveAuthorRevenueRate(tx:Transaction,userId:number,at:Date){
-  const [row]=await tx.select().from(authorRevenueRateChanges)
+export async function resolveAuthorRevenueRate(tx:Transaction,userId:number,at:Date,currentRead=false){
+  const query=tx.select().from(authorRevenueRateChanges)
     .where(and(eq(authorRevenueRateChanges.userId,userId),lte(authorRevenueRateChanges.effectiveDate,authorRateDate(at))))
     .orderBy(desc(authorRevenueRateChanges.effectiveDate),desc(authorRevenueRateChanges.id)).limit(1);
+  // The caller already holds the author account lock, which serializes rate
+  // scheduling. Use a portable shared current read, not an exclusive range
+  // lock spanning adjacent authors with no effective rate agreement.
+  const [row]=currentRead?((await tx.execute(sql`SELECT id, shareBps, effectiveDate FROM authorRevenueRateChanges WHERE userId=${userId} AND effectiveDate<=${authorRateDate(at)} ORDER BY effectiveDate DESC,id DESC LIMIT 1 LOCK IN SHARE MODE`))[0] as unknown as {id:number;shareBps:number;effectiveDate:string}[]):await query;
   return row?{shareBps:row.shareBps,changeId:row.id,effectiveDate:row.effectiveDate}:{shareBps:DEFAULT_AUTHOR_SHARE_BPS,changeId:null,effectiveDate:null};
 }
 async function state(tx:Transaction,userId:number,now:Date){

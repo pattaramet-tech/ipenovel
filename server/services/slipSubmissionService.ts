@@ -15,6 +15,10 @@ import { sendOCRReviewNotification } from "./discordNotificationService";
 import { R2PrivateStorageError } from "./r2PrivateStorage";
 import { prepareSlipImageForOcr } from "./ocrImageInputService";
 import { recordOrderCompletionIfEnabled } from "../notifications/orderCompletionProducer";
+import {recordOrderEarnings} from "./authorEarningsLedger";
+import {retryEarningsDeadlock} from "./earningsDeadlockRetry";
+import {payments} from "../../drizzle/schema";
+import {eq} from "drizzle-orm";
 import { readNotificationRuntimeFlags } from "../notifications/runtimeGate";
 
 const NOTIFICATION_RUNTIME_FLAGS = readNotificationRuntimeFlags(process.env);
@@ -224,7 +228,11 @@ export async function submitPaymentSlip(input: SlipSubmissionInput): Promise<Sli
     if (!dbConnection) {
       throw new Error("Database connection failed");
     }
+    await retryEarningsDeadlock(async()=>{
     await dbConnection.transaction(async (tx: any) => {
+      await db.withAccountMergePaymentMutationGuard(payment.id,tx,async guardedTx=>{
+      const [locked]=await guardedTx.select().from(payments).where(eq(payments.id,payment.id)).for("update");
+      if(!locked||!["pending","pending_review"].includes(locked.status)||locked.slipImageUrl!==input.slipImageUrl)throw new TRPCError({code:"CONFLICT",message:"Payment changed during verification"});
       await ApprovalService.approvePaymentWithSource(
         payment.id,
         "auto",
@@ -278,6 +286,7 @@ export async function submitPaymentSlip(input: SlipSubmissionInput): Promise<Sli
       }, tx);
       // Finalize order: create purchase records, award loyalty points, record coupon usage
       await orderService.finalizeOrderCompletion(order.id, input.userId, tx);
+      await recordOrderEarnings(tx,order.id);
       // IPE-NOTIFICATIONS: emit order_completed inside THIS same transaction
       // after OCR auto-approval finalization succeeded. UNIQUE event key makes
       // any replay a dedupe no-op; gate OFF performs zero notification SQL.
@@ -287,6 +296,8 @@ export async function submitPaymentSlip(input: SlipSubmissionInput): Promise<Sli
         flags: NOTIFICATION_RUNTIME_FLAGS,
         env: process.env,
       });
+      });
+    });
     });
   } else {
     // Pending review: update payment record with OCR metadata

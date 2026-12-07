@@ -1,4 +1,6 @@
 import { eq, and, sql, gte } from "drizzle-orm";
+import {recordChapterEarnings} from "./authorEarningsLedger";
+import {retryEarningsDeadlock} from "./earningsDeadlockRetry";
 import { assertAccountMergeClassifiedMutationAllowed, getDb } from "../db";
 import {
   adminGiftEntitlements,
@@ -301,7 +303,7 @@ export async function purchaseEpisodeWithWallet(userId: number, episodeId: numbe
     }
 
     // ATOMIC TRANSACTION: All following operations must succeed together or all fail
-    return await db.transaction(async (tx) => {
+    return await retryEarningsDeadlock(()=>db.transaction(async (tx) => {
       // IPE-005: serialize wallet debit + ledger + episode entitlement as one
       // classified Source mutation before any of those writes can occur.
       await assertAccountMergeClassifiedMutationAllowed(userId, tx);
@@ -469,8 +471,10 @@ export async function purchaseEpisodeWithWallet(userId: number, episodeId: numbe
       // IPE-NOTIFICATIONS P3-A: qualify the authoritative purchase id from
       // the INSERT result (positive safe integer). An unqualifiable id means
       // no notifiable receipt exists - fail closed for the notification only:
-      // the purchase still succeeds with episodePurchaseId undefined.
+      // AUTHOR-06 requires a qualified financial receipt; missing IDs now roll back.
       const episodePurchaseId = extractInsertId(purchaseResult) ?? 0;
+      if(!episodePurchaseId||!transactionId)throw Error("EARNINGS_CHAPTER_RECEIPT_MISSING");
+      await recordChapterEarnings(tx,episodePurchaseId);
 
       // Emit the episode_wallet_purchased receipt inside THIS transaction,
       // after debit + entitlement succeeded. Notification-internal identity
@@ -492,7 +496,7 @@ export async function purchaseEpisodeWithWallet(userId: number, episodeId: numbe
         episodePurchaseId: episodePurchaseId && episodePurchaseId > 0 ? episodePurchaseId : undefined,
         newBalance: balanceAfter,
       };
-    });
+    }));
   } catch (error) {
     console.error("[EpisodePurchase] Error purchasing episode:", error);
 
