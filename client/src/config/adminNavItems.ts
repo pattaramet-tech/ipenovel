@@ -64,6 +64,11 @@ export const adminNavSections: NavSection[] = [
         icon: BarChart3,
       },
       {
+        label: "บัญชีรับเงินนักเขียน",
+        href: "/admin/author-bank-profile",
+        icon: Wallet,
+      },
+      {
         label: "Users",
         href: "/admin/users",
         icon: Users,
@@ -207,6 +212,7 @@ export const AUTHOR_CATALOG_HREFS = [
   "/admin/import-episodes",
   "/admin/bulk-upload",
   "/admin/author-analytics",
+  "/admin/author-bank-profile",
 ] as const;
 
 export function isAuthorCatalogRoute(location: string): boolean {

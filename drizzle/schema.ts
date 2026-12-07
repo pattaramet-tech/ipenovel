@@ -81,6 +81,15 @@ export const authorRegistrations = mysqlTable("authorRegistrations", {
   userFk: foreignKey({name:"authorRegistrations_user_fk",columns:[table.userId],foreignColumns:[users.id]}).onDelete("cascade"),
 }));
 
+export const authorBankProfiles = mysqlTable("authorBankProfiles", {
+  userId: int("userId").primaryKey(),
+  encryptedDetails: text("encryptedDetails").notNull(),
+  revision: int("revision").notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().notNull(),
+}, table => ({
+  userFk: foreignKey({name:"authorBankProfiles_user_fk",columns:[table.userId],foreignColumns:[users.id]}).onDelete("restrict"),
+}));
+
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
 

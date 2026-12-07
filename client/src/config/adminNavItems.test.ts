@@ -14,6 +14,7 @@ const expectedRoutes = [
   "/admin",
   "/admin/analytics",
   "/admin/author-analytics",
+  "/admin/author-bank-profile",
   "/admin/users",
   "/admin/orders",
   "/admin/payments",
@@ -71,6 +72,7 @@ describe("admin navigation configuration", () => {
   it("shows an author only the catalog sections", () => {
     expect(authorCatalogNavSections().flatMap((section) => section.items.map((item) => item.href))).toEqual([
       "/admin/author-analytics",
+      "/admin/author-bank-profile",
       "/admin/novels",
       "/admin/episodes",
       "/admin/import-episodes",

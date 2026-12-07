@@ -1,3 +1,4 @@
+import { authorBankProfileRouter } from "./authorBankProfileRouter";
 import { authorRegistrationRouter } from "./authorRegistrationRouter";
 import { novelSearchInput, searchNovelCatalog } from "./services/novelSearchCatalog";
 import { addNovelSearchTerm, listNovelSearchTerms, removeNovelSearchTerm, searchTermAddInput, searchTermListInput, searchTermRemoveInput } from "./services/novelSearchAdmin";
@@ -603,6 +604,7 @@ const notificationsRouter = createNotificationsRouter({
 });
 
 export const appRouter = router({
+  authorBankProfile: authorBankProfileRouter,
   authorRegistration: authorRegistrationRouter,
   system: systemRouter,
   workspace: workspaceRouter,

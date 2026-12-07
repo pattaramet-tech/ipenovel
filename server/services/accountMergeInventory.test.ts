@@ -102,7 +102,7 @@ describe("server/db.ts's real query registry matches the derived inventory exact
 
 describe("ACCOUNT_MERGE_SINGLETON_TABLES", () => {
   it("contains exactly the tables with a real UNIQUE(userId) constraint - walletAccounts and carts", () => {
-    expect(new Set(ACCOUNT_MERGE_SINGLETON_TABLES)).toEqual(new Set(["walletAccounts", "carts", "authorRegistrations"]));
+    expect(new Set(ACCOUNT_MERGE_SINGLETON_TABLES)).toEqual(new Set(["walletAccounts", "carts", "authorRegistrations", "authorBankProfiles"]));
   });
 
   it("every singleton table is also a direct inventory table (never an indirect one)", () => {
