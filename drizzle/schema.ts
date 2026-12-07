@@ -1833,7 +1833,7 @@ export const adminUserAuditLogs = mysqlTable(
     id: int("id").autoincrement().primaryKey(),
     actorAdminId: int("actorAdminId").notNull(),
     targetUserId: int("targetUserId").notNull(),
-    action: mysqlEnum("action", ["update_name", "update_role", "delete_user"]).notNull(),
+    action: mysqlEnum("action", ["update_name", "update_role", "delete_user", "view_author_bank_account"]).notNull(),
     reason: text("reason").notNull(),
     safeMetadata: text("safeMetadata"),
     createdAt: timestamp("createdAt").defaultNow().notNull(),

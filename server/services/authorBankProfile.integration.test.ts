@@ -1,6 +1,6 @@
 import { beforeAll,beforeEach,afterEach,describe,it,expect,vi } from "vitest";
 import { eq } from "drizzle-orm";
-import { authorBankProfiles, users } from "../../drizzle/schema";
+import { authorBankProfiles, users, adminUserAuditLogs } from "../../drizzle/schema";
 import { appRouter } from "../routers";
 import * as dbQueries from "../db";
 import type { TrpcContext } from "../_core/context";
@@ -75,6 +75,63 @@ describe("self-scoped author bank profile",()=>{
     expect(await caller(id).get()).toMatchObject({last4:"1111",revision:2});
     await expect(caller(id).save(details)).rejects.toMatchObject({code:"CONFLICT"});
   });
+  it("admin sees current masked profile and reveals only the exact revision with committed audit",async()=>{
+    const author=(await createTestUser({role:"author"})).id,admin=(await createTestUser({role:"admin"})).id,other=(await createTestUser({role:"author"})).id,reader=(await createTestUser()).id;
+    const make=(id:number|null,role:"user"|"author"|"admin")=>{
+      const headers=vi.fn();
+      return {headers,api:appRouter.createCaller({user:id===null?null:{id,role} as TrpcContext["user"],req:{protocol:"https",headers:{}} as TrpcContext["req"],res:{setHeader:headers} as unknown as TrpcContext["res"]}).authorRegistration};
+    };
+    const {api,headers}=make(admin,"admin");
+    const input={expectedAccountId:admin,userId:author};
+    const reveal={...input,expectedRevision:1,confirmed:true as const,purpose:"payout_review" as const};
+    const db=await ensureVerifiedTestDb();
+    const audit=()=>db.select().from(adminUserAuditLogs).where(eq(adminUserAuditLogs.targetUserId,author));
+    expect((await api.authorProfile(input)).bank).toEqual({configured:false});
+    await expect(api.revealAuthorBankAccount(reveal)).rejects.toMatchObject({code:"NOT_FOUND"});
+    await caller(author).save(details);
+    const profile=await api.authorProfile(input);
+    expect(profile.bank).toMatchObject({configured:true,bankName:details.bankName,accountHolder:details.accountHolder,last4:"5678",revision:1});
+    expect(profile.applicationDetailsAvailable).toBe(false);
+    expect(profile.bank).not.toHaveProperty("accountNumber");
+    expect(profile.bank).not.toHaveProperty("encryptedDetails");
+    expect(headers).toHaveBeenCalledWith("Cache-Control","private, no-store");
+    expect(await audit()).toHaveLength(0);
+    await expect(make(null,"admin").api.revealAuthorBankAccount(reveal)).rejects.toMatchObject({code:"UNAUTHORIZED"});
+    await expect(make(author,"author").api.revealAuthorBankAccount({...reveal,expectedAccountId:author})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(make(reader,"user").api.authorProfile({...input,expectedAccountId:reader})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(make(reader,"admin").api.revealAuthorBankAccount({...reveal,expectedAccountId:reader})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(api.authorProfile({...input,expectedAccountId:other})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(api.revealAuthorBankAccount({...reveal,expectedAccountId:other})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(api.revealAuthorBankAccount({...reveal,confirmed:false} as any)).rejects.toMatchObject({code:"BAD_REQUEST"});
+    await expect(api.revealAuthorBankAccount({...reveal,purpose:"other"} as any)).rejects.toMatchObject({code:"BAD_REQUEST"});
+    await expect(api.revealAuthorBankAccount({...reveal,userId:reader})).rejects.toMatchObject({code:"NOT_FOUND"});
+    await expect(api.revealAuthorBankAccount({...reveal,expectedRevision:2})).rejects.toMatchObject({code:"CONFLICT"});
+    expect(await audit()).toHaveLength(0);
+    expect(await api.revealAuthorBankAccount(reveal)).toEqual({userId:author,revision:1,accountNumber:details.accountNumber});
+    const [log]=await audit();
+    expect(log).toMatchObject({actorAdminId:admin,targetUserId:author,action:"view_author_bank_account",reason:"Author payout account review"});
+    expect(JSON.parse(log.safeMetadata!)).toEqual({bankProfileRevision:1,purpose:"payout_review"});
+    expect(JSON.stringify(log)).not.toContain(details.accountNumber);
+    expect(JSON.stringify(log)).not.toContain(details.accountHolder);
+    await caller(author).save({...details,expectedRevision:1,accountNumber:"0000009876"});
+    expect((await api.authorProfile(input)).bank).toMatchObject({last4:"9876",revision:2});
+    await expect(api.revealAuthorBankAccount(reveal)).rejects.toMatchObject({code:"CONFLICT"});
+    const failure=vi.spyOn(dbQueries,"insertAdminUserAuditLog").mockRejectedValueOnce(new Error("synthetic audit failure"));
+    try{
+      await expect(api.revealAuthorBankAccount({...reveal,expectedRevision:2})).rejects.toThrow();
+    }finally{failure.mockRestore();}
+    expect(await audit()).toHaveLength(1);
+    vi.stubEnv("AUTHOR_BANK_PROFILE_ENCRYPTION_KEY",Buffer.alloc(32,20).toString("base64"));
+    await expect(api.revealAuthorBankAccount({...reveal,expectedRevision:2})).rejects.toMatchObject({code:"SERVICE_UNAVAILABLE"});
+    expect(await audit()).toHaveLength(1);
+    vi.stubEnv("AUTHOR_BANK_PROFILE_ENCRYPTION_KEY",Buffer.alloc(32,19).toString("base64"));
+    expect(await api.revealAuthorBankAccount({...reveal,expectedRevision:2})).toEqual({userId:author,revision:2,accountNumber:"0000009876"});
+    expect(await audit()).toHaveLength(2);
+    await db.update(users).set({role:"user"}).where(eq(users.id,admin));
+    await expect(api.revealAuthorBankAccount({...reveal,expectedRevision:2})).rejects.toMatchObject({code:"FORBIDDEN"});
+    expect(await audit()).toHaveLength(2);
+  });
+
   it("fails closed without encryption key and preserves existing data on wrong key or demotion",async()=>{
     const id=(await createTestUser({role:"author"})).id;
     vi.stubEnv("AUTHOR_BANK_PROFILE_ENCRYPTION_KEY","");

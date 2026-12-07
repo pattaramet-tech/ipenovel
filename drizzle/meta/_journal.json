@@ -540,6 +540,13 @@
       "when": 1795000005000,
       "tag": "0076_author_registration_details",
       "breakpoints": true
+    },
+    {
+      "idx": 77,
+      "version": "5",
+      "when": 1795000006000,
+      "tag": "0077_author_bank_access_audit",
+      "breakpoints": true
     }
   ]
 }
