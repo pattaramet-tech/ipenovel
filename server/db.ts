@@ -10467,7 +10467,7 @@ export async function insertAdminUserAuditLog(
   input: {
     actorAdminId: number;
     targetUserId: number;
-    action: "update_name" | "update_role" | "delete_user";
+    action: "update_name" | "update_role" | "delete_user" | "view_author_bank_account";
     reason: string;
     safeMetadata?: Record<string, unknown> | null;
   },

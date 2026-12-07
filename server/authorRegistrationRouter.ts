@@ -4,6 +4,8 @@ import { adminProcedure, mergeAwareAuthenticatedProcedure, router } from "./_cor
 import { authorApplicationSubmitSchema } from "../shared/authorRegistration";
 import { listRegistrations, manageRegistration, ownRegistration, submitRegistration, pendingRegistrationCount, registrationDetails, listAuthors } from "./services/authorRegistration";
 
+import { getAdminAuthorProfile, revealAdminAuthorBankAccount } from "./services/adminAuthorProfile";
+
 const binding=z.object({expectedAccountId:z.number().int().positive()}).strict();
 function bind(ctx:{user:{id:number},res:{setHeader?: (name:string,value:string)=>unknown}},expected:number) {
   if(ctx.user.id!==expected)throw new TRPCError({code:"FORBIDDEN",message:"บัญชีที่เข้าสู่ระบบมีการเปลี่ยนแปลง"});
@@ -18,6 +20,8 @@ export const authorRegistrationRouter = router({
   pendingCount:adminProcedure.input(binding).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return pendingRegistrationCount(ctx.user.id);}),
   authors:adminProcedure.input(binding.extend({beforeUserId:z.number().int().positive().optional()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return listAuthors(ctx.user.id,input.beforeUserId);}),
   details:adminProcedure.input(binding.extend({userId:z.number().int().positive(),revision:z.number().int().positive()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return registrationDetails(ctx.user.id,input.userId,input.revision);}),
+  authorProfile:adminProcedure.input(binding.extend({userId:z.number().int().positive()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return getAdminAuthorProfile(ctx.user.id,input.userId);}),
+  revealAuthorBankAccount:adminProcedure.input(binding.extend({userId:z.number().int().positive(),expectedRevision:z.number().int().positive().max(2147483647),confirmed:z.literal(true),purpose:z.literal("payout_review")})).mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return revealAdminAuthorBankAccount(ctx.user.id,input.userId,input.expectedRevision);}),
   manage: adminProcedure.input(binding.extend({
     userId: z.number().int().positive(), action: z.enum(["approve","reject"]),
     confirmText: z.string(), revision: z.number().int().positive(),

@@ -53,7 +53,7 @@ const trpcClient = trpc.createClient({
     // Weekly ranking has a separate read model and can have a cold cache.
     // Never delay the existing Home sections/auth batch on that computation.
     splitLink({
-      condition: op => op.path === "home.weeklyTopNovels",
+      condition: op => op.path === "home.weeklyTopNovels" || op.path === "authorRegistration.authorProfile" || op.path === "authorRegistration.revealAuthorBankAccount",
       true: httpLink({url:"/api/trpc",transformer:superjson,fetch(input,init){return globalThis.fetch(input,{...init,credentials:"include"});}}),
       false: httpBatchLink({url:"/api/trpc",transformer:superjson,fetch(input,init){return globalThis.fetch(input,{...init,credentials:"include"});}}),
     }),
