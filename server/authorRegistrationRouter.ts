@@ -6,6 +6,8 @@ import { listRegistrations, manageRegistration, ownRegistration, submitRegistrat
 
 import { getAdminAuthorProfile, revealAdminAuthorBankAccount } from "./services/adminAuthorProfile";
 
+import { getAdminAuthorRate,scheduleAuthorRate } from "./services/authorRevenueRates";
+
 const binding=z.object({expectedAccountId:z.number().int().positive()}).strict();
 function bind(ctx:{user:{id:number},res:{setHeader?: (name:string,value:string)=>unknown}},expected:number) {
   if(ctx.user.id!==expected)throw new TRPCError({code:"FORBIDDEN",message:"บัญชีที่เข้าสู่ระบบมีการเปลี่ยนแปลง"});
@@ -22,6 +24,8 @@ export const authorRegistrationRouter = router({
   details:adminProcedure.input(binding.extend({userId:z.number().int().positive(),revision:z.number().int().positive()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return registrationDetails(ctx.user.id,input.userId,input.revision);}),
   authorProfile:adminProcedure.input(binding.extend({userId:z.number().int().positive()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return getAdminAuthorProfile(ctx.user.id,input.userId);}),
   revealAuthorBankAccount:adminProcedure.input(binding.extend({userId:z.number().int().positive(),expectedRevision:z.number().int().positive().max(2147483647),confirmed:z.literal(true),purpose:z.literal("payout_review")})).mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return revealAdminAuthorBankAccount(ctx.user.id,input.userId,input.expectedRevision);}),
+  authorRate:adminProcedure.input(binding.extend({userId:z.number().int().positive()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return getAdminAuthorRate(ctx.user.id,input.userId);}),
+  scheduleRate:adminProcedure.input(binding.extend({userId:z.number().int().positive(),shareBps:z.number().int().min(0).max(10000),expectedRevision:z.number().int().min(0).max(2147483647),expectedEffectiveDate:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),confirmed:z.literal(true)})).mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return scheduleAuthorRate(ctx.user.id,input);}),
   manage: adminProcedure.input(binding.extend({
     userId: z.number().int().positive(), action: z.enum(["approve","reject"]),
     confirmText: z.string(), revision: z.number().int().positive(),

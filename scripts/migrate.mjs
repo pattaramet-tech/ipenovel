@@ -119,8 +119,10 @@ export const REQUIRED_TABLES = [
   "workspaceEditorialEpisodeStages",
   "authorRegistrations",
   "authorBankProfiles",
+  "authorRevenueRateChanges",
 ];
 export const REQUIRED_COLUMNS = [
+  ...["id","userId","actorAdminId","effectiveDate","shareBps","createdAt"].map(column => ({table:"authorRevenueRateChanges",column})),
   ...["userId","encryptedDetails","revision","updatedAt"].map(column => ({table:"authorBankProfiles",column})),
   ...["userId","googleIdentityId","revision","status","invitedByAdminId","invitedAt","submittedAt","decidedByAdminId","decidedAt","encryptedApplication"].map(column => ({table:"authorRegistrations",column})),
   { table: "coupons", column: "maxDiscountAmount" },
