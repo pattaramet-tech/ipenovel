@@ -1,4 +1,5 @@
 import * as db from "../db";
+import {recordOrderEarnings} from "./authorEarningsLedger";
 import { findDuplicatePayments, validateDuplicateException } from "../payments/duplicateException";
 import { payments, orders } from "../../drizzle/schema";
 import { eq } from "drizzle-orm";
@@ -430,6 +431,7 @@ async function approvePaymentInTx(paymentId: number, approvedBy: string, adminLa
   // Finalize order completion (points, purchases, coupon usage)
   if (order.userId) {
     await finalizeOrderCompletion(order.id, order.userId, tx);
+    await recordOrderEarnings(tx,order.id);
     // IPE-NOTIFICATIONS P3-B: emit the order_completed receipt inside THIS
     // transaction, only after finalizeOrderCompletion succeeded (the
     // receipt asserts "purchases_finalized"). The UNIQUE event key makes an

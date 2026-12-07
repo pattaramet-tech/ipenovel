@@ -24,10 +24,11 @@ async function authorize(tx:Transaction,actorAdminId:number,userId:number){
 }
 // The ledger in AUTHOR-06 must resolve the rate at the actual business date
 // and snapshot the returned changeId/shareBps, never recalculate a settled entry.
-export async function resolveAuthorRevenueRate(tx:Transaction,userId:number,at:Date){
-  const [row]=await tx.select().from(authorRevenueRateChanges)
+export async function resolveAuthorRevenueRate(tx:Transaction,userId:number,at:Date,currentRead=false){
+  const query=tx.select().from(authorRevenueRateChanges)
     .where(and(eq(authorRevenueRateChanges.userId,userId),lte(authorRevenueRateChanges.effectiveDate,authorRateDate(at))))
     .orderBy(desc(authorRevenueRateChanges.effectiveDate),desc(authorRevenueRateChanges.id)).limit(1);
+  const [row]=currentRead?await query.for("update"):await query;
   return row?{shareBps:row.shareBps,changeId:row.id,effectiveDate:row.effectiveDate}:{shareBps:DEFAULT_AUTHOR_SHARE_BPS,changeId:null,effectiveDate:null};
 }
 async function state(tx:Transaction,userId:number,now:Date){

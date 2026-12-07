@@ -76,11 +76,13 @@ describe("findMissingSchemaObjects - required object lists", () => {
       "authorRegistrations",
       "authorBankProfiles",
       "authorRevenueRateChanges",
+      "authorEarningsLedger",
     ]);
   });
 
   it("requires coupons.maxDiscountAmount/scope/ownerUserId and the daily check-in point-reward columns", () => {
     expect(REQUIRED_COLUMNS).toEqual([
+      ...["id","sourceType","sourceId","orderId","paymentId","walletTransactionId","novelId","episodeId","authorUserId","attribution","reviewReason","rateChangeId","shareBps","grossSatang","couponSatang","pointsSatang","netSatang","authorSatang","websiteSatang","periodStart","recognizedAt","createdAt","methodology"].map(column => ({table:"authorEarningsLedger",column})),
       ...["id","userId","actorAdminId","effectiveDate","shareBps","createdAt"].map(column => ({table:"authorRevenueRateChanges",column})),
       ...["userId","encryptedDetails","revision","updatedAt"].map(column => ({table:"authorBankProfiles",column})),
       ...["userId","googleIdentityId","revision","status","invitedByAdminId","invitedAt","submittedAt","decidedByAdminId","decidedAt","encryptedApplication"].map(column => ({table:"authorRegistrations",column})),
@@ -123,6 +125,8 @@ describe("findMissingSchemaObjects - required object lists", () => {
 
   it("requires coupons_ownerUserId_idx plus the dailyCheckins indexes and reward-grant idempotency guards", () => {
     expect(REQUIRED_INDEXES.map((i) => i.index)).toEqual([
+      "authorEarningsLedger_source_unique",
+      "authorEarningsLedger_author_period_idx",
       "coupons_ownerUserId_idx",
       "coupons_campaign_month_owner_uq",
       "coupons_campaign_plan_idx",

@@ -554,6 +554,13 @@
       "when": 1795000007000,
       "tag": "0078_author_revenue_rate_changes",
       "breakpoints": true
+    },
+    {
+      "idx": 79,
+      "version": "5",
+      "when": 1795000008000,
+      "tag": "0079_author_earnings_ledger",
+      "breakpoints": true
     }
   ]
 }

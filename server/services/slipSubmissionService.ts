@@ -15,6 +15,7 @@ import { sendOCRReviewNotification } from "./discordNotificationService";
 import { R2PrivateStorageError } from "./r2PrivateStorage";
 import { prepareSlipImageForOcr } from "./ocrImageInputService";
 import { recordOrderCompletionIfEnabled } from "../notifications/orderCompletionProducer";
+import {recordOrderEarnings} from "./authorEarningsLedger";
 import { readNotificationRuntimeFlags } from "../notifications/runtimeGate";
 
 const NOTIFICATION_RUNTIME_FLAGS = readNotificationRuntimeFlags(process.env);
@@ -278,6 +279,7 @@ export async function submitPaymentSlip(input: SlipSubmissionInput): Promise<Sli
       }, tx);
       // Finalize order: create purchase records, award loyalty points, record coupon usage
       await orderService.finalizeOrderCompletion(order.id, input.userId, tx);
+      await recordOrderEarnings(tx,order.id);
       // IPE-NOTIFICATIONS: emit order_completed inside THIS same transaction
       // after OCR auto-approval finalization succeeded. UNIQUE event key makes
       // any replay a dedupe no-op; gate OFF performs zero notification SQL.

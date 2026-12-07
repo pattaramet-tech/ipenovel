@@ -1,4 +1,5 @@
 import { eq, and, sql, gte } from "drizzle-orm";
+import {recordChapterEarnings} from "./authorEarningsLedger";
 import { assertAccountMergeClassifiedMutationAllowed, getDb } from "../db";
 import {
   adminGiftEntitlements,
@@ -469,8 +470,10 @@ export async function purchaseEpisodeWithWallet(userId: number, episodeId: numbe
       // IPE-NOTIFICATIONS P3-A: qualify the authoritative purchase id from
       // the INSERT result (positive safe integer). An unqualifiable id means
       // no notifiable receipt exists - fail closed for the notification only:
-      // the purchase still succeeds with episodePurchaseId undefined.
+      // AUTHOR-06 requires a qualified financial receipt; missing IDs now roll back.
       const episodePurchaseId = extractInsertId(purchaseResult) ?? 0;
+      if(!episodePurchaseId||!transactionId)throw Error("EARNINGS_CHAPTER_RECEIPT_MISSING");
+      await recordChapterEarnings(tx,episodePurchaseId);
 
       // Emit the episode_wallet_purchased receipt inside THIS transaction,
       // after debit + entitlement succeeded. Notification-internal identity

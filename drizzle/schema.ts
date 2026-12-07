@@ -109,6 +109,41 @@ export const authorRevenueRateChanges=mysqlTable("authorRevenueRateChanges",{
   revisionIdx:index("authorRevenueRateChanges_revision_idx").on(table.userId,table.id),
   actorIdx:index("authorRevenueRateChanges_actor_idx").on(table.actorAdminId),
 }));
+// Immutable prospective earnings evidence, independent of current novel ownership.
+export const authorEarningsLedger=mysqlTable("authorEarningsLedger",{
+  id:int("id").autoincrement().primaryKey(),
+  sourceType:mysqlEnum("sourceType",["order_item","wallet_chapter"]).notNull(),
+  sourceId:int("sourceId").notNull(),
+  orderId:int("orderId"),
+  paymentId:int("paymentId"),
+  walletTransactionId:int("walletTransactionId"),
+  novelId:int("novelId").notNull(),
+  episodeId:int("episodeId").notNull(),
+  authorUserId:int("authorUserId"),
+  attribution:mysqlEnum("attribution",["author","platform","unattributed","review"]).notNull(),
+  reviewReason:varchar("reviewReason",{length:80}),
+  rateChangeId:int("rateChangeId"),
+  shareBps:int("shareBps").notNull(),
+  grossSatang:decimal("grossSatang",{precision:14,scale:0}).notNull(),
+  couponSatang:decimal("couponSatang",{precision:14,scale:0}).notNull(),
+  pointsSatang:decimal("pointsSatang",{precision:14,scale:0}).notNull(),
+  netSatang:decimal("netSatang",{precision:14,scale:0}).notNull(),
+  authorSatang:decimal("authorSatang",{precision:14,scale:0}).notNull(),
+  websiteSatang:decimal("websiteSatang",{precision:14,scale:0}).notNull(),
+  periodStart:varchar("periodStart",{length:10}).notNull(),
+  recognizedAt:timestamp("recognizedAt").notNull(),
+  createdAt:timestamp("createdAt").defaultNow().notNull(),
+  methodology:varchar("methodology",{length:24}).notNull(),
+},table=>({
+  authorFk:foreignKey({name:"authorEarningsLedger_author_fk",columns:[table.authorUserId],foreignColumns:[users.id]}).onDelete("restrict"),
+  rateFk:foreignKey({name:"authorEarningsLedger_rate_fk",columns:[table.rateChangeId],foreignColumns:[authorRevenueRateChanges.id]}).onDelete("restrict"),
+  moneyCheck:check("authorEarningsLedger_money_check",sql`${table.grossSatang} >= 0 AND ${table.couponSatang} >= 0 AND ${table.pointsSatang} >= 0 AND ${table.netSatang} >= 0 AND ${table.authorSatang} >= 0 AND ${table.shareBps} BETWEEN 0 AND 10000 AND ${table.grossSatang} = ${table.couponSatang} + ${table.pointsSatang} + ${table.netSatang} AND ${table.netSatang} = ${table.authorSatang} + ${table.websiteSatang}`),
+  sourceUnique:uniqueIndex("authorEarningsLedger_source_unique").on(table.sourceType,table.sourceId),
+  authorPeriodIdx:index("authorEarningsLedger_author_period_idx").on(table.authorUserId,table.periodStart,table.id),
+  orderIdx:index("authorEarningsLedger_order_idx").on(table.orderId),
+  walletIdx:index("authorEarningsLedger_wallet_idx").on(table.walletTransactionId),
+}));
+
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
 

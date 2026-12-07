@@ -62,6 +62,7 @@ import { createOrderFromCart, finalizeOrderCompletion, quoteCartPricing } from "
 import { assertSlipCheckoutAvailable } from "./checkoutMaintenanceService";
 import { ApprovalService } from "./approvalService";
 import { recordOrderCompletionIfEnabled } from "../notifications/orderCompletionProducer";
+import {recordOrderEarnings} from "./authorEarningsLedger";
 import { readNotificationRuntimeFlags } from "../notifications/runtimeGate";
 
 const NOTIFICATION_RUNTIME_FLAGS = readNotificationRuntimeFlags(process.env);
@@ -1238,6 +1239,7 @@ export async function executePackageUpgrade(userId: number, input: ExecuteUpgrad
         await ApprovalService.approvePaymentWithSource(payment.id, "wallet", {}, tx);
       }
       await finalizeOrderCompletion(order.id, userId, tx);
+      await recordOrderEarnings(tx,order.id);
       // IPE-NOTIFICATIONS: emit order_completed inside THIS same guarded
       // transaction after wallet-paid package upgrade finalization succeeded
       // (slip-paid upgrades emit through approvePaymentInTx / slipSubmissionService).

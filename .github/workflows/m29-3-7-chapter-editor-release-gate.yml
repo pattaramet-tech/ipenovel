@@ -122,6 +122,8 @@ jobs:
           server/notifications/tickCli.test.ts
           server/notifications/sqlDeliveryStore.test.ts
           server/notifications/orderCompletionWiring.test.ts
+          server/services/authorEarningsDomain.test.ts
+          server/services/authorEarningsWiring.test.ts
 
       # IPE-RELEASE-R02: the notification delivery write point refuses
       # recipient insertion for guarded merge sources (active merge,
@@ -192,6 +194,7 @@ jobs:
           server/services/authorRegistration.integration.test.ts
           server/services/authorBankProfile.integration.test.ts
           server/services/authorRevenueRates.integration.test.ts
+          server/services/authorEarningsLedger.integration.test.ts
 
       - name: Package Split bounded inventory integration qualification
         run: >-
@@ -379,6 +382,8 @@ jobs:
           server/notifications/tickCli.test.ts
           server/notifications/sqlDeliveryStore.test.ts
           server/notifications/orderCompletionWiring.test.ts
+          server/services/authorEarningsDomain.test.ts
+          server/services/authorEarningsWiring.test.ts
 
       # IPE-RELEASE-R02: the notification delivery merge boundary (guarded
       # merge sources, completed merges without release, compensation donors
@@ -397,6 +402,7 @@ jobs:
           server/services/authorRegistration.integration.test.ts
           server/services/authorBankProfile.integration.test.ts
           server/services/authorRevenueRates.integration.test.ts
+          server/services/authorEarningsLedger.integration.test.ts
 
       - name: Package Split bounded inventory integration qualification (MariaDB)
         run: >-
