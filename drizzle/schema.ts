@@ -15,6 +15,7 @@ import {
   index,
   unique,
   foreignKey,
+  check,
 } from "drizzle-orm/mysql-core";
 import { sql } from "drizzle-orm";
 
@@ -92,6 +93,22 @@ export const authorBankProfiles = mysqlTable("authorBankProfiles", {
   userFk: foreignKey({name:"authorBankProfiles_user_fk",columns:[table.userId],foreignColumns:[users.id]}).onDelete("restrict"),
 }));
 
+// Append-only author rate agreements; the row is its own audit record.
+export const authorRevenueRateChanges=mysqlTable("authorRevenueRateChanges",{
+  id:int("id").autoincrement().primaryKey(),
+  userId:int("userId").notNull(),
+  actorAdminId:int("actorAdminId").notNull(),
+  effectiveDate:varchar("effectiveDate",{length:10}).notNull(),
+  shareBps:int("shareBps").notNull(),
+  createdAt:timestamp("createdAt").defaultNow().notNull(),
+},table=>({
+  userFk:foreignKey({name:"authorRevenueRateChanges_user_fk",columns:[table.userId],foreignColumns:[users.id]}).onDelete("restrict"),
+  actorFk:foreignKey({name:"authorRevenueRateChanges_actor_fk",columns:[table.actorAdminId],foreignColumns:[users.id]}).onDelete("restrict"),
+  shareCheck:check("authorRevenueRateChanges_share_check",sql`${table.shareBps} BETWEEN 0 AND 10000`),
+  effectiveIdx:index("authorRevenueRateChanges_effective_idx").on(table.userId,table.effectiveDate,table.id),
+  revisionIdx:index("authorRevenueRateChanges_revision_idx").on(table.userId,table.id),
+  actorIdx:index("authorRevenueRateChanges_actor_idx").on(table.actorAdminId),
+}));
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
 

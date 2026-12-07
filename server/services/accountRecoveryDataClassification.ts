@@ -70,6 +70,8 @@ export type AccountRecoveryColumnClassification = {
 };
 
 export const ACCOUNT_RECOVERY_USER_DATA_CLASSIFICATION: AccountRecoveryColumnClassification[] = [
+  { table:"authorRevenueRateChanges", column:"userId", category:"user_owned_hard_block", reason:"Preserve author-specific rate agreements; never transfer them." },
+  { table:"authorRevenueRateChanges", column:"actorAdminId", category:"deliberately_ignored", reason:"Administrator attribution, not the source account agreement." },
   { table:"authorBankProfiles", column:"userId", category:"user_owned_hard_block", reason:"Bank destination is account-bound; never transfer through recovery." },
   { table:"authorRegistrations", column:"userId", category:"user_owned_hard_block", reason:"An author application is bound to a specific account; never transfer its invitation or approval through recovery." },
   { table:"authorRegistrations", column:"invitedByAdminId", category:"deliberately_ignored", reason:"Administrator attribution, not the source account's application." },

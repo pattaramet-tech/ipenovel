@@ -547,6 +547,13 @@
       "when": 1795000006000,
       "tag": "0077_author_bank_access_audit",
       "breakpoints": true
+    },
+    {
+      "idx": 78,
+      "version": "5",
+      "when": 1795000007000,
+      "tag": "0078_author_revenue_rate_changes",
+      "breakpoints": true
     }
   ]
 }
