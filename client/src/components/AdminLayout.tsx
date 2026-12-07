@@ -16,6 +16,7 @@ import {
   isAuthorCatalogRoute,
 } from "@/config/adminNavItems";
 import { useDocumentHead } from "@/hooks/useDocumentHead";
+import { useAuthorRegistrationNotice } from "@/hooks/useAuthorRegistrationNotice";
 import {
   Sheet,
   SheetContent,
@@ -55,7 +56,8 @@ export default function AdminLayout({ children, compactTheme = false }: AdminLay
   const adminAccess = resolveAdminAccessState({ loading, user, authMeError });
   const accessState =
     user?.role === "author" && isAuthorCatalogRoute(location) ? "allowed" : adminAccess;
-  const visibleNavSections = user?.role === "author" ? authorCatalogNavSections() : adminNavSections;
+  const pendingApplications=useAuthorRegistrationNotice(accessState==="allowed"&&user?.role==="admin"?user.id:null);
+  const visibleNavSections = user?.role === "author" ? authorCatalogNavSections() : adminNavSections.map(section=>({...section,items:section.items.map(item=>item.href==="/admin/author-registrations"?{...item,badge:pendingApplications}:item)}));
 
   // Redirecting is a side effect, not something to trigger during render -
   // doing it here (not inline in the render body below) avoids a
@@ -194,7 +196,7 @@ export default function AdminLayout({ children, compactTheme = false }: AdminLay
                   >
                     <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
                     <span className="flex-1 text-left">{item.label}</span>
-                    {item.badge && (
+                    {!!item.badge && (
                       <span className="rounded-full bg-red-500 px-2 py-1 text-xs text-white">
                         {item.badge}
                       </span>

@@ -1,3 +1,4 @@
+import { createCipheriv } from "node:crypto";
 import { describe,it,expect,beforeEach,afterEach,vi } from "vitest";
 import { encryptAuthorBankDetails,decryptAuthorBankDetails } from "./authorBankProfileCipher";
 import { authorBankSaveSchema } from "../../shared/authorBankProfile";
@@ -17,6 +18,14 @@ describe("author bank profile crypto and input contract",()=>{
     const fields=a.split(".");
     fields[2]=Buffer.alloc(16,0).toString("base64url");
     expect(()=>decryptAuthorBankDetails(fields.join("."),1,1)).toThrow();
+  });
+  it("decrypts an envelope created using the exact AUTHOR-03 v1 format",()=>{
+    const iv=Buffer.alloc(12,31);
+    const cipher=createCipheriv("aes-256-gcm",Buffer.alloc(32,19),iv);
+    cipher.setAAD(Buffer.from("ipenovel:author-bank-profile:v1:1:1","utf8"));
+    const ciphertext=Buffer.concat([cipher.update(JSON.stringify(fixture),"utf8"),cipher.final()]);
+    const original=["v1",iv.toString("base64url"),cipher.getAuthTag().toString("base64url"),ciphertext.toString("base64url")].join(".");
+    expect(decryptAuthorBankDetails(original,1,1)).toEqual(fixture);
   });
   it("fails closed on missing, invalid or changed key",()=>{
     const ciphertext=encryptAuthorBankDetails(fixture,1,1);

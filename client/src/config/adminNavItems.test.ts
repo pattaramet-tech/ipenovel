@@ -15,6 +15,7 @@ const expectedRoutes = [
   "/admin/analytics",
   "/admin/author-analytics",
   "/admin/author-bank-profile",
+  "/admin/author-registrations",
   "/admin/users",
   "/admin/orders",
   "/admin/payments",

@@ -1,17 +1,27 @@
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
 import { adminProcedure, mergeAwareAuthenticatedProcedure, router } from "./_core/trpc";
-import { listRegistrations, manageRegistration, ownRegistration, submitRegistration } from "./services/authorRegistration";
+import { authorApplicationSubmitSchema } from "../shared/authorRegistration";
+import { listRegistrations, manageRegistration, ownRegistration, submitRegistration, pendingRegistrationCount, registrationDetails, listAuthors } from "./services/authorRegistration";
 
+const binding=z.object({expectedAccountId:z.number().int().positive()}).strict();
+function bind(ctx:{user:{id:number},res:{setHeader?: (name:string,value:string)=>unknown}},expected:number) {
+  if(ctx.user.id!==expected)throw new TRPCError({code:"FORBIDDEN",message:"บัญชีที่เข้าสู่ระบบมีการเปลี่ยนแปลง"});
+  ctx.res.setHeader?.("Cache-Control","private, no-store");
+}
 export const authorRegistrationRouter = router({
-  status: mergeAwareAuthenticatedProcedure.query(({ctx}) => ownRegistration(ctx.user.id)),
-  submit: mergeAwareAuthenticatedProcedure.input(z.object({revision:z.number().int().nonnegative()}).strict())
-    .mutation(({ctx,input}) => submitRegistration(ctx.user.id,input.revision)),
-  list: adminProcedure.input(z.object({beforeUserId: z.number().int().positive().optional()}))
-    .query(({input,ctx}) => listRegistrations(ctx.user.id,input.beforeUserId)),
-  manage: adminProcedure.input(z.object({
+  status: mergeAwareAuthenticatedProcedure.input(binding).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return ownRegistration(ctx.user.id);}),
+  submit: mergeAwareAuthenticatedProcedure.input(authorApplicationSubmitSchema)
+    .mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return submitRegistration(ctx.user.id,input.revision,input.application);}),
+  list: adminProcedure.input(binding.extend({beforeUserId: z.number().int().positive().optional(),status:z.enum(["invited","pending","approved","rejected"]).optional()}))
+    .query(({input,ctx})=>{bind(ctx,input.expectedAccountId);return listRegistrations(ctx.user.id,input.beforeUserId,input.status);}),
+  pendingCount:adminProcedure.input(binding).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return pendingRegistrationCount(ctx.user.id);}),
+  authors:adminProcedure.input(binding.extend({beforeUserId:z.number().int().positive().optional()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return listAuthors(ctx.user.id,input.beforeUserId);}),
+  details:adminProcedure.input(binding.extend({userId:z.number().int().positive(),revision:z.number().int().positive()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return registrationDetails(ctx.user.id,input.userId,input.revision);}),
+  manage: adminProcedure.input(binding.extend({
     userId: z.number().int().positive(), action: z.enum(["approve","reject"]),
     confirmText: z.string(), revision: z.number().int().positive(),
   }).refine(input => input.confirmText === `${input.action.toUpperCase()} ${input.userId}`, {
     message: "Confirmation text does not match",
-  })).mutation(({input,ctx}) => manageRegistration(ctx.user.id,input.userId,input.action,input.revision)),
+  })).mutation(({input,ctx})=>{bind(ctx,input.expectedAccountId);return manageRegistration(ctx.user.id,input.userId,input.action,input.revision);}),
 });

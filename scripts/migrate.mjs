@@ -122,7 +122,7 @@ export const REQUIRED_TABLES = [
 ];
 export const REQUIRED_COLUMNS = [
   ...["userId","encryptedDetails","revision","updatedAt"].map(column => ({table:"authorBankProfiles",column})),
-  ...["userId","googleIdentityId","revision","status","invitedByAdminId","invitedAt","submittedAt","decidedByAdminId","decidedAt"].map(column => ({table:"authorRegistrations",column})),
+  ...["userId","googleIdentityId","revision","status","invitedByAdminId","invitedAt","submittedAt","decidedByAdminId","decidedAt","encryptedApplication"].map(column => ({table:"authorRegistrations",column})),
   { table: "coupons", column: "maxDiscountAmount" },
   ...["startsAt","campaignMonth","campaignPlanHash","campaignReceipt","campaignCreatedByAdminId"].map(column => ({table:"coupons",column})),
   // Coupon ownership scope (migration 0032, fix/coupon-owner-enforcement).
