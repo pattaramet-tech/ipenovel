@@ -1,5 +1,6 @@
 import { eq, and, sql, gte } from "drizzle-orm";
 import {recordChapterEarnings} from "./authorEarningsLedger";
+import {retryEarningsDeadlock} from "./earningsDeadlockRetry";
 import { assertAccountMergeClassifiedMutationAllowed, getDb } from "../db";
 import {
   adminGiftEntitlements,
@@ -302,7 +303,7 @@ export async function purchaseEpisodeWithWallet(userId: number, episodeId: numbe
     }
 
     // ATOMIC TRANSACTION: All following operations must succeed together or all fail
-    return await db.transaction(async (tx) => {
+    return await retryEarningsDeadlock(()=>db.transaction(async (tx) => {
       // IPE-005: serialize wallet debit + ledger + episode entitlement as one
       // classified Source mutation before any of those writes can occur.
       await assertAccountMergeClassifiedMutationAllowed(userId, tx);
@@ -495,7 +496,7 @@ export async function purchaseEpisodeWithWallet(userId: number, episodeId: numbe
         episodePurchaseId: episodePurchaseId && episodePurchaseId > 0 ? episodePurchaseId : undefined,
         newBalance: balanceAfter,
       };
-    });
+    }));
   } catch (error) {
     console.error("[EpisodePurchase] Error purchasing episode:", error);
 

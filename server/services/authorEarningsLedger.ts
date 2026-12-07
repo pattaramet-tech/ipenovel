@@ -47,7 +47,11 @@ export async function recordOrderEarnings(tx:Transaction,orderId:number){
   const [order]=await tx.select().from(orders).where(eq(orders.id,orderId)).for("update");
   if(!order||order.status!=="approved"||order.paymentStatus!=="approved"||order.userId===null)throw Error("EARNINGS_ORDER_NOT_APPROVED");
   const items=await tx.select().from(orderItems).where(eq(orderItems.orderId,orderId)).orderBy(asc(orderItems.id)).for("update");
-  const existing=await tx.select({sourceId:authorEarningsLedger.sourceId}).from(authorEarningsLedger).where(eq(authorEarningsLedger.orderId,orderId)).for("update");
+  // The source row is already locked; avoid locking an absent ledger-key gap
+  // before inserting. Concurrent sources otherwise deadlock on insert intent.
+  // If a preexisting transaction snapshot misses a replay, the UNIQUE source
+  // constraint still rolls the entire attempted write back (never double pay).
+  const existing=await tx.select({sourceId:authorEarningsLedger.sourceId}).from(authorEarningsLedger).where(eq(authorEarningsLedger.orderId,orderId));
   if(existing.length){
     if(existing.length!==items.length||items.some(i=>!existing.some(e=>e.sourceId===i.id)))throw Error("EARNINGS_PARTIAL_ORDER");
     return;
@@ -77,7 +81,7 @@ export async function recordOrderEarnings(tx:Transaction,orderId:number){
 export async function recordChapterEarnings(tx:Transaction,purchaseId:number){
   const [purchase]=await tx.select().from(episodePurchases).where(eq(episodePurchases.id,purchaseId)).for("update");
   if(!purchase)throw Error("EARNINGS_CHAPTER_MISSING");
-  const existing=await tx.select({id:authorEarningsLedger.id}).from(authorEarningsLedger).where(and(eq(authorEarningsLedger.sourceType,"wallet_chapter"),eq(authorEarningsLedger.sourceId,purchaseId))).for("update");
+  const existing=await tx.select({id:authorEarningsLedger.id}).from(authorEarningsLedger).where(and(eq(authorEarningsLedger.sourceType,"wallet_chapter"),eq(authorEarningsLedger.sourceId,purchaseId)));
   if(existing.length)return;
   const price=satang(purchase.pricePaid);
   if(price<=0)throw Error("EARNINGS_CHAPTER_AMOUNT");
@@ -86,7 +90,7 @@ export async function recordChapterEarnings(tx:Transaction,purchaseId:number){
   const valid=debit&&debit.userId===purchase.userId&&debit.type==="debit"&&debit.referenceType==="episode_purchase"&&debit.referenceId===purchase.episodeId&&satang(debit.amount)===price;
   // The direct-debit producer creates a unique debit for each purchase.
   // If the same evidence has already been used, do not allocate again.
-  const reused=debit?await tx.select({id:authorEarningsLedger.id}).from(authorEarningsLedger).where(and(eq(authorEarningsLedger.sourceType,"wallet_chapter"),eq(authorEarningsLedger.walletTransactionId,debit.id))).for("update"):[];
+  const reused=debit?await tx.select({id:authorEarningsLedger.id}).from(authorEarningsLedger).where(and(eq(authorEarningsLedger.sourceType,"wallet_chapter"),eq(authorEarningsLedger.walletTransactionId,debit.id))):[];
   const priorOrder=await tx.select({id:purchases.id}).from(purchases).innerJoin(orders,eq(orders.id,purchases.orderId)).where(and(eq(purchases.userId,purchase.userId),eq(purchases.episodeId,purchase.episodeId),eq(orders.status,"approved"),eq(orders.paymentStatus,"approved"))).limit(1).for("update");
   const owners=await ownerSnapshots(tx,[purchase.novelId],at);
   const owner=!valid||reused.length?held("CHAPTER_DEBIT_UNVERIFIED"):priorOrder.length?held("DUPLICATE_ENTITLEMENT_SOURCE"):owners.get(purchase.novelId)??held("NOVEL_NOT_FOUND");

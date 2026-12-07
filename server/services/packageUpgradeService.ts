@@ -63,6 +63,7 @@ import { assertSlipCheckoutAvailable } from "./checkoutMaintenanceService";
 import { ApprovalService } from "./approvalService";
 import { recordOrderCompletionIfEnabled } from "../notifications/orderCompletionProducer";
 import {recordOrderEarnings} from "./authorEarningsLedger";
+import {retryEarningsDeadlock} from "./earningsDeadlockRetry";
 import { readNotificationRuntimeFlags } from "../notifications/runtimeGate";
 
 const NOTIFICATION_RUNTIME_FLAGS = readNotificationRuntimeFlags(process.env);
@@ -976,7 +977,8 @@ export async function executePackageUpgrade(userId: number, input: ExecuteUpgrad
   // on the same row would wait on this transaction's own FOR UPDATE lock).
   let retireAfterRollback: "QUOTE_EXPIRED" | "STALE_QUOTE" | null = null;
 
-  const transactionResult = await db.transaction(async (tx) => {
+  const transactionResult = await retryEarningsDeadlock(()=>db.transaction(async (tx) => {
+    retireAfterRollback=null;
     const [upgrade] = await tx
       .select()
       .from(packageUpgrades)
@@ -1272,7 +1274,7 @@ export async function executePackageUpgrade(userId: number, input: ExecuteUpgrad
       pointsDiscount: order.pointsDiscountAmount,
       amountPaid: finalPayable,
     };
-  }).catch(async (error) => {
+  })).catch(async (error) => {
     if (
       retireAfterRollback &&
       error instanceof PackageUpgradeError &&

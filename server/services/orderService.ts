@@ -1,5 +1,6 @@
 import * as db from "../db";
 import {recordOrderEarnings} from "./authorEarningsLedger";
+import {retryEarningsDeadlock} from "./earningsDeadlockRetry";
 import { findDuplicatePayments, validateDuplicateException } from "../payments/duplicateException";
 import { payments, orders } from "../../drizzle/schema";
 import { eq } from "drizzle-orm";
@@ -355,7 +356,7 @@ export async function approvePayment(paymentId: number, approvedBy: string, admi
   }
   const database = await db.getDb();
   if (!database) throw new Error("Database not available");
-  return database.transaction((newTx: any) => approvePaymentInTx(paymentId, approvedBy, adminLabel, newTx, duplicateException));
+  return retryEarningsDeadlock(()=>database.transaction((newTx: any) => approvePaymentInTx(paymentId, approvedBy, adminLabel, newTx, duplicateException)));
 }
 
 async function approvePaymentInTx(paymentId: number, approvedBy: string, adminLabel: string | undefined, tx: any, duplicateException?: { confirmed: boolean; reason: string; confirmationKey: string }): Promise<{ message: string }> {

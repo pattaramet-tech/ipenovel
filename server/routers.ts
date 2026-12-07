@@ -138,6 +138,7 @@ import {
 import { recordEpisodeCreationNotificationIfEnabled } from "./notifications/episodePublicationProducer";
 import { recordOrderCompletionIfEnabled } from "./notifications/orderCompletionProducer";
 import {recordOrderEarnings} from "./services/authorEarningsLedger";
+import {retryEarningsDeadlock} from "./services/earningsDeadlockRetry";
 import { readNotificationRuntimeFlags } from "./notifications/runtimeGate";
   // IPE-NOTIFICATIONS P1 provenance note: the catalog update/publish paths
   // deliberately do NOT call the novel publication producer - an absent
@@ -1358,7 +1359,7 @@ export const appRouter = router({
           const dbConnection = await db.getDb();
           if (!dbConnection) throw new Error("Database connection failed");
           
-          const order = await dbConnection.transaction(async (tx) => {
+          const order = await retryEarningsDeadlock(()=>dbConnection.transaction(async (tx) => {
             // IPE-005: serialize the full wallet/order/finalization mutation
             // before any classified Source write in this transaction.
             await db.assertAccountMergeClassifiedMutationAllowed(ctx.user.id, tx);
@@ -1428,7 +1429,7 @@ export const appRouter = router({
             });
 
             return newOrder;
-          });
+          }));
 
           return { order, success: true };
         } catch (error: any) {

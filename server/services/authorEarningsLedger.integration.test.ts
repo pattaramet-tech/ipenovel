@@ -137,6 +137,33 @@ describe("prospective earnings ledger on actual transaction paths",()=>{
     const review=await caller(admin,"admin").authorRegistration.earningsReview({expectedAccountId:admin,periodStart:earningsPeriod(new Date())});
     expect(review.rows).toEqual(expect.arrayContaining([expect.objectContaining({orderId:order.id,reviewReason:"DUPLICATE_ENTITLEMENT_SOURCE"})]));
   });
+  it("concurrent reciprocal author purchases and independent buyers reconcile once",async()=>{
+    const a=await world(),b=await world();
+    const conn=a.conn;
+    for(const buyer of [a.author,b.author,a.buyer,b.buyer]){
+      await db.getOrCreateWalletAccount(buyer);
+      await conn.update(walletAccounts).set({balance:"300.00"}).where(eq(walletAccounts.userId,buyer));
+    }
+    const start=performance.now();
+    const results=await Promise.all([
+      purchaseEpisodeWithWallet(a.author,b.episode),
+      purchaseEpisodeWithWallet(b.author,a.episode),
+      purchaseEpisodeWithWallet(a.buyer,a.episode),
+      purchaseEpisodeWithWallet(b.buyer,b.episode),
+    ]);
+    const elapsed=Math.round(performance.now()-start);
+    console.log("AUTHOR06_CONCURRENT_MS="+elapsed);
+    expect(results.map(r=>r.success)).toEqual([true,true,true,true]);
+    for(const w of [a,b]){
+      const rows=await conn.select().from(authorEarningsLedger).where(eq(authorEarningsLedger.novelId,w.novel));
+      expect(rows).toHaveLength(2);
+      expect(rows.every(r=>r.authorUserId===w.author&&r.authorSatang==="5000")).toBe(true);
+    }
+    for(const buyer of [a.author,b.author,a.buyer,b.buyer]){
+      const [wallet]=await conn.select().from(walletAccounts).where(eq(walletAccounts.userId,buyer));
+      expect(wallet.balance).toBe("200.00");
+    }
+  });
   it("missing owner is not assigned retroactively after later ownership change",async()=>{
     const {conn,author,buyer,admin,novel,episode}=await world();
     await conn.update(novels).set({authorUserId:null}).where(eq(novels.id,novel));
