@@ -561,6 +561,13 @@
       "when": 1795000008000,
       "tag": "0079_author_earnings_ledger",
       "breakpoints": true
+    },
+    {
+      "idx": 80,
+      "version": "5",
+      "when": 1795000009000,
+      "tag": "0080_author_settlements",
+      "breakpoints": true
     }
   ]
 }

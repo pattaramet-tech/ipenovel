@@ -123,6 +123,7 @@ jobs:
           server/notifications/sqlDeliveryStore.test.ts
           server/notifications/orderCompletionWiring.test.ts
           server/services/authorEarningsDomain.test.ts
+          server/services/authorSettlementDomain.test.ts
           server/services/authorEarningsWiring.test.ts
           server/services/earningsDeadlockRetry.test.ts
 
@@ -196,6 +197,7 @@ jobs:
           server/services/authorBankProfile.integration.test.ts
           server/services/authorRevenueRates.integration.test.ts
           server/services/authorEarningsLedger.integration.test.ts
+          server/services/authorSettlements.integration.test.ts
           server/services/authorEarningsOcr.integration.test.ts
 
       - name: Package Split bounded inventory integration qualification
@@ -385,6 +387,7 @@ jobs:
           server/notifications/sqlDeliveryStore.test.ts
           server/notifications/orderCompletionWiring.test.ts
           server/services/authorEarningsDomain.test.ts
+          server/services/authorSettlementDomain.test.ts
           server/services/authorEarningsWiring.test.ts
           server/services/earningsDeadlockRetry.test.ts
 
@@ -406,6 +409,7 @@ jobs:
           server/services/authorBankProfile.integration.test.ts
           server/services/authorRevenueRates.integration.test.ts
           server/services/authorEarningsLedger.integration.test.ts
+          server/services/authorSettlements.integration.test.ts
           server/services/authorEarningsOcr.integration.test.ts
 
       - name: Package Split bounded inventory integration qualification (MariaDB)

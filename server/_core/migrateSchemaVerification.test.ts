@@ -77,11 +77,17 @@ describe("findMissingSchemaObjects - required object lists", () => {
       "authorBankProfiles",
       "authorRevenueRateChanges",
       "authorEarningsLedger",
+      "authorEarningsReversals",
+      "authorSettlements",
+      "authorSettlementEntries",
     ]);
   });
 
   it("requires coupons.maxDiscountAmount/scope/ownerUserId and the daily check-in point-reward columns", () => {
     expect(REQUIRED_COLUMNS).toEqual([
+      ...["ledgerId","refundTransactionId","actorAdminId","periodStart","recognizedAt","refundSatang","authorSatang","websiteSatang","createdAt"].map(column => ({table:"authorEarningsReversals",column})),
+      ...["id","authorUserId","actorAdminId","periodStart","periodEnd","coverage","digest","firstCapturedAt","saleCount","reversalCount","lateCount","unresolvedAttributionCount","grossSatang","couponSatang","pointsSatang","netSatang","authorSatang","websiteSatang","refundSatang","reversedAuthorSatang","reversedWebsiteSatang","settledAuthorSatang","closedAt"].map(column => ({table:"authorSettlements",column})),
+      ...["id","settlementId","ledgerId","reversalLedgerId"].map(column => ({table:"authorSettlementEntries",column})),
       ...["id","sourceType","sourceId","orderId","paymentId","walletTransactionId","novelId","episodeId","authorUserId","attribution","reviewReason","rateChangeId","shareBps","grossSatang","couponSatang","pointsSatang","netSatang","authorSatang","websiteSatang","periodStart","recognizedAt","createdAt","methodology"].map(column => ({table:"authorEarningsLedger",column})),
       ...["id","userId","actorAdminId","effectiveDate","shareBps","createdAt"].map(column => ({table:"authorRevenueRateChanges",column})),
       ...["userId","encryptedDetails","revision","updatedAt"].map(column => ({table:"authorBankProfiles",column})),
@@ -125,6 +131,12 @@ describe("findMissingSchemaObjects - required object lists", () => {
 
   it("requires coupons_ownerUserId_idx plus the dailyCheckins indexes and reward-grant idempotency guards", () => {
     expect(REQUIRED_INDEXES.map((i) => i.index)).toEqual([
+      "authorEarningsReversals_refund_idx",
+      "authorEarningsReversals_period_idx",
+      "authorSettlements_author_period_unique",
+      "authorSettlementEntries_ledger_unique",
+      "authorSettlementEntries_reversal_unique",
+      "authorSettlementEntries_settlement_idx",
       "authorEarningsLedger_source_unique",
       "authorEarningsLedger_author_period_idx",
       "coupons_ownerUserId_idx",

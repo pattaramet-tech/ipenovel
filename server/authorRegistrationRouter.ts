@@ -9,6 +9,10 @@ import { getAdminAuthorProfile, revealAdminAuthorBankAccount } from "./services/
 import { getAdminAuthorRate,scheduleAuthorRate } from "./services/authorRevenueRates";
 import {readAdminAuthorEarnings,readAdminEarningsReview} from "./services/authorEarningsLedger";
 
+import {previewAuthorSettlement,closeAuthorSettlement,listAuthorSettlements,previewAuthorRefund,importAuthorRefund,readSettlementEntries} from "./services/authorSettlements";
+const settlementPeriod=z.string().regex(/^\d{4}-(?:0[1-9]|1[0-2])-(?:01|16)$/);
+const receiptDigest=z.string().regex(/^[a-f0-9]{64}$/);
+
 const binding=z.object({expectedAccountId:z.number().int().positive()}).strict();
 function bind(ctx:{user:{id:number},res:{setHeader?: (name:string,value:string)=>unknown}},expected:number) {
   if(ctx.user.id!==expected)throw new TRPCError({code:"FORBIDDEN",message:"บัญชีที่เข้าสู่ระบบมีการเปลี่ยนแปลง"});
@@ -29,6 +33,12 @@ export const authorRegistrationRouter = router({
   scheduleRate:adminProcedure.input(binding.extend({userId:z.number().int().positive(),shareBps:z.number().int().min(0).max(10000),expectedRevision:z.number().int().min(0).max(2147483647),expectedEffectiveDate:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),confirmed:z.literal(true)})).mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return scheduleAuthorRate(ctx.user.id,input);}),
   earningsLedger:adminProcedure.input(binding.extend({userId:z.number().int().positive(),periodStart:z.string().regex(/^\d{4}-(?:0[1-9]|1[0-2])-(?:01|16)$/),beforeId:z.number().int().positive().optional()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return readAdminAuthorEarnings(ctx.user.id,input);}),
   earningsReview:adminProcedure.input(binding.extend({periodStart:z.string().regex(/^\d{4}-(?:0[1-9]|1[0-2])-(?:01|16)$/),beforeId:z.number().int().positive().optional()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return readAdminEarningsReview(ctx.user.id,input);}),
+  settlementPreview:adminProcedure.input(binding.extend({userId:z.number().int().positive(),periodStart:settlementPeriod})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return previewAuthorSettlement(ctx.user.id,input.userId,input.periodStart);}),
+  settlementClose:adminProcedure.input(binding.extend({userId:z.number().int().positive(),periodStart:settlementPeriod,expectedDigest:receiptDigest,confirmed:z.literal(true),acknowledgeProspective:z.literal(true),acknowledgeUnattributed:z.literal(true)})).mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return closeAuthorSettlement(ctx.user.id,input);}),
+  settlementHistory:adminProcedure.input(binding.extend({userId:z.number().int().positive(),beforeId:z.number().int().positive().optional()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return listAuthorSettlements(ctx.user.id,input.userId,input.beforeId);}),
+  settlementDetails:adminProcedure.input(binding.extend({userId:z.number().int().positive(),settlementId:z.number().int().positive(),beforeId:z.number().int().positive().optional()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return readSettlementEntries(ctx.user.id,input);}),
+  refundPreview:adminProcedure.input(binding.extend({refundTransactionId:z.number().int().positive()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return previewAuthorRefund(ctx.user.id,input.refundTransactionId);}),
+  refundImport:adminProcedure.input(binding.extend({refundTransactionId:z.number().int().positive(),expectedDigest:receiptDigest,confirmed:z.literal(true)})).mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return importAuthorRefund(ctx.user.id,input);}),
   manage: adminProcedure.input(binding.extend({
     userId: z.number().int().positive(), action: z.enum(["approve","reject"]),
     confirmText: z.string(), revision: z.number().int().positive(),

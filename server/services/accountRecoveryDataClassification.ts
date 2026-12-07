@@ -70,6 +70,9 @@ export type AccountRecoveryColumnClassification = {
 };
 
 export const ACCOUNT_RECOVERY_USER_DATA_CLASSIFICATION: AccountRecoveryColumnClassification[] = [
+  { table:"authorSettlements", column:"authorUserId", category:"user_owned_hard_block", reason:"Immutable settlement ownership cannot be transferred." },
+  { table:"authorSettlements", column:"actorAdminId", category:"deliberately_ignored", reason:"Historical administrator attribution." },
+  { table:"authorEarningsReversals", column:"actorAdminId", category:"deliberately_ignored", reason:"Historical administrator attribution; original ledger owns reversal." },
   { table:"authorEarningsLedger", column:"authorUserId", category:"user_owned_hard_block", reason:"Immutable earnings attribution must not be transferred through recovery." },
   { table:"authorRevenueRateChanges", column:"userId", category:"user_owned_hard_block", reason:"Preserve author-specific rate agreements; never transfer them." },
   { table:"authorRevenueRateChanges", column:"actorAdminId", category:"deliberately_ignored", reason:"Administrator attribution, not the source account agreement." },

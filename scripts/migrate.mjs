@@ -121,8 +121,14 @@ export const REQUIRED_TABLES = [
   "authorBankProfiles",
   "authorRevenueRateChanges",
   "authorEarningsLedger",
+  "authorEarningsReversals",
+  "authorSettlements",
+  "authorSettlementEntries",
 ];
 export const REQUIRED_COLUMNS = [
+  ...["ledgerId","refundTransactionId","actorAdminId","periodStart","recognizedAt","refundSatang","authorSatang","websiteSatang","createdAt"].map(column => ({table:"authorEarningsReversals",column})),
+  ...["id","authorUserId","actorAdminId","periodStart","periodEnd","coverage","digest","firstCapturedAt","saleCount","reversalCount","lateCount","unresolvedAttributionCount","grossSatang","couponSatang","pointsSatang","netSatang","authorSatang","websiteSatang","refundSatang","reversedAuthorSatang","reversedWebsiteSatang","settledAuthorSatang","closedAt"].map(column => ({table:"authorSettlements",column})),
+  ...["id","settlementId","ledgerId","reversalLedgerId"].map(column => ({table:"authorSettlementEntries",column})),
   ...["id","sourceType","sourceId","orderId","paymentId","walletTransactionId","novelId","episodeId","authorUserId","attribution","reviewReason","rateChangeId","shareBps","grossSatang","couponSatang","pointsSatang","netSatang","authorSatang","websiteSatang","periodStart","recognizedAt","createdAt","methodology"].map(column => ({table:"authorEarningsLedger",column})),
   ...["id","userId","actorAdminId","effectiveDate","shareBps","createdAt"].map(column => ({table:"authorRevenueRateChanges",column})),
   ...["userId","encryptedDetails","revision","updatedAt"].map(column => ({table:"authorBankProfiles",column})),
@@ -172,6 +178,12 @@ export const REQUIRED_NULLABLE_COLUMNS = [
 ];
 
 export const REQUIRED_INDEXES = [
+  { table: "authorEarningsReversals", index: "authorEarningsReversals_refund_idx" },
+  { table: "authorEarningsReversals", index: "authorEarningsReversals_period_idx" },
+  { table: "authorSettlements", index: "authorSettlements_author_period_unique" },
+  { table: "authorSettlementEntries", index: "authorSettlementEntries_ledger_unique" },
+  { table: "authorSettlementEntries", index: "authorSettlementEntries_reversal_unique" },
+  { table: "authorSettlementEntries", index: "authorSettlementEntries_settlement_idx" },
   { table: "authorEarningsLedger", index: "authorEarningsLedger_source_unique" },
   { table: "authorEarningsLedger", index: "authorEarningsLedger_author_period_idx" },
   { table: "coupons", index: "coupons_ownerUserId_idx" },
