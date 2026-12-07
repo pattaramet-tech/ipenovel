@@ -27,12 +27,14 @@ describe("full author application",()=>{
   it("requires a complete application and consent; binds the current account and revision",async()=>{
     render(createElement(AuthorRegisterPage));
     expect(button().disabled).toBe(true);
-    const email=screen.getByLabelText("อีเมล Google ที่เชื่อมบัญชี") as HTMLInputElement;
-    expect(email.readOnly).toBe(true);expect(email.value).toBe("linked@example.test");
+    expect(screen.queryByLabelText("อีเมล Google ที่เชื่อมบัญชี")).toBeNull();
+    expect(screen.queryByDisplayValue("linked@example.test")).toBeNull();
+    expect(screen.getByText("ใช้บัญชี Google ที่เชื่อมไว้แล้ว ไม่ต้องกรอกอีเมลซ้ำ")).toBeTruthy();
     fill();expect(button().disabled).toBe(true);
     fireEvent.click(screen.getByRole("checkbox"));expect(button().disabled).toBe(false);
     fireEvent.click(button());
     await waitFor(()=>expect(state.mutate).toHaveBeenCalledWith(expect.objectContaining({expectedAccountId:11,revision:0,application:expect.objectContaining({consent:true,bank:expect.objectContaining({accountNumber:"0012345678"})})})));
+    expect(state.mutate.mock.calls[0][0]).not.toHaveProperty("application.email");
     await waitFor(()=>expect((screen.getByLabelText("เลขบัญชี (8–16 หลัก)") as HTMLInputElement).value).toBe(""));
   });
   it("retains the legacy request path and clears a draft on account/revision change",()=>{

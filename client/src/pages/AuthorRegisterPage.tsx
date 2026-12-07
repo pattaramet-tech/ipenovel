@@ -9,7 +9,7 @@ import { toast } from "sonner";
 import { useDocumentHead } from "@/hooks/useDocumentHead";
 import { authorApplicationSchema, APPLICATION_NOTICE_VERSION } from "@shared/authorRegistration";
 
-function ApplicationForm({accountId,revision,email,onSaved,busy}:{accountId:number;revision:number;email:string;onSaved:()=>Promise<unknown>;busy:boolean}) {
+function ApplicationForm({accountId,revision,onSaved,busy}:{accountId:number;revision:number;onSaved:()=>Promise<unknown>;busy:boolean}) {
   const [fields,setFields]=useState({legalName:"",penName:"",phone:"",bankName:"",accountHolder:"",accountNumber:""});
   const [consent,setConsent]=useState(false);
   const [saving,setSaving]=useState(false);
@@ -39,7 +39,7 @@ function ApplicationForm({accountId,revision,email,onSaved,busy}:{accountId:numb
       <h2 className="font-semibold">ข้อมูลส่วนตัว</h2>
       {input("legalName","ชื่อ–นามสกุลจริง",160)}
       {input("penName","นามปากกา",120)}
-      <label className="block space-y-1"><span>อีเมล Google ที่เชื่อมบัญชี</span><Input readOnly value={email}/></label>
+      <p className="text-xs text-muted-foreground">ใช้บัญชี Google ที่เชื่อมไว้แล้ว ไม่ต้องกรอกอีเมลซ้ำ</p>
       {input("phone","เบอร์โทรศัพท์ (9–10 หลัก)",10,"tel")}
     </section>
     <section className="space-y-3 border-t pt-4">
@@ -67,7 +67,7 @@ export default function AuthorRegisterPage() {
     !data?<p>กำลังตรวจสอบสถานะ...</p>:
     canApply&&"email" in data&&data.email&&typeof data.revision==="number"?<>
       <p className="text-sm">{data.status==="needs_details"?"คำขอเดิมของคุณยังอยู่ กรุณากรอกข้อมูลให้ครบเพื่อให้ผู้ดูแลพิจารณา":data.status==="rejected"?"คำขอก่อนหน้าไม่ได้รับอนุมัติ สามารถส่งใบสมัครใหม่ได้":"กรอกข้อมูลให้ครบ ผู้ดูแลจะตรวจสอบก่อนเปิดสิทธิ์นักเขียน"}</p>
-      <ApplicationForm key={user.id+":"+data.revision} accountId={user.id} revision={data.revision} email={data.email} busy={status.isFetching} onSaved={()=>status.refetch()}/>
+      <ApplicationForm key={user.id+":"+data.revision} accountId={user.id} revision={data.revision} busy={status.isFetching} onSaved={()=>status.refetch()}/>
     </>:data.status==="pending"?<><p>ส่งใบสมัครแล้ว รอผู้ดูแลอนุมัติ</p><Button variant="outline" onClick={async()=>{await refresh();await status.refetch();}}>ตรวจสอบสถานะล่าสุด</Button></>:
     data.status==="approved"?<><p>คำขอได้รับอนุมัติแล้ว</p><Button onClick={()=>refresh()}>ตรวจสอบสิทธิ์</Button></>:
     data.status==="google_required"?<><p>กรุณาเชื่อมบัญชี Google ก่อนสมัครนักเขียน</p><Button asChild><Link href="/account/upgrade-login">เชื่อมบัญชี Google</Link></Button></>:
