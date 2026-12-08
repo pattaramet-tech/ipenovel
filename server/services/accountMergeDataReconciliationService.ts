@@ -72,6 +72,7 @@ export const IPE007_UNSUPPORTED_DIRECT_TABLES = [
   "authorBankProfiles",
   "authorRevenueRateChanges",
   "authorEarningsLedger",
+  "authorPayoutReviews",
   "authorSettlements",
   // IPE-PLUGIN-001B - plugin OAuth grants are explicit consent decisions by a
   // specific human account; re-parenting them onto a merge target would

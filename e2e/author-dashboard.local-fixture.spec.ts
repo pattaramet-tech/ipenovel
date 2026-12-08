@@ -24,6 +24,7 @@ async function mock(page:Page,role:"author"|"user",requests:{name:string;input:a
       if(name==="authorDashboard.overview")value={accountId:11,periodStart:input.periodStart??"2026-12-01",periodEnd:"2026-12-16",currentPeriod:"2026-12-01",firstCapturedPeriod:"2026-11-16",coverage:"prospective_only",payoutReady:false,totals:money,bySource:[{sourceType:"wallet_chapter",...money,recognizedAuthorSatang:"0",saleCount:1},{sourceType:"order_item",...money,recognizedAuthorSatang:"3000",saleCount:1}],closed:null,closedTotalSatang:"-100",rate:{current:{shareBps:5000},next:{shareBps:6500,effectiveDate:"2026-12-16"}}};
       if(name==="authorDashboard.novels")value={accountId:11,periodStart:input.periodStart,rows:[{...money,id:7,title:input.novelId?"แพ็กทดสอบ":"นิยายทดสอบชื่อยาวมากสำหรับตรวจหน้าจอมือถือและการตัดบรรทัด",sourceType:input.novelId?"order_item":null}],nextCursor:null};
       if(name==="authorDashboard.settlements")value={accountId:11,rows:[{id:1,periodStart:"2026-11-16",periodEnd:"2026-12-01",settledAuthorSatang:"-100",saleCount:0,reversalCount:1,lateCount:1}],nextCursor:null,payoutReady:false};
+      if(name==="authorPayout.mine")value={accountId:11,rows:[],nextCursor:null,transferSupported:false};
       if(name==="authorBankProfile.get")value={configured:true,bankName:"Test Bank",last4:"5678",revision:1};
       return {result:{data:{json:value}}};
     });

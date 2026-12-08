@@ -124,8 +124,14 @@ export const REQUIRED_TABLES = [
   "authorEarningsReversals",
   "authorSettlements",
   "authorSettlementEntries",
+  "authorPayoutReviews",
+  "authorPayoutEvents",
+  "authorPayoutClaims",
 ];
 export const REQUIRED_COLUMNS = [
+  ...["id","authorUserId","actorAdminId","amountSatang","bankRevision","settlementIds","digest","createdAt"].map(column => ({table:"authorPayoutReviews",column})),
+  ...["reviewId","stage","kind","actorAdminId","externalReference","paidAt","createdAt"].map(column => ({table:"authorPayoutEvents",column})),
+  ...["settlementId","reviewId"].map(column => ({table:"authorPayoutClaims",column})),
   ...["ledgerId","refundTransactionId","actorAdminId","periodStart","recognizedAt","refundSatang","authorSatang","websiteSatang","createdAt"].map(column => ({table:"authorEarningsReversals",column})),
   ...["id","authorUserId","actorAdminId","periodStart","periodEnd","coverage","digest","firstCapturedAt","saleCount","reversalCount","lateCount","unresolvedAttributionCount","grossSatang","couponSatang","pointsSatang","netSatang","authorSatang","websiteSatang","refundSatang","reversedAuthorSatang","reversedWebsiteSatang","settledAuthorSatang","closedAt"].map(column => ({table:"authorSettlements",column})),
   ...["id","settlementId","ledgerId","reversalLedgerId"].map(column => ({table:"authorSettlementEntries",column})),
@@ -178,6 +184,11 @@ export const REQUIRED_NULLABLE_COLUMNS = [
 ];
 
 export const REQUIRED_INDEXES = [
+  { table: "authorPayoutReviews", index: "authorPayoutReviews_author_idx" },
+  { table: "authorPayoutEvents", index: "authorPayoutEvents_reference_unique" },
+  { table: "authorPayoutClaims", index: "authorPayoutClaims_review_idx" },
+  { table: "authorPayoutEvents", index: "PRIMARY" },
+  { table: "authorPayoutClaims", index: "PRIMARY" },
   { table: "authorEarningsReversals", index: "authorEarningsReversals_refund_idx" },
   { table: "authorEarningsReversals", index: "authorEarningsReversals_period_idx" },
   { table: "authorSettlements", index: "authorSettlements_author_period_unique" },

@@ -11,6 +11,7 @@ vi.mock("@/lib/trpc",()=>({trpc:{
     novels:{useQuery:(input:any)=>{state.novels(input);return {isFetching:false,isError:false,data:{accountId:state.responseId,periodStart:input.periodStart,rows:[{id:1,title:input.novelId?"แพ็กแรก":"นิยายทดสอบ",sourceType:input.novelId?"order_item":null,saleCount:2,reversalCount:1,grossSatang:"16000",reversedAuthorSatang:"5000",recognizedAuthorSatang:"3000"}],nextCursor:input.afterId?null:1}}}},
     settlements:{useQuery:(input:any)=>{state.history(input);return {isFetching:false,isError:false,data:{accountId:state.responseId,rows:[{id:1,periodStart:"2026-11-16",periodEnd:"2026-12-01",settledAuthorSatang:"-100",saleCount:0,reversalCount:1,lateCount:1}],nextCursor:null}}}}
   },
+  authorPayout:{mine:{useQuery:()=>({data:{accountId:state.responseId,rows:[],nextCursor:null},isError:false,isFetching:false})}},
   authorBankProfile:{get:{useQuery:(input:any)=>{state.bank(input);return {isFetching:state.fetching,isError:false,data:state.bankConfigured?{configured:true,bankName:"Test Bank",last4:"5678"}:{configured:false}}}}}
 }}));
 import AuthorDashboardPage,{formatAuthorMoney} from "./AuthorDashboardPage";

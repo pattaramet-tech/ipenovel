@@ -15,6 +15,7 @@ import {
   index,
   unique,
   foreignKey,
+  primaryKey,
   check,
 } from "drizzle-orm/mysql-core";
 import { sql } from "drizzle-orm";
@@ -4169,3 +4170,43 @@ export const packageUpgradeCreditItems = mysqlTable(
 
 export type PackageUpgradeCreditItem = typeof packageUpgradeCreditItems.$inferSelect;
 export type InsertPackageUpgradeCreditItem = typeof packageUpgradeCreditItems.$inferInsert;
+
+// AUTHOR-09: application-level append-only reviews, decisions and unique paid claims.
+export const authorPayoutReviews=mysqlTable("authorPayoutReviews",{
+  id:int("id").autoincrement().primaryKey(),
+  authorUserId:int("authorUserId").notNull(),
+  actorAdminId:int("actorAdminId").notNull(),
+  amountSatang:decimal("amountSatang",{precision:22,scale:0}).notNull(),
+  bankRevision:int("bankRevision").notNull(),
+  settlementIds:text("settlementIds").notNull(),
+  digest:varchar("digest",{length:64}).notNull(),
+  createdAt:timestamp("createdAt").defaultNow().notNull(),
+},table=>({
+  authorFk:foreignKey({name:"authorPayoutReviews_author_fk",columns:[table.authorUserId],foreignColumns:[users.id]}).onDelete("restrict"),
+  actorFk:foreignKey({name:"authorPayoutReviews_actor_fk",columns:[table.actorAdminId],foreignColumns:[users.id]}).onDelete("restrict"),
+  authorIdx:index("authorPayoutReviews_author_idx").on(table.authorUserId,table.id),
+  valid:check("authorPayoutReviews_check",sql`${table.amountSatang}>0 AND ${table.bankRevision}>0`),
+}));
+export const authorPayoutEvents=mysqlTable("authorPayoutEvents",{
+  reviewId:int("reviewId").notNull(),
+  stage:mysqlEnum("stage",["approval","terminal"]).notNull(),
+  kind:mysqlEnum("kind",["approved","recorded","cancelled"]).notNull(),
+  actorAdminId:int("actorAdminId").notNull(),
+  externalReference:varchar("externalReference",{length:100}),
+  paidAt:timestamp("paidAt"),
+  createdAt:timestamp("createdAt").defaultNow().notNull(),
+},table=>({
+  pk:primaryKey({columns:[table.reviewId,table.stage]}),
+  reviewFk:foreignKey({name:"authorPayoutEvents_review_fk",columns:[table.reviewId],foreignColumns:[authorPayoutReviews.id]}).onDelete("restrict"),
+  actorFk:foreignKey({name:"authorPayoutEvents_actor_fk",columns:[table.actorAdminId],foreignColumns:[users.id]}).onDelete("restrict"),
+  referenceUnique:uniqueIndex("authorPayoutEvents_reference_unique").on(table.externalReference),
+  valid:check("authorPayoutEvents_check",sql`(${table.stage}='approval' AND ${table.kind}='approved' AND ${table.externalReference} IS NULL AND ${table.paidAt} IS NULL) OR (${table.stage}='terminal' AND ${table.kind}='cancelled' AND ${table.externalReference} IS NULL AND ${table.paidAt} IS NULL) OR (${table.stage}='terminal' AND ${table.kind}='recorded' AND ${table.externalReference} IS NOT NULL AND ${table.paidAt} IS NOT NULL)`),
+}));
+export const authorPayoutClaims=mysqlTable("authorPayoutClaims",{
+  settlementId:int("settlementId").primaryKey(),
+  reviewId:int("reviewId").notNull(),
+},table=>({
+  settlementFk:foreignKey({name:"authorPayoutClaims_settlement_fk",columns:[table.settlementId],foreignColumns:[authorSettlements.id]}).onDelete("restrict"),
+  reviewFk:foreignKey({name:"authorPayoutClaims_review_fk",columns:[table.reviewId],foreignColumns:[authorPayoutReviews.id]}).onDelete("restrict"),
+  reviewIdx:index("authorPayoutClaims_review_idx").on(table.reviewId),
+}));
