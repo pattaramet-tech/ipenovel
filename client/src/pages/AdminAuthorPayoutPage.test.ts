@@ -2,18 +2,18 @@
 import React,{createElement} from "react";
 import {render,cleanup,screen,fireEvent} from "@testing-library/react";
 import {beforeEach,afterEach,it,describe,expect,vi} from "vitest";
-const state=vi.hoisted(()=>({role:"admin",id:9,enabled:false,active:false,stale:false,blockers:[] as string[],review:vi.fn(),approve:vi.fn(),cancel:vi.fn(),record:vi.fn(),preview:vi.fn(),mine:vi.fn()}));
+const state=vi.hoisted(()=>({role:"admin",id:9,enabled:false,active:false,stale:false,blockers:[] as string[],queueState:"ready",historyState:"ready",mineState:"ready",review:vi.fn(),approve:vi.fn(),cancel:vi.fn(),record:vi.fn(),preview:vi.fn(),mine:vi.fn()}));
 vi.mock("@/_core/hooks/useAuth",()=>({useAuth:()=>({user:{id:state.id,role:state.role},loading:false})}));
 vi.mock("@/components/AdminLayout",()=>({default:({children}:any)=>children}));
 vi.mock("wouter",()=>({Link:({href,children}:any)=>React.createElement("a",{href},children)}));
 vi.mock("@/lib/trpc",()=>({trpc:{
   useUtils:()=>({authorPayout:{queue:{invalidate:vi.fn()}}}),
   authorPayout:{
-    queue:{useQuery:()=>({data:{rows:[{userId:21,name:"Fixture Author",penName:null,amountSatang:"10000",unpaidCount:2}],nextCursor:null},isFetching:false,isError:false,refetch:vi.fn()})},
+    queue:{useQuery:()=>({data:{rows:state.queueState==="empty"?[]:[{userId:21,name:"Fixture Author",penName:null,amountSatang:"10000",unpaidCount:2}],nextCursor:null},isFetching:state.queueState==="loading",isError:state.queueState==="error",refetch:vi.fn()})},
     preview:{useQuery:(input:any)=>{state.preview(input);return {data:{amountSatang:"10000",receipts:[{id:1,periodStart:"2026-11-01",amount:"15000"},{id:2,periodStart:"2026-11-16",amount:"-5000"}],policyEnabled:state.enabled,bank:{bankName:"Test Bank",last4:"5678",revision:2},blockers:state.blockers,digest:"a".repeat(64),active:state.active?{id:3,status:"approved",digest:(state.stale?"b":"a").repeat(64),amountSatang:"10000"}:null},isError:false,isFetching:false,refetch:vi.fn()}}},
-    history:{useQuery:()=>({data:{rows:[],nextCursor:null},isError:false,isFetching:false,refetch:vi.fn()})},
+    history:{useQuery:()=>({data:{rows:[],nextCursor:null},isError:state.historyState==="error",isFetching:state.historyState==="loading",refetch:vi.fn()})},
     review:{useMutation:()=>({mutate:state.review,isPending:false})},approve:{useMutation:()=>({mutate:state.approve,isPending:false})},cancel:{useMutation:()=>({mutate:state.cancel,isPending:false})},record:{useMutation:()=>({mutate:state.record,isPending:false})},
-    mine:{useQuery:(input:any)=>{state.mine(input);return {data:{accountId:21,rows:[{id:3,status:"recorded",amountSatang:"10000",settlementCount:2,createdAt:new Date("2026-12-01"),paidAt:new Date("2026-12-08")}],nextCursor:null},isError:false,isFetching:false}}}
+    mine:{useQuery:(input:any)=>{state.mine(input);return {data:{accountId:21,rows:state.mineState==="empty"?[]:[{id:3,status:"recorded",amountSatang:"10000",settlementCount:2,createdAt:new Date("2026-12-01"),paidAt:new Date("2026-12-08")}],nextCursor:null},isError:state.mineState==="error",isFetching:state.mineState==="loading"}}}
   }
 }}));
 import AdminAuthorPayoutPage from "./AdminAuthorPayoutPage";
@@ -21,7 +21,7 @@ import AuthorPayoutHistory from "./AuthorPayoutHistory";
 const button=(name:string)=>screen.getByRole("button",{name}) as HTMLButtonElement;
 function open(){render(createElement(AdminAuthorPayoutPage));fireEvent.click(button("ตรวจรายละเอียด"));}
 describe("payout UI guards",()=>{
-  beforeEach(()=>{vi.stubGlobal("React",React);vi.stubGlobal("confirm",()=>true);Object.assign(state,{role:"admin",id:9,enabled:false,active:false,stale:false,blockers:[]});for(const f of [state.preview,state.review,state.approve,state.record,state.cancel,state.mine])f.mockClear();});
+  beforeEach(()=>{vi.stubGlobal("React",React);vi.stubGlobal("confirm",()=>true);Object.assign(state,{role:"admin",id:9,enabled:false,active:false,stale:false,blockers:[],queueState:"ready",historyState:"ready",mineState:"ready"});for(const f of [state.preview,state.review,state.approve,state.record,state.cancel,state.mine])f.mockClear();});
   afterEach(()=>{cleanup();vi.unstubAllGlobals();});
   it("requires review acknowledgement bound to exact account and digest, shows signed receipts",()=>{
     open();expect(button("บันทึกผลตรวจสอบ").disabled).toBe(true);
@@ -51,6 +51,15 @@ describe("payout UI guards",()=>{
     fireEvent.change(screen.getByLabelText("ยอดโอนตามหลักฐาน (บาท)"),{target:{value:"100.00"}});
     fireEvent.click(button("บันทึกการโอนที่เกิดขึ้นแล้ว"));
     expect(state.record).toHaveBeenCalledWith(expect.objectContaining({expectedAccountId:9,userId:21,reviewId:3,amountSatang:"10000",attestExternalTransfer:true}));
+  });
+  it.each([["empty","ไม่มีนักเขียนในคิวตรวจสอบยอดจ่าย"],["loading","กำลังโหลด..."],["error","โหลดรายการไม่สำเร็จ"]])("renders admin queue %s state", (mode,label)=>{
+    state.queueState=mode;render(createElement(AdminAuthorPayoutPage));expect(screen.getByText(label,{exact:false})).toBeTruthy();expect(screen.queryByRole("button",{name:"ตรวจรายละเอียด"})).toBeNull();expect(state.review).not.toHaveBeenCalled();
+  });
+  it.each([["ready","ยังไม่มีประวัติการตรวจสอบยอดจ่าย"],["loading","กำลังโหลดประวัติ..."],["error","โหลดประวัติไม่สำเร็จ"]])("renders admin history %s state", (mode,label)=>{
+    state.historyState=mode;open();expect(screen.getByText(label)).toBeTruthy();expect(state.record).not.toHaveBeenCalled();
+  });
+  it.each([["empty","ยังไม่มีรายการตรวจสอบการจ่าย"],["loading","กำลังโหลดสถานะ..."],["error","โหลดสถานะไม่สำเร็จ"]])("renders author history %s state", (mode,label)=>{
+    state.mineState=mode;render(createElement(AuthorPayoutHistory,{accountId:21}));expect(screen.getByText(label,{exact:false})).toBeTruthy();expect(screen.queryByText("บันทึกการโอนภายนอกแล้ว")).toBeNull();
   });
   it("does not show admin tools to authors or render mismatched author history",()=>{
     state.role="author";render(createElement(AdminAuthorPayoutPage));expect(screen.queryByText("ตรวจสอบยอดจ่ายนักเขียน")).toBeNull();expect(state.preview).not.toHaveBeenCalled();
