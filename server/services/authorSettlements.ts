@@ -31,7 +31,9 @@ async function authorize(tx:Transaction,actorAdminId:number,userIds:number[]){
   }
 }
 function validPeriod(start:string){try{return periodEnd(start);}catch{throw new TRPCError({code:"BAD_REQUEST",message:"INVALID_PERIOD"});}}
-const cutoff=(end:string)=>new Date(end+"T00:00:00+07:00");
+// Bind an epoch, not a raw JS Date (mysql2 raw SQL can encode local
+// wall-clock time while Drizzle timestamp columns encode UTC).
+const cutoffSeconds=(end:string)=>new Date(end+"T00:00:00+07:00").getTime()/1000;
 async function previewInTx(tx:Transaction,userId:number,periodStart:string,now:Date){
   const end=validPeriod(periodStart);
   const [closed]=await tx.select().from(authorSettlements).where(and(eq(authorSettlements.authorUserId,userId),eq(authorSettlements.periodStart,periodStart))).limit(1);
@@ -54,13 +56,13 @@ async function previewInTx(tx:Transaction,userId:number,periodStart:string,now:D
       (l.sourceType='order_item' AND r.referenceType='order' AND r.referenceId=l.orderId AND r.userId=COALESCE(d.userId,o.userId))
       OR (l.sourceType='wallet_chapter' AND r.referenceType='episode_purchase' AND r.referenceId=l.episodeId AND r.userId=COALESCE(d.userId,ep.userId)))
     LEFT JOIN authorEarningsReversals rev ON rev.ledgerId=l.id AND rev.refundTransactionId=r.id
-    WHERE l.authorUserId=${userId} AND l.periodStart<=${periodStart} AND r.createdAt<${cutoff(end)} AND rev.ledgerId IS NULL
+    WHERE l.authorUserId=${userId} AND l.periodStart<=${periodStart} AND r.createdAt<FROM_UNIXTIME(${cutoffSeconds(end)}) AND rev.ledgerId IS NULL
   `))[0] as unknown as {count:number|string}[]);
   const [pointRefunds]=((await tx.execute(sql`
     SELECT COUNT(DISTINCT p.id) AS count FROM authorEarningsLedger l
     JOIN orders o ON o.id=l.orderId
     JOIN pointsTransactions p ON p.userId=o.userId AND p.referenceType='order' AND p.referenceId=o.id AND p.type='refund'
-    WHERE l.authorUserId=${userId} AND l.periodStart<=${periodStart} AND p.createdAt<${cutoff(end)}
+    WHERE l.authorUserId=${userId} AND l.periodStart<=${periodStart} AND p.createdAt<FROM_UNIXTIME(${cutoffSeconds(end)})
   `))[0] as unknown as {count:number|string}[]);
   const [unresolved]=await tx.select({count:sql<number>`COUNT(*)`}).from(ledger).where(and(inArray(ledger.attribution,["review","unattributed"]),lte(ledger.periodStart,periodStart)));
   const totals=settlementTotals(periodStart,sales,reversals);
