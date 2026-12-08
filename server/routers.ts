@@ -1,3 +1,4 @@
+import { episodeEditorRevision, validateWriterEpisode, suggestWriterEpisodeNumber } from "./services/episodeEditorRevision";
 import { authorBankProfileRouter } from "./authorBankProfileRouter";
 import { authorRegistrationRouter } from "./authorRegistrationRouter";
 import { novelSearchInput, searchNovelCatalog } from "./services/novelSearchCatalog";
@@ -2493,6 +2494,14 @@ export const appRouter = router({
 
       // Full episode row (content/fileUrl included) - only fetched when an
       // admin actually opens one episode to edit, not for the list view.
+      nextNumber: authorCatalogProcedure
+        .input(z.object({ novelId: z.number().int().positive() }))
+        .query(async ({ input, ctx }) => {
+          try { await assertCatalogNovelVisible(ctx.user.id, input.novelId); }
+          catch (error) { mapCatalogMutation(error); }
+          return { number: suggestWriterEpisodeNumber(await db.getWriterEpisodeNumbers(input.novelId)) };
+        }),
+
       detail: authorCatalogProcedure
         .input(z.object({ episodeId: z.number() }))
         .query(async ({ input, ctx }) => {
@@ -2506,12 +2515,13 @@ export const appRouter = router({
           } catch (error) {
             mapEpisodeCatalogMutation(error);
           }
-          return episode;
+          return { ...episode, editorRevision: episodeEditorRevision(episode) };
         }),
 
       create: authorCatalogProcedure
         .input(
           z.object({
+            writerEditor: z.literal(true).optional(),
             novelId: z.number(),
             episodeNumber: z.string().min(1, "Episode number is required"),
             title: z.string(),
@@ -2524,15 +2534,27 @@ export const appRouter = router({
             // multi-chapter bundle, cart/checkout, web-read only (no download).
             saleMode: z.enum(["chapter", "package"]).default("chapter").optional(),
             description: z.string().optional(),
-            isPublished: z.boolean().default(true).optional(),
+            isPublished: z.boolean().optional(),
             publishedAt: z.date().optional(),
             sortOrder: z.number().optional(),
           })
         )
         .mutation(async ({ input, ctx }) => {
           try {
-            return await withCatalogNovelWrite(ctx.user.id, input.novelId, async (tx) => {
-              const created = await db.createEpisode(input, tx);
+            return await withCatalogNovelWrite(ctx.user.id, input.novelId, async (tx, novel) => {
+              if (input.writerEditor) {
+                if (!novel) throw new TRPCError({ code: "NOT_FOUND" });
+                if (input.isPublished === undefined) throw new TRPCError({ code: "BAD_REQUEST", message: "กรุณาเลือกสถานะการเผยแพร่" });
+                const error = validateWriterEpisode(input, input.isPublished);
+                if (error) throw new TRPCError({ code: "BAD_REQUEST", message: error });
+              }
+              if (input.writerEditor && await db.writerEpisodeNumberExists(tx, input.novelId, input.episodeNumber)) {
+                throw new TRPCError({ code: "CONFLICT", message: "เลขตอนนี้มีอยู่แล้ว กรุณาใช้เลขอื่น" });
+              }
+              const { writerEditor: _writerEditor, ...episodeData } = input;
+              const created = await db.createEpisode(input.writerEditor
+                ? { ...episodeData, publishedAt: input.isPublished ? new Date() : undefined }
+                : episodeData, tx);
               // IPE-NOTIFICATIONS P2-A: a brand-new episode created
               // published under a CURRENTLY published novel claims its
               // first-publication marker and writes event/outbox/digest in
@@ -2551,7 +2573,9 @@ export const appRouter = router({
                 flags: notificationFlags,
                 env: process.env,
               });
-              return created;
+              if (!input.writerEditor) return created;
+              const row = await db.getEpisodeById(created.id, tx);
+              return { ...created, editorRevision: episodeEditorRevision(row) };
             });
           } catch (error) {
             mapCatalogMutation(error);
@@ -2562,6 +2586,7 @@ export const appRouter = router({
         .input(
           z.object({
             episodeId: z.number(),
+            expectedEditorRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
             episodeNumber: z.string().optional(),
             title: z.string().optional(),
             price: z.string().optional(),
@@ -2577,15 +2602,34 @@ export const appRouter = router({
           })
         )
         .mutation(async ({ input, ctx }) => {
-          const { episodeId, ...data } = input;
+          const { episodeId, expectedEditorRevision, ...data } = input;
           try {
-            await withCatalogEpisodeWrite(ctx.user.id, episodeId, async (tx) => {
-              await db.updateEpisode(episodeId, data, tx);
+            return await withCatalogEpisodeWrite(ctx.user.id, episodeId, async (tx) => {
+              if (expectedEditorRevision !== undefined) {
+                const current = await db.getEpisodeById(episodeId, tx);
+                if (!current || episodeEditorRevision(current) !== expectedEditorRevision) {
+                  throw new TRPCError({ code: "CONFLICT", message: "ตอนนี้ถูกแก้ไขจากที่อื่น กรุณาตรวจสอบข้อมูลล่าสุดก่อนบันทึก" });
+                }
+                const publishing = !current.isPublished && data.isPublished === true;
+                const error = validateWriterEpisode({ ...current, ...data }, publishing);
+                if (error) throw new TRPCError({ code: "BAD_REQUEST", message: error });
+                // Writer Studio never mutates the publication date except on a deliberate first publish.
+                if (publishing) data.publishedAt = new Date();
+                else delete data.publishedAt;
+                if (data.episodeNumber !== undefined) data.episodeNumber = data.episodeNumber.trim();
+                if (data.episodeNumber !== undefined && data.episodeNumber !== current.episodeNumber &&
+                    await db.writerEpisodeNumberExists(tx, current.novelId, data.episodeNumber, episodeId)) {
+                  throw new TRPCError({ code: "CONFLICT", message: "เลขตอนนี้มีอยู่แล้ว กรุณาใช้เลขอื่น" });
+                }
+              }
+              if (Object.keys(data).length) await db.updateEpisode(episodeId, data, tx);
+              if (expectedEditorRevision === undefined) return { success: true as const };
+              const row = await db.getEpisodeById(episodeId, tx);
+              return { success: true as const, editorRevision: episodeEditorRevision(row) };
             });
           } catch (error) {
             mapEpisodeCatalogMutation(error);
           }
-          return { success: true };
         }),
 
       delete: authorCatalogProcedure

@@ -56,9 +56,10 @@ describe("IpeNovel public/admin timestamp display contract", () => {
   });
 
   it("preserves an absent legacy publication timestamp during episode edits", () => {
-    const episodes = source("client/src/pages/AdminEpisodesPage.tsx");
-    expect(episodes).toContain("publishedAt: episodeDetail.publishedAt ? new Date(episodeDetail.publishedAt) : undefined");
-    expect(episodes).toContain("publishedAt: formData.publishedAt || undefined");
+    const editor = source("client/src/pages/useEpisodeEditor.ts");
+    expect(editor).toContain("const publishing = action === \"publish\" && !baseline.isPublished");
+    expect(editor).toContain("...(publishing ? { publishedAt: new Date() } : {})");
+    expect(editor).toContain("episodeEditorPatch(next, baseline)");
   });
 
   it("effective novel update timestamp aggregates published episodes only", () => {

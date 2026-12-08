@@ -1328,6 +1328,26 @@ export async function getAdminEpisodesList(params: AdminEpisodesListParams = {})
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 
+export async function getWriterEpisodeNumbers(novelId: number): Promise<string[]> {
+  const database = await getDb();
+  if (!database) throw new Error("Database unavailable");
+  const rows = await database.select({ number: episodes.episodeNumber }).from(episodes).where(eq(episodes.novelId, novelId));
+  return rows.map(row => String(row.number));
+}
+
+// Check numeric aliases (e.g. 001 and 1) while the catalog novel is locked.
+export async function writerEpisodeNumberExists(tx: any, novelId: number, episodeNumber: string, excludeId?: number) {
+  const trimmed = episodeNumber.trim();
+  const numeric = /^[0-9]{1,14}([.][0-9]{1,6})?$/.test(trimmed);
+  const numberMatch = numeric
+    ? sql`(${episodes.episodeNumber} = ${trimmed} OR (${episodes.episodeNumber} REGEXP '^[0-9]{1,14}([.][0-9]{1,6})?$' AND CAST(${episodes.episodeNumber} AS DECIMAL(20,6)) = CAST(${trimmed} AS DECIMAL(20,6))))`
+    : eq(episodes.episodeNumber, trimmed);
+  const rows = await tx.select({ id: episodes.id }).from(episodes).where(and(
+    eq(episodes.novelId, novelId), numberMatch, excludeId === undefined ? undefined : ne(episodes.id, excludeId),
+  )).limit(1).for("update");
+  return rows.length > 0;
+}
+
 export async function createEpisode(data: {
   novelId: number;
   episodeNumber: string;
