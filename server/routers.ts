@@ -1,4 +1,5 @@
 import { episodeEditorRevision, validateWriterEpisode, suggestWriterEpisodeNumber } from "./services/episodeEditorRevision";
+import { authorDashboardRouter } from "./authorDashboardRouter";
 import { authorBankProfileRouter } from "./authorBankProfileRouter";
 import { authorRegistrationRouter } from "./authorRegistrationRouter";
 import { novelSearchInput, searchNovelCatalog } from "./services/novelSearchCatalog";
@@ -607,6 +608,7 @@ const notificationsRouter = createNotificationsRouter({
 });
 
 export const appRouter = router({
+  authorDashboard: authorDashboardRouter,
   authorBankProfile: authorBankProfileRouter,
   authorRegistration: authorRegistrationRouter,
   system: systemRouter,
