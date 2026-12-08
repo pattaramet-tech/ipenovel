@@ -196,6 +196,8 @@ jobs:
         run: >-
           pnpm exec vitest run -c vitest.config.ts
           server/services/authorPayoutPolicy.test.ts
+          server/services/authorRefundEvidenceDomain.test.ts
+          client/src/pages/AdminAuthorRefundAudit.test.ts
           server/services/authorOpeningBalanceDomain.test.ts
           client/src/pages/AdminAuthorOpeningBalance.test.ts
           server/services/authorPayoutDomain.test.ts
@@ -423,6 +425,8 @@ jobs:
         run: >-
           pnpm exec vitest run -c vitest.config.ts
           server/services/authorPayoutPolicy.test.ts
+          server/services/authorRefundEvidenceDomain.test.ts
+          client/src/pages/AdminAuthorRefundAudit.test.ts
           server/services/authorOpeningBalanceDomain.test.ts
           client/src/pages/AdminAuthorOpeningBalance.test.ts
           server/services/authorPayoutDomain.test.ts

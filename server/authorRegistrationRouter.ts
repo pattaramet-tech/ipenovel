@@ -9,7 +9,7 @@ import { getAdminAuthorProfile, revealAdminAuthorBankAccount } from "./services/
 import { getAdminAuthorRate,scheduleAuthorRate } from "./services/authorRevenueRates";
 import {readAdminAuthorEarnings,readAdminEarningsReview} from "./services/authorEarningsLedger";
 
-import {previewAuthorSettlement,closeAuthorSettlement,listAuthorSettlements,previewAuthorRefund,importAuthorRefund,readSettlementEntries} from "./services/authorSettlements";
+import {previewAuthorSettlement,closeAuthorSettlement,listAuthorSettlements,previewAuthorRefund,importAuthorRefund,readSettlementEntries,auditAuthorRefund} from "./services/authorSettlements";
 const settlementPeriod=z.string().regex(/^\d{4}-(?:0[1-9]|1[0-2])-(?:01|16)$/);
 const receiptDigest=z.string().regex(/^[a-f0-9]{64}$/);
 
@@ -37,6 +37,7 @@ export const authorRegistrationRouter = router({
   settlementClose:adminProcedure.input(binding.extend({userId:z.number().int().positive(),periodStart:settlementPeriod,expectedDigest:receiptDigest,confirmed:z.literal(true),acknowledgeProspective:z.literal(true),acknowledgeUnattributed:z.literal(true)})).mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return closeAuthorSettlement(ctx.user.id,input);}),
   settlementHistory:adminProcedure.input(binding.extend({userId:z.number().int().positive(),beforeId:z.number().int().positive().optional()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return listAuthorSettlements(ctx.user.id,input.userId,input.beforeId);}),
   settlementDetails:adminProcedure.input(binding.extend({userId:z.number().int().positive(),settlementId:z.number().int().positive(),beforeId:z.number().int().positive().optional()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return readSettlementEntries(ctx.user.id,input);}),
+  refundAudit:adminProcedure.input(binding.extend({kind:z.enum(["wallet","points"]),refundTransactionId:z.number().int().positive().max(2147483647)})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return auditAuthorRefund(ctx.user.id,input);}),
   refundPreview:adminProcedure.input(binding.extend({refundTransactionId:z.number().int().positive()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return previewAuthorRefund(ctx.user.id,input.refundTransactionId);}),
   refundImport:adminProcedure.input(binding.extend({refundTransactionId:z.number().int().positive(),expectedDigest:receiptDigest,confirmed:z.literal(true)})).mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return importAuthorRefund(ctx.user.id,input);}),
   manage: adminProcedure.input(binding.extend({

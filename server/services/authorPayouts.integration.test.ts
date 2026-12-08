@@ -7,7 +7,7 @@ import type {TrpcContext} from "../_core/context";
 import {ensureVerifiedTestDb} from "../test-helpers/testDb";
 import {createTestUser,createTestNovel,createTestEpisode} from "../test-helpers/fixtures";
 import {purchaseEpisodeWithWallet} from "./episodePurchaseService";
-import {digest} from "./authorSettlementDomain";
+import {digest,periodEnd} from "./authorSettlementDomain";
 import {payoutSchedule} from "./authorPayoutPolicy";
 const P1="2001-01-01",P2="2001-01-16",P3="2001-02-01";
 const at=(period:string)=>new Date(period+"T12:00:00+07:00");
@@ -106,6 +106,29 @@ describe("AUTHOR-09 payout records on isolated DB",()=>{
     await expect(w2.p.record(transfer(w2,r2,a2,payload.externalReference))).rejects.toThrow("DUPLICATE_TRANSFER_REFERENCE");
     expect((await w2.p.preview(w2.base)).amountSatang).toBe("10000");
   });
+  it("AUTHOR-13 late full reversal after a recorded payout becomes a negative next-round receipt",async()=>{
+    const w=await world(),l=await sale(w,P1,"200.00");const first=await close(w,P1);
+    const r=await review(w),a=await w.p.approve(decision(w,r));
+    await w.p.record(transfer(w,r,a));
+    vi.stubEnv("AUTHOR_PAYOUT_RECORD_ENABLED","false");
+    const refundPeriod=periodEnd(payoutSchedule(new Date()).businessDate),nextPeriod=periodEnd(refundPeriod);
+    vi.setSystemTime(new Date(periodEnd(nextPeriod)+"T12:00:00+07:00"));
+    const id=await refund(w,l,refundPeriod);
+    const q={expectedAccountId:w.admin,kind:"wallet" as const,refundTransactionId:id};
+    const audit=await w.api.authorRegistration.refundAudit(q);
+    expect(audit).toMatchObject({status:"FULL_REFUND_RECONCILABLE",lines:[{settlementId:first.id,paid:true}],payoutReady:false});
+    expect(+audit.recognizedAt).toBeGreaterThan(+a.approvedAt!);
+    expect((await w.p.preview(w.base)).blockers).toContain("UNRECONCILED_WALLET_REFUND");
+    await importRefund(w,id);
+    expect((await w.p.preview(w.base)).blockers).toContain("UNCLOSED_REVERSALS");
+    const negative=await close(w,refundPeriod);expect(negative.settledAuthorSatang).toBe("-10000");
+    const balance=await w.p.preview(w.base);expect(balance.amountSatang).toBe("-10000");expect(balance.policyEnabled).toBe(false);
+    await sale(w,nextPeriod,"400.00");await close(w,nextPeriod);
+    expect((await w.p.preview(w.base)).amountSatang).toBe("10000");
+    expect((await w.conn.select().from(authorSettlements).where(eq(authorSettlements.id,first.id)))[0]).toEqual(first);
+    expect((await w.conn.select().from(authorPayoutClaims).where(eq(authorPayoutClaims.reviewId,r.id))).map(x=>x.settlementId)).toEqual([first.id]);
+  });
+
   it("rejects stale bank and receipt snapshots, cancels safely, blocks nonpositive balances",async()=>{
     const w=await world();const l=await sale(w,P1,"200.00");await close(w,P1);const r=await review(w);
     await w.owner.save({expectedAccountId:w.author,expectedRevision:1,confirmed:true,bankName:"Fixture Bank",accountHolder:"Fixture Author",accountNumber:"0099999999"});

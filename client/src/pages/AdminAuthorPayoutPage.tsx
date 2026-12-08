@@ -7,6 +7,7 @@ import {Button} from "@/components/ui/button";
 import {Card} from "@/components/ui/card";
 import {formatAuthorMoney} from "./authorMoney";
 import AdminAuthorOpeningBalance from "./AdminAuthorOpeningBalance";
+import AdminAuthorRefundAudit from "./AdminAuthorRefundAudit";
 import {bahtInputToSatang} from "@shared/authorPayoutDomain";
 const options={gcTime:0,staleTime:0,retry:false,refetchOnMount:"always" as const};
 const labels={reviewed:"ตรวจสอบแล้ว",approved:"อนุมัติบันทึก",recorded:"บันทึกการโอนภายนอกแล้ว",cancelled:"ยกเลิก"};
@@ -60,9 +61,10 @@ function Detail({accountId,userId}:{accountId:number;userId:number}){
 }
 function Manager({accountId}:{accountId:number}){
   const [opening,setOpening]=useState(false);
+  const [refundAudit,setRefundAudit]=useState(false);
   const [selected,setSelected]=useState<number|null>(null),[afterId,setAfterId]=useState<number|undefined>();
   const q=trpc.authorPayout.queue.useQuery({expectedAccountId:accountId,afterId},options);
-  return <div className="space-y-4"><h1 className="text-2xl font-bold">ตรวจสอบยอดจ่ายนักเขียน</h1><p className="text-sm">ระบบบันทึกและตรวจสอบหลักฐานเท่านั้น ไม่มีการโอนเงินอัตโนมัติ</p><Button variant="outline" onClick={()=>setOpening(v=>!v)}>กระทบยอดย้อนหลัง</Button>{opening&&<AdminAuthorOpeningBalance key={accountId} accountId={accountId}/>}{q.isError?<p role="alert">โหลดรายการไม่สำเร็จ <Button onClick={()=>void q.refetch()}>ลองใหม่</Button></p>:q.isFetching?<p role="status">กำลังโหลด...</p>:q.data?.rows.length===0?<Card className="p-4">ไม่มีนักเขียนในคิวตรวจสอบยอดจ่าย</Card>:<div className="grid gap-3 sm:grid-cols-2">{q.data?.rows.map(r=><Card className="p-4 min-w-0 space-y-2" key={r.userId}><p className="font-semibold break-words">#{r.userId} {r.penName??r.name??"ไม่มีชื่อ"}</p><p className="break-all">{formatAuthorMoney(r.amountSatang)} · {r.unpaidCount} ใบ</p><Button variant="outline" onClick={()=>setSelected(r.userId)}>ตรวจรายละเอียด</Button></Card>)}</div>}
+  return <div className="space-y-4"><h1 className="text-2xl font-bold">ตรวจสอบยอดจ่ายนักเขียน</h1><p className="text-sm">ระบบบันทึกและตรวจสอบหลักฐานเท่านั้น ไม่มีการโอนเงินอัตโนมัติ</p><Button variant="outline" onClick={()=>setOpening(v=>!v)}>กระทบยอดย้อนหลัง</Button>{opening&&<AdminAuthorOpeningBalance key={accountId} accountId={accountId}/>}<Button variant="outline" onClick={()=>setRefundAudit(v=>!v)}>ตรวจหลักฐานคืนเงิน</Button>{refundAudit&&<AdminAuthorRefundAudit key={accountId} accountId={accountId}/>}{q.isError?<p role="alert">โหลดรายการไม่สำเร็จ <Button onClick={()=>void q.refetch()}>ลองใหม่</Button></p>:q.isFetching?<p role="status">กำลังโหลด...</p>:q.data?.rows.length===0?<Card className="p-4">ไม่มีนักเขียนในคิวตรวจสอบยอดจ่าย</Card>:<div className="grid gap-3 sm:grid-cols-2">{q.data?.rows.map(r=><Card className="p-4 min-w-0 space-y-2" key={r.userId}><p className="font-semibold break-words">#{r.userId} {r.penName??r.name??"ไม่มีชื่อ"}</p><p className="break-all">{formatAuthorMoney(r.amountSatang)} · {r.unpaidCount} ใบ</p><Button variant="outline" onClick={()=>setSelected(r.userId)}>ตรวจรายละเอียด</Button></Card>)}</div>}
     <div className="flex gap-2"><Button variant="outline" disabled={!afterId} onClick={()=>{setAfterId(undefined);setSelected(null);}}>หน้าแรก</Button><Button variant="outline" disabled={!q.data?.nextCursor} onClick={()=>{setAfterId(q.data?.nextCursor??undefined);setSelected(null);}}>ถัดไป</Button></div>
     {selected!==null&&<Detail key={accountId+":"+selected} accountId={accountId} userId={selected}/>}
   </div>;
