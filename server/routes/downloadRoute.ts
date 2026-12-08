@@ -46,6 +46,9 @@ router.get("/download/:episodeId", async (req: Request, res: Response) => {
     }
 
     const episode = episodeResult[0];
+    if (episode.isPublished !== true) {
+      return res.status(404).json({ error: "Episode not found" });
+    }
 
     // 4. fileUrl validation
     if (!episode.fileUrl || episode.fileUrl.trim() === "") {

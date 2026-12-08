@@ -59,8 +59,16 @@ describe("fileService", () => {
   });
 
   describe("getEpisodeDownloadUrl - entitlement gating", () => {
+    it("denies unpublished files before purchase or signed URL lookup", async () => {
+      for (const isFree of [true, false]) {
+        vi.mocked(db.getEpisodeById).mockResolvedValueOnce({ id: 5, isPublished: false, isFree, fileUrl: "r2p:episodes/5/draft.pdf" } as any);
+        await expect(getEpisodeDownloadUrl(1, 5)).rejects.toThrow(/not found/i);
+      }
+      expect(db.getPurchaseByUserAndEpisode).not.toHaveBeenCalled();
+      expect(r2PrivateStorage.resolveStoredFileValue).not.toHaveBeenCalled();
+    });
     it("denies a paid episode with no purchase record, without ever resolving a signed URL", async () => {
-      vi.mocked(db.getEpisodeById).mockResolvedValueOnce({ id: 5, isFree: false, fileUrl: "r2p:episodes/5/f.pdf" } as any);
+      vi.mocked(db.getEpisodeById).mockResolvedValueOnce({ id: 5, isPublished: true, isFree: false, fileUrl: "r2p:episodes/5/f.pdf" } as any);
       vi.mocked(db.getPurchaseByUserAndEpisode).mockResolvedValueOnce(undefined as any);
 
       await expect(getEpisodeDownloadUrl(1, 5)).rejects.toThrow(/not purchased/);
@@ -68,7 +76,7 @@ describe("fileService", () => {
     });
 
     it("resolves a signed URL for a paid episode only after a purchase record is found", async () => {
-      vi.mocked(db.getEpisodeById).mockResolvedValueOnce({ id: 5, isFree: false, fileUrl: "r2p:episodes/5/f.pdf" } as any);
+      vi.mocked(db.getEpisodeById).mockResolvedValueOnce({ id: 5, isPublished: true, isFree: false, fileUrl: "r2p:episodes/5/f.pdf" } as any);
       vi.mocked(db.getPurchaseByUserAndEpisode).mockResolvedValueOnce({ id: 1 } as any);
       vi.mocked(r2PrivateStorage.resolveStoredFileValue).mockResolvedValueOnce("https://signed.example/episodes/5/f.pdf?sig=abc");
 
@@ -80,7 +88,7 @@ describe("fileService", () => {
     });
 
     it("free episode: checks entitlement (skips purchase lookup) then resolves a signed URL, never returning the raw r2p: reference", async () => {
-      vi.mocked(db.getEpisodeById).mockResolvedValueOnce({ id: 6, isFree: true, fileUrl: "r2p:episodes/6/free.pdf" } as any);
+      vi.mocked(db.getEpisodeById).mockResolvedValueOnce({ id: 6, isPublished: true, isFree: true, fileUrl: "r2p:episodes/6/free.pdf" } as any);
       vi.mocked(r2PrivateStorage.resolveStoredFileValue).mockResolvedValueOnce("https://signed.example/episodes/6/free.pdf?sig=xyz");
 
       const url = await getEpisodeDownloadUrl(1, 6);
@@ -93,6 +101,7 @@ describe("fileService", () => {
     it("free episode with a legacy https:// fileUrl still works unchanged (no regression)", async () => {
       vi.mocked(db.getEpisodeById).mockResolvedValueOnce({
         id: 7,
+        isPublished: true,
         isFree: true,
         fileUrl: "https://media.ipenovel.com/episodes/7/free.pdf",
       } as any);
@@ -108,14 +117,14 @@ describe("fileService", () => {
     });
 
     it("returns an empty string when the episode has no fileUrl at all", async () => {
-      vi.mocked(db.getEpisodeById).mockResolvedValueOnce({ id: 8, isFree: true, fileUrl: null } as any);
+      vi.mocked(db.getEpisodeById).mockResolvedValueOnce({ id: 8, isPublished: true, isFree: true, fileUrl: null } as any);
       const url = await getEpisodeDownloadUrl(1, 8);
       expect(url).toBe("");
       expect(r2PrivateStorage.resolveStoredFileValue).not.toHaveBeenCalled();
     });
 
     it("never leaks bucket/key/endpoint details when resolution fails", async () => {
-      vi.mocked(db.getEpisodeById).mockResolvedValueOnce({ id: 6, isFree: true, fileUrl: "r2p:episodes/6/free.pdf" } as any);
+      vi.mocked(db.getEpisodeById).mockResolvedValueOnce({ id: 6, isPublished: true, isFree: true, fileUrl: "r2p:episodes/6/free.pdf" } as any);
       const { R2PrivateStorageError } = await vi.importActual<typeof import("./r2PrivateStorage")>("./r2PrivateStorage");
       vi.mocked(r2PrivateStorage.resolveStoredFileValue).mockRejectedValueOnce(
         new R2PrivateStorageError("Private R2 storage is not configured - missing env var(s): R2_PRIVATE_BUCKET_NAME", "not_configured")

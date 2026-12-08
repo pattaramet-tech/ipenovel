@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultPaymentQrConfig, paymentQrRequestSchema, qrAmountSatang } from "../../shared/paymentQr";
 import fixture from "./fixtures/merchant-qr.synthetic.json";
-const deps = vi.hoisted(() => ({ getDb: vi.fn(), getOrderById: vi.fn(), getCartItems: vi.fn(), getPurchaseByUserAndEpisode: vi.fn(),
+const deps = vi.hoisted(() => ({ getDb: vi.fn(), getOrderById: vi.fn(), getCartItems: vi.fn(), getEpisodePublicationStates: vi.fn(), getPurchaseByUserAndEpisode: vi.fn(),
   getUserPointsBalance: vi.fn(), getCouponByCode: vi.fn(), resolveCouponOwnership: vi.fn(),
   createOrder: vi.fn(), createOrderItems: vi.fn(), createPayment: vi.fn() }));
 const entitlementDeps = vi.hoisted(() => ({ hasAdminGiftEntitlement: vi.fn() }));
@@ -12,6 +12,7 @@ import { quoteCartPricing, createOrderFromCart } from "../services/orderService"
 beforeEach(() => {
   vi.clearAllMocks();
   deps.getPurchaseByUserAndEpisode.mockResolvedValue(null);
+  deps.getEpisodePublicationStates.mockImplementation(async (ids: number[]) => ids.map(id => ({ id, isPublished: true })));
   entitlementDeps.hasAdminGiftEntitlement.mockResolvedValue(false);
 });
 describe("QR selection and server amounts", () => {
@@ -67,6 +68,11 @@ describe("QR selection and server amounts", () => {
     deps.getUserPointsBalance.mockResolvedValue("50.00");
     expect(await resolveQrAmount(7, { kind: "cart", couponCode: "SAVE", pointsToRedeem: "5.25" })).toBe(13500);
     expect(deps.getCartItems).toHaveBeenCalledWith(22, tx);
+    expect(deps.createOrder).not.toHaveBeenCalled();
+  });
+  it("rejects unpublished cart items before creating an order", async () => {
+    deps.getEpisodePublicationStates.mockResolvedValueOnce([{ id: 1, isPublished: false }]);
+    await expect(createOrderFromCart("7", [{ episodeId: 1, novelId: 1, price: "12.50" }])).rejects.toThrow(/no longer available/);
     expect(deps.createOrder).not.toHaveBeenCalled();
   });
   it("keeps checkout pricing identical to its QR quote", async () => {

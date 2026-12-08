@@ -91,6 +91,11 @@ export function resolveSaleMode(episode: { saleMode?: string | null; fileUrl?: s
   return "chapter";
 }
 
+/** Order/cart labels are not reader entitlements. Never expose content or file references. */
+export function toCommerceEpisodeMetadata(episode: typeof episodes.$inferSelect) {
+  return { id: episode.id, novelId: episode.novelId, episodeNumber: episode.episodeNumber, title: episode.title, price: episode.price, isFree: episode.isFree, saleMode: episode.saleMode, isPublished: episode.isPublished };
+}
+
 export interface EpisodeContentFlags {
   hasContent: boolean;
   hasLegacyFile: boolean;
@@ -170,7 +175,7 @@ function toSafeNavigationEpisode(episode: any) {
  * covers free episodes and admin override) should use canReadEpisode()
  * instead. Conflating the two previously caused admin logins to make every
  * episode/file appear "purchased" in the Novel Detail UI, since canReadEpisode
- * returns true unconditionally for admins.
+ * allows admin access to published episodes.
  */
 export async function hasPurchasedEpisode(userId: number | undefined, episodeId: number): Promise<boolean> {
   if (!userId) return false;
@@ -207,7 +212,7 @@ export async function hasPurchasedEpisode(userId: number | undefined, episodeId:
 
 /**
  * Check if user can read an episode
- * Returns true if:
+ * Returns true for published episodes if:
  * - Episode is free
  * - User purchased episode via wallet (episodePurchases)
  * - User purchased via order (purchases table)
@@ -219,14 +224,15 @@ export async function hasPurchasedEpisode(userId: number | undefined, episodeId:
  * will incorrectly show as purchased.
  */
 export async function canReadEpisode(userId: number | undefined, episodeId: number, isAdmin: boolean = false): Promise<boolean> {
-  if (isAdmin) return true;
-  if (!userId) return false;
+  if (!userId && !isAdmin) return false;
 
   const db = await getDb();
   if (!db) return false;
 
-  const episode = await db.select({ id: episodes.id, isFree: episodes.isFree }).from(episodes).where(eq(episodes.id, episodeId)).limit(1);
-  if (episode.length === 0) return false;
+  const episode = await db.select({ id: episodes.id, isFree: episodes.isFree, isPublished: episodes.isPublished }).from(episodes).where(eq(episodes.id, episodeId)).limit(1);
+  if (episode.length === 0 || episode[0].isPublished !== true) return false;
+  if (isAdmin) return true;
+  if (!userId) return false;
 
   // Free episodes are readable by everyone
   if (episode[0].isFree) return true;
@@ -252,6 +258,9 @@ export async function getReaderEpisode(userId: number | undefined, episodeId: nu
   if (episodeData.length === 0) return null;
 
   const ep = episodeData[0];
+  // Drafts are not reader resources, even when free or previously purchased.
+  // Fail before metadata, previews, navigation or signed-file resolution.
+  if (ep.isPublished !== true) return null;
   const novelData = await db.select().from(novels).where(eq(novels.id, ep.novelId)).limit(1);
   const novel = novelData[0] || null;
 

@@ -1041,7 +1041,8 @@ export const appRouter = router({
           const novel = await db.getNovelById(item.novelId);
           return {
             ...item,
-            episode,
+            // Cart display must never carry raw reader content or a file reference.
+            episode: episode?.isPublished === true ? readerService.toCommerceEpisodeMetadata(episode) : null,
             novel,
           };
         })
@@ -1054,7 +1055,7 @@ export const appRouter = router({
       .input(z.object({ episodeId: z.number() }))
       .mutation(async ({ input, ctx }) => {
         const episode = await db.getEpisodeById(input.episodeId);
-        if (!episode) throw new TRPCError({ code: "NOT_FOUND" });
+        if (!episode || episode.isPublished !== true) throw new TRPCError({ code: "NOT_FOUND" });
 
         // Free episodes cannot be added to cart
         if (episode.isFree) {
@@ -1468,7 +1469,7 @@ export const appRouter = router({
       // Enrich with items
       const enriched = await Promise.all(
         orders.map(async (order: any) => {
-          const items = await db.getOrderItems(order.id);
+          const items = (await db.getOrderItems(order.id)).map(({ episode, ...item }) => ({ ...item, episode: episode ? readerService.toCommerceEpisodeMetadata(episode) : null }));
           const payment = await withResolvedSlipUrl(await db.getPaymentByOrderId(order.id), "orders.list");
           return { ...order, items, payment };
         })
@@ -1499,6 +1500,7 @@ export const appRouter = router({
             const purchase = order.userId ? await db.getPurchaseByUserAndEpisode(order.userId, item.episodeId) : undefined;
             return {
               ...item,
+              episode: item.episode ? readerService.toCommerceEpisodeMetadata(item.episode) : null,
               purchase,
             };
           })
@@ -1625,7 +1627,7 @@ export const appRouter = router({
         }
 
         const episode = await db.getEpisodeById(input.episodeId);
-        if (!episode) throw new TRPCError({ code: "NOT_FOUND" });
+        if (!episode || episode.isPublished !== true) throw new TRPCError({ code: "NOT_FOUND" });
 
         // R2 C2: the response carries the FULL row including paid content, so
         // the reading-lease predicate gates the WHOLE response (no auto-acquire).
@@ -1659,7 +1661,7 @@ export const appRouter = router({
         }
 
         const episode = await db.getEpisodeById(input.episodeId);
-        if (!episode || !episode.fileUrl) {
+        if (!episode || episode.isPublished !== true || !episode.fileUrl) {
           throw new TRPCError({ code: "NOT_FOUND" });
         }
 
@@ -4510,7 +4512,7 @@ export const appRouter = router({
         .input(z.object({ episodeId: z.number().int().positive() }))
         .mutation(async ({ input, ctx }) => {
           const episode = await db.getEpisodeById(input.episodeId);
-          if (!episode) throw new TRPCError({ code: "NOT_FOUND" });
+          if (!episode || episode.isPublished !== true) throw new TRPCError({ code: "NOT_FOUND" });
           // R2 C1 promotion trigger (b): an unslotted legacy session is
           // promoted here first (user-lock tx) whenever a slot is free.
           if (ctx.authSession) {
@@ -4666,7 +4668,7 @@ export const appRouter = router({
         // trusting a client-supplied value - the episode is the source of
         // truth for which novel it belongs to.
         const episode = await db.getEpisodeById(input.episodeId);
-        if (!episode) throw new TRPCError({ code: "NOT_FOUND" });
+        if (!episode || episode.isPublished !== true) throw new TRPCError({ code: "NOT_FOUND" });
 
         await db.upsertReadingProgress({
           userId: ctx.user.id,
