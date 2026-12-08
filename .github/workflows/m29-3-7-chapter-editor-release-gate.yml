@@ -196,6 +196,8 @@ jobs:
         run: >-
           pnpm exec vitest run -c vitest.config.ts
           server/services/authorPayoutPolicy.test.ts
+          server/services/authorOpeningBalanceDomain.test.ts
+          client/src/pages/AdminAuthorOpeningBalance.test.ts
           server/services/authorPayoutDomain.test.ts
           client/src/pages/AdminAuthorPayoutPage.test.ts
 
@@ -210,6 +212,7 @@ jobs:
           server/services/authorDashboard.integration.test.ts
           server/episodeWriterEditor.integration.test.ts
           server/services/authorPayouts.integration.test.ts
+          server/services/authorOpeningBalance.integration.test.ts
           server/services/authorEarningsOcr.integration.test.ts
 
       - name: Package Split bounded inventory integration qualification
@@ -420,6 +423,8 @@ jobs:
         run: >-
           pnpm exec vitest run -c vitest.config.ts
           server/services/authorPayoutPolicy.test.ts
+          server/services/authorOpeningBalanceDomain.test.ts
+          client/src/pages/AdminAuthorOpeningBalance.test.ts
           server/services/authorPayoutDomain.test.ts
           client/src/pages/AdminAuthorPayoutPage.test.ts
 
@@ -434,6 +439,7 @@ jobs:
           server/services/authorDashboard.integration.test.ts
           server/episodeWriterEditor.integration.test.ts
           server/services/authorPayouts.integration.test.ts
+          server/services/authorOpeningBalance.integration.test.ts
           server/services/authorEarningsOcr.integration.test.ts
 
       - name: Package Split bounded inventory integration qualification (MariaDB)
