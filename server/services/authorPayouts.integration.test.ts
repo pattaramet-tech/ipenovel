@@ -8,6 +8,7 @@ import {ensureVerifiedTestDb} from "../test-helpers/testDb";
 import {createTestUser,createTestNovel,createTestEpisode} from "../test-helpers/fixtures";
 import {purchaseEpisodeWithWallet} from "./episodePurchaseService";
 import {digest} from "./authorSettlementDomain";
+import {payoutSchedule} from "./authorPayoutPolicy";
 const P1="2001-01-01",P2="2001-01-16",P3="2001-02-01";
 const at=(period:string)=>new Date(period+"T12:00:00+07:00");
 function caller(id:number|null,role:"user"|"author"|"admin"="author",setHeader=vi.fn()){
@@ -61,8 +62,8 @@ function decision(w:World,r:Awaited<ReturnType<typeof review>>){return {...w.bas
 const transfer=(w:World,r:Awaited<ReturnType<typeof review>>,a:Awaited<ReturnType<typeof review>>,ref?:string)=>({...decision(w,r),externalReference:ref??"FIXTURE-"+w.author,paidAt:a.approvedAt!.toISOString(),amountSatang:r.amountSatang,attestExternalTransfer:true as const});
 describe("AUTHOR-09 payout records on isolated DB",()=>{
   beforeAll(async()=>{await ensureVerifiedTestDb();});
-  beforeEach(()=>{vi.stubEnv("AUTHOR_BANK_PROFILE_ENCRYPTION_KEY",Buffer.alloc(32,19).toString("base64"));vi.stubEnv("AUTHOR_PAYOUT_RECORD_ENABLED","true");});
-  afterEach(()=>vi.unstubAllEnvs());
+  beforeEach(()=>{const now=new Date();const date=payoutSchedule(now).nextPayoutDate;vi.useFakeTimers({toFake:["Date"]});vi.setSystemTime(new Date(date+"T23:59:59+07:00"));vi.stubEnv("AUTHOR_BANK_PROFILE_ENCRYPTION_KEY",Buffer.alloc(32,19).toString("base64"));vi.stubEnv("AUTHOR_PAYOUT_RECORD_ENABLED","true");});
+  afterEach(()=>{vi.useRealTimers();vi.unstubAllEnvs();});
   it("reconciles all signed receipts and records only once, without moving wallet or ledger",async()=>{
     const w=await world();const l=await sale(w);await sale(w,P1,"200.00");const first=await close(w,P1);
     const refundId=await refund(w,l);
@@ -101,12 +102,12 @@ describe("AUTHOR-09 payout records on isolated DB",()=>{
     for(const key of ["reviewedBy","approvedBy","terminalBy","bankRevision","digest","externalReference"])expect(own.rows[0]).not.toHaveProperty(key);
     expect(await db.findAccountRecoveryUserOwnedData(w.author,0)).toContainEqual({table:"authorPayoutReviews",count:1});
     expect((await db.getAdminUserDeleteAssessment(w.admin)).blockers).toEqual(expect.arrayContaining([expect.objectContaining({table:"authorPayoutEvents"})]));
-    const w2=await world();await sale(w2);await close(w2,P1);const r2=await review(w2),a2=await w2.p.approve(decision(w2,r2));
+    const w2=await world();await sale(w2,P1,"200.00");await close(w2,P1);const r2=await review(w2),a2=await w2.p.approve(decision(w2,r2));
     await expect(w2.p.record(transfer(w2,r2,a2,payload.externalReference))).rejects.toThrow("DUPLICATE_TRANSFER_REFERENCE");
-    expect((await w2.p.preview(w2.base)).amountSatang).toBe("5000");
+    expect((await w2.p.preview(w2.base)).amountSatang).toBe("10000");
   });
   it("rejects stale bank and receipt snapshots, cancels safely, blocks nonpositive balances",async()=>{
-    const w=await world();const l=await sale(w);await close(w,P1);const r=await review(w);
+    const w=await world();const l=await sale(w,P1,"200.00");await close(w,P1);const r=await review(w);
     await w.owner.save({expectedAccountId:w.author,expectedRevision:1,confirmed:true,bankName:"Fixture Bank",accountHolder:"Fixture Author",accountNumber:"0099999999"});
     await expect(w.p.approve(decision(w,r))).rejects.toThrow("PAYOUT_REVIEW_STALE");
     expect((await w.p.cancel({...decision(w,r),attestNoTransfer:true})).status).toBe("cancelled");
@@ -118,8 +119,29 @@ describe("AUTHOR-09 payout records on isolated DB",()=>{
     await sale(w,P3,"200.00");await close(w,P3);
     expect((await review(w)).amountSatang).toBe("10000");
   });
+  it("carries subminimum signed balance without creating a review, then enforces Bangkok approval dates",async()=>{
+    const w=await world();
+    await sale(w,P1,"199.98");await close(w,P1);
+    const p=await w.p.preview(w.base);
+    expect(p.amountSatang).toBe("9999");expect(p.eligibility.status).toBe("CARRY_FORWARD");
+    await expect(w.p.review({...w.base,expectedDigest:p.digest,confirmed:true,acknowledgeProspective:true,acknowledgeExternalReview:true,bankVerified:true})).rejects.toThrow("BELOW_MINIMUM_PAYOUT");
+    expect(await w.conn.select().from(authorPayoutReviews).where(eq(authorPayoutReviews.authorUserId,w.author))).toEqual([]);
+    await sale(w,P2,"0.02");await close(w,P2);
+    const scheduled=new Date();
+    vi.setSystemTime(new Date(scheduled.getTime()+1000));
+    const r=await review(w);
+    expect(r.amountSatang).toBe("10000");
+    expect((await w.p.preview(w.base)).eligibility.status).toBe("WAITING_PAYOUT_DAY");
+    await expect(w.p.approve(decision(w,r))).rejects.toThrow("PAYOUT_DAY_REQUIRED");
+    vi.setSystemTime(new Date(payoutSchedule(new Date()).nextPayoutDate+"T23:59:59+07:00"));
+    const a=await w.p.approve(decision(w,r));expect(a.status).toBe("approved");
+    // An existing approval remains idempotent after the schedule rolls over.
+    vi.setSystemTime(new Date(Date.now()+1000));
+    expect((await w.p.approve(decision(w,r))).id).toBe(r.id);
+    expect((await w.p.preview(w.base)).amountSatang).toBe("10000");
+  });
   it("rejects role spoofing, wrong account, other-author history and strict inputs",async()=>{
-    const w=await world();await sale(w);await close(w,P1);const r=await review(w);
+    const w=await world();await sale(w,P1,"200.00");await close(w,P1);const r=await review(w);
     const other=(await createTestUser({role:"author"})).id;
     await expect(caller(null).authorPayout.queue({expectedAccountId:1})).rejects.toMatchObject({code:"UNAUTHORIZED"});
     await expect(caller(w.author).authorPayout.preview(w.base)).rejects.toMatchObject({code:"FORBIDDEN"});

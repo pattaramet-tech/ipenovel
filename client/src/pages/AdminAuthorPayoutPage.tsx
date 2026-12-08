@@ -9,7 +9,8 @@ import {formatAuthorMoney} from "./authorMoney";
 import {bahtInputToSatang} from "@shared/authorPayoutDomain";
 const options={gcTime:0,staleTime:0,retry:false,refetchOnMount:"always" as const};
 const labels={reviewed:"ตรวจสอบแล้ว",approved:"อนุมัติบันทึก",recorded:"บันทึกการโอนภายนอกแล้ว",cancelled:"ยกเลิก"};
-const blockers:Record<string,string>={PAYOUT_BATCH_LIMIT:"จำนวนใบปิดงวดเกินขอบเขต",NON_POSITIVE_BALANCE:"ยอดรวมไม่เป็นบวก",AMOUNT_OUT_OF_RANGE:"ยอดเกินขอบเขตที่รองรับ",UNKNOWN_COVERAGE:"ขอบเขตข้อมูลไม่รองรับ",UNCLOSED_REVERSALS:"มีรายการกลับยอดที่ยังไม่ปิดงวด",UNRECONCILED_WALLET_REFUND:"มี Wallet Refund ยังไม่กระทบยอด",UNRECONCILED_POINTS_REFUND:"มี Points Refund ยังไม่กระทบยอด",BANK_NOT_CONFIGURED:"ยังไม่มีบัญชีรับเงิน",BANK_UNAVAILABLE:"ตรวจบัญชีรับเงินไม่ได้"};
+const blockers:Record<string,string>={BELOW_MINIMUM_PAYOUT:"ยอดต่ำกว่า 100 บาท สะสมไปงวดถัดไป",PAYOUT_BATCH_LIMIT:"จำนวนใบปิดงวดเกินขอบเขต",NON_POSITIVE_BALANCE:"ยอดรวมไม่เป็นบวก",AMOUNT_OUT_OF_RANGE:"ยอดเกินขอบเขตที่รองรับ",UNKNOWN_COVERAGE:"ขอบเขตข้อมูลไม่รองรับ",UNCLOSED_REVERSALS:"มีรายการกลับยอดที่ยังไม่ปิดงวด",UNRECONCILED_WALLET_REFUND:"มี Wallet Refund ยังไม่กระทบยอด",UNRECONCILED_POINTS_REFUND:"มี Points Refund ยังไม่กระทบยอด",BANK_NOT_CONFIGURED:"ยังไม่มีบัญชีรับเงิน",BANK_UNAVAILABLE:"ตรวจบัญชีรับเงินไม่ได้"};
+const eligibilityLabels={NON_POSITIVE_BALANCE:"ยอดรวมไม่เป็นบวก",RECONCILIATION_REQUIRED:"รอกระทบยอด",CARRY_FORWARD:"สะสมยอดไปงวดถัดไป",WAITING_PAYOUT_DAY:"รอรอบจ่าย",READY_FOR_APPROVAL:"เข้าเกณฑ์ตรวจสอบเพื่ออนุมัติ"};
 function Detail({accountId,userId}:{accountId:number;userId:number}){
   const utils=trpc.useUtils(),base={expectedAccountId:accountId,userId};
   const q=trpc.authorPayout.preview.useQuery(base,options);
@@ -34,6 +35,7 @@ function Detail({accountId,userId}:{accountId:number;userId:number}){
     {q.isError?<p role="alert">โหลดรายละเอียดไม่สำเร็จ</p>:!data||q.isFetching?<p role="status">กำลังตรวจสอบ...</p>:<>
       <p className="text-2xl font-bold break-all">{formatAuthorMoney(data.amountSatang)}</p>
       <p>{data.blockers.includes("PAYOUT_BATCH_LIMIT")?"ยอดบางส่วน (เกินขอบเขต ห้ามอนุมัติ)":"ยอดรวมใบปิดงวดที่ยังไม่บันทึกจ่าย"} {data.receipts.length} ใบ (รวมยอดติดลบ)</p>
+      <p role="status">{eligibilityLabels[data.eligibility.status]} · ขั้นต่ำ {formatAuthorMoney(data.eligibility.minimumSatang)} · รอบจ่าย {data.eligibility.nextPayoutDate} (เวลาไทย)</p>
       <p className="text-sm">เฉพาะ Ledger ที่บันทึกแล้ว ไม่รับรองยอดย้อนหลังหรือยอดเงินพร้อมโอน</p>
       {!data.policyEnabled&&<p role="status" className="rounded border p-3">นโยบายการจ่ายยังไม่เปิดใช้งาน — ตรวจสอบได้ แต่ไม่สามารถอนุมัติหรือบันทึกจ่าย</p>}
       <p>{data.bank?data.bank.bankName+" •••• "+data.bank.last4+" (revision "+data.bank.revision+")":"ไม่มีบัญชีที่ตรวจสอบได้"}</p>
@@ -44,7 +46,7 @@ function Detail({accountId,userId}:{accountId:number;userId:number}){
         <p className="font-semibold">รายการ #{active.id} · {labels[active.status]} · {formatAuthorMoney(active.amountSatang)}</p>
         {!fresh&&<p role="alert">ยอดหรือบัญชีเปลี่ยนแปลง ไม่สามารถอนุมัติ/บันทึกจ่ายจากรายการนี้ได้ ต้องกระทบยอดใหม่</p>}
         <div className="flex flex-wrap gap-2">
-          {active.status==="reviewed"&&<Button disabled={busy||!fresh||!data.policyEnabled} onClick={()=>{if(decision&&window.confirm("ยืนยันอนุมัติรายการตรวจสอบนี้? ระบบไม่โอนเงิน"))approve.mutate(decision);}}>อนุมัติรายการ</Button>}
+          {active.status==="reviewed"&&<Button disabled={busy||!fresh||!data.policyEnabled||!data.eligibility.isPayoutDay} onClick={()=>{if(decision&&window.confirm("ยืนยันอนุมัติรายการตรวจสอบนี้? ระบบไม่โอนเงิน"))approve.mutate(decision);}}>อนุมัติรายการ</Button>}
           <Button variant="outline" disabled={busy} onClick={()=>{if(decision&&window.confirm("ยืนยันว่าไม่มีการโอนเงินจริงสำหรับรายการนี้และต้องการยกเลิก?"))cancel.mutate({...decision,attestNoTransfer:true});}}>ยกเลิก (ยังไม่ได้โอน)</Button>
         </div>
         {active.status==="approved"&&<div className="space-y-3 border rounded p-3"><p className="text-sm">บันทึกเฉพาะการโอนที่เสร็จจริงนอกระบบ ไม่ใช่คำสั่งโอน</p><label className="block text-sm">รหัสอ้างอิงรายการโอน<input className="block w-full rounded border bg-background p-2" value={reference} maxLength={100} onChange={e=>setReference(e.target.value)}/></label><label className="block text-sm">เวลาที่โอนจริง (ISO 8601 พร้อม +07:00)<input className="block w-full rounded border bg-background p-2" placeholder="2026-12-08T12:00:00+07:00" value={paidAt} onChange={e=>setPaidAt(e.target.value)}/></label><label className="block text-sm">ยอดโอนตามหลักฐาน (บาท)<input className="block w-full rounded border bg-background p-2" inputMode="decimal" value={amount} onChange={e=>setAmount(e.target.value)}/></label><Button disabled={busy||!fresh||!data.policyEnabled||bahtInputToSatang(amount)!==active.amountSatang||reference.trim().length<6||!paidAt} onClick={()=>{if(decision&&window.confirm("ยืนยันว่าตรวจหลักฐานการโอนภายนอกเสร็จแล้ว และยอดตรงกัน?"))record.mutate({...decision,externalReference:reference,paidAt,amountSatang:bahtInputToSatang(amount)!,attestExternalTransfer:true});}}>บันทึกการโอนที่เกิดขึ้นแล้ว</Button></div>}
