@@ -1,4 +1,5 @@
 import { episodeEditorRevision, validateWriterEpisode, suggestWriterEpisodeNumber } from "./services/episodeEditorRevision";
+import { authorPayoutRouter } from "./authorPayoutRouter";
 import { authorDashboardRouter } from "./authorDashboardRouter";
 import { authorBankProfileRouter } from "./authorBankProfileRouter";
 import { authorRegistrationRouter } from "./authorRegistrationRouter";
@@ -608,6 +609,7 @@ const notificationsRouter = createNotificationsRouter({
 });
 
 export const appRouter = router({
+  authorPayout: authorPayoutRouter,
   authorDashboard: authorDashboardRouter,
   authorBankProfile: authorBankProfileRouter,
   authorRegistration: authorRegistrationRouter,

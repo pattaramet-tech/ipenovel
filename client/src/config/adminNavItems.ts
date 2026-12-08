@@ -69,6 +69,11 @@ export const adminNavSections: NavSection[] = [
         icon: Wallet,
       },
       {
+        label: "ตรวจสอบยอดจ่ายนักเขียน",
+        href: "/admin/author-payouts",
+        icon: Wallet,
+      },
+      {
         label: "จัดการนักเขียน",
         href: "/admin/author-registrations",
         icon: Users,

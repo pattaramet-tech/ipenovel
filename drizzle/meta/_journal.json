@@ -568,6 +568,13 @@
       "when": 1795000009000,
       "tag": "0080_author_settlements",
       "breakpoints": true
+    },
+    {
+      "idx": 81,
+      "version": "5",
+      "when": 1795000010000,
+      "tag": "0081_author_payout_records",
+      "breakpoints": true
     }
   ]
 }

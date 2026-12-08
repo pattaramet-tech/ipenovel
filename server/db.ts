@@ -20,6 +20,8 @@ import {
   authorBankProfiles,
   authorRevenueRateChanges,
   authorEarningsLedger,
+  authorPayoutReviews,
+  authorPayoutEvents,
   authorSettlements,
   authorEarningsReversals,
   authorRegistrations,
@@ -8703,6 +8705,7 @@ const ACCOUNT_RECOVERY_USER_OWNED_DATA_CHECKS: Array<{
   table: string;
   check: (userId: number, db: any) => Promise<number>;
 }> = [
+  { table:"authorPayoutReviews", check: async (userId, db) => (await db.select({id:authorPayoutReviews.id}).from(authorPayoutReviews).where(eq(authorPayoutReviews.authorUserId,userId)).limit(1)).length },
   { table:"authorSettlements", check: async (userId, db) => (await db.select({id:authorSettlements.id}).from(authorSettlements).where(eq(authorSettlements.authorUserId,userId)).limit(1)).length },
   { table:"authorEarningsLedger", check: async (userId, db) => (await db.select({id:authorEarningsLedger.id}).from(authorEarningsLedger).where(eq(authorEarningsLedger.authorUserId,userId)).limit(1)).length },
   { table:"authorRevenueRateChanges", check: async (userId, db) => (await db.select({id:authorRevenueRateChanges.id}).from(authorRevenueRateChanges).where(eq(authorRevenueRateChanges.userId,userId)).limit(1)).length },
@@ -9057,6 +9060,7 @@ const ACCOUNT_MERGE_TABLE_CHECKS: AccountMergeTableCheck[] = [
   },
 
   // ---- user_owned (direct) ----
+  { table:"authorPayoutReviews", category:"user_owned", userIdColumnName:"authorUserId", countFor:plainUserIdCount(authorPayoutReviews,authorPayoutReviews.authorUserId) },
   { table:"authorSettlements", category:"user_owned", userIdColumnName:"authorUserId", countFor:plainUserIdCount(authorSettlements,authorSettlements.authorUserId) },
   { table:"authorEarningsLedger", category:"user_owned", userIdColumnName:"authorUserId", countFor:plainUserIdCount(authorEarningsLedger,authorEarningsLedger.authorUserId) },
   { table:"authorRevenueRateChanges", category:"user_owned", userIdColumnName:"userId", countFor:plainUserIdCount(authorRevenueRateChanges,authorRevenueRateChanges.userId) },
@@ -9632,6 +9636,9 @@ export const ADMIN_USER_DELETE_CHECKS: Array<{
   { table: "adminGiftEntitlements", reference: "Admin Gift Entitlements", category: "economic", from: adminGiftEntitlements, condition: (id) => eq(adminGiftEntitlements.userId, id) },
   { table: "adminGiftWalletAdjustments", reference: "Admin Gift Wallet Adjustments", category: "economic", from: adminGiftWalletAdjustments, condition: (id) => eq(adminGiftWalletAdjustments.targetUserId, id) },
 
+  { table:"authorPayoutReviews", reference:"Author Payout Review", category:"user_owned", from:authorPayoutReviews, condition:id=>eq(authorPayoutReviews.authorUserId,id), coversColumns:["authorUserId"] },
+  { table:"authorPayoutReviews", reference:"Author Payout Reviewer", category:"audit_or_actor", from:authorPayoutReviews, condition:id=>eq(authorPayoutReviews.actorAdminId,id), coversColumns:["actorAdminId"] },
+  { table:"authorPayoutEvents", reference:"Author Payout Decision Actor", category:"audit_or_actor", from:authorPayoutEvents, condition:id=>eq(authorPayoutEvents.actorAdminId,id), coversColumns:["actorAdminId"] },
   { table:"authorSettlements", reference:"Author Settlement", category:"user_owned", from:authorSettlements, condition:id=>eq(authorSettlements.authorUserId,id), coversColumns:["authorUserId"] },
   { table:"authorSettlements", reference:"Author Settlement Admin", category:"audit_or_actor", from:authorSettlements, condition:id=>eq(authorSettlements.actorAdminId,id), coversColumns:["actorAdminId"] },
   { table:"authorEarningsReversals", reference:"Author Reversal Admin", category:"audit_or_actor", from:authorEarningsReversals, condition:id=>eq(authorEarningsReversals.actorAdminId,id), coversColumns:["actorAdminId"] },

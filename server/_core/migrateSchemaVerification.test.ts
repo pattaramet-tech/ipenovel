@@ -80,11 +80,17 @@ describe("findMissingSchemaObjects - required object lists", () => {
       "authorEarningsReversals",
       "authorSettlements",
       "authorSettlementEntries",
+      "authorPayoutReviews",
+      "authorPayoutEvents",
+      "authorPayoutClaims",
     ]);
   });
 
   it("requires coupons.maxDiscountAmount/scope/ownerUserId and the daily check-in point-reward columns", () => {
     expect(REQUIRED_COLUMNS).toEqual([
+      ...["id","authorUserId","actorAdminId","amountSatang","bankRevision","settlementIds","digest","createdAt"].map(column => ({table:"authorPayoutReviews",column})),
+      ...["reviewId","stage","kind","actorAdminId","externalReference","paidAt","createdAt"].map(column => ({table:"authorPayoutEvents",column})),
+      ...["settlementId","reviewId"].map(column => ({table:"authorPayoutClaims",column})),
       ...["ledgerId","refundTransactionId","actorAdminId","periodStart","recognizedAt","refundSatang","authorSatang","websiteSatang","createdAt"].map(column => ({table:"authorEarningsReversals",column})),
       ...["id","authorUserId","actorAdminId","periodStart","periodEnd","coverage","digest","firstCapturedAt","saleCount","reversalCount","lateCount","unresolvedAttributionCount","grossSatang","couponSatang","pointsSatang","netSatang","authorSatang","websiteSatang","refundSatang","reversedAuthorSatang","reversedWebsiteSatang","settledAuthorSatang","closedAt"].map(column => ({table:"authorSettlements",column})),
       ...["id","settlementId","ledgerId","reversalLedgerId"].map(column => ({table:"authorSettlementEntries",column})),
@@ -131,6 +137,11 @@ describe("findMissingSchemaObjects - required object lists", () => {
 
   it("requires coupons_ownerUserId_idx plus the dailyCheckins indexes and reward-grant idempotency guards", () => {
     expect(REQUIRED_INDEXES.map((i) => i.index)).toEqual([
+      "authorPayoutReviews_author_idx",
+      "authorPayoutEvents_reference_unique",
+      "authorPayoutClaims_review_idx",
+      "PRIMARY",
+      "PRIMARY",
       "authorEarningsReversals_refund_idx",
       "authorEarningsReversals_period_idx",
       "authorSettlements_author_period_unique",

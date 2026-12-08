@@ -4,12 +4,11 @@ import {useAuth} from "@/_core/hooks/useAuth";
 import {trpc} from "@/lib/trpc";
 import {Button} from "@/components/ui/button";
 import {Card} from "@/components/ui/card";
+import AuthorPayoutHistory from "./AuthorPayoutHistory";
 
 const options={gcTime:0,staleTime:0,refetchOnMount:"always" as const,retry:false};
-export function formatAuthorMoney(satang:string){
-  const n=BigInt(satang),negative=n<BigInt(0),v=(negative?-n:n).toString().padStart(3,"0");
-  return (negative?"−":"")+"฿"+v.slice(0,-2).replace(/\B(?=(\d{3})+(?!\d))/g,",")+"."+v.slice(-2);
-}
+import {formatAuthorMoney} from "./authorMoney";
+export {formatAuthorMoney} from "./authorMoney";
 const sourceName=(s:string|null)=>s==="wallet_chapter"?"รายบท (ซื้อโดยตรง)":s==="order_item"?"ผ่านคำสั่งซื้อ (รวมแพ็ก/อัปเกรด)":"รวมทุกแหล่ง";
 function previousPeriod(start:string){
   if(start.endsWith("-16"))return start.slice(0,7)+"-01";
@@ -78,6 +77,7 @@ function Dashboard({accountId}:{accountId:number}){
       <section className="space-y-3"><h2 className="text-lg font-semibold">อัตราส่วนแบ่ง</h2><div className="grid grid-cols-2 gap-3"><Metric label="ปัจจุบัน" value={(d.rate.current.shareBps/100)+"%"}/><Metric label={"งวดถัดไป "+d.rate.next.effectiveDate} value={(d.rate.next.shareBps/100)+"%"}/></div><p className="text-xs text-muted-foreground">อัตราใหม่ไม่เปลี่ยนยอดที่บันทึกแล้ว</p></section>
     </>}
     <SettlementHistory accountId={accountId}/>
+    <AuthorPayoutHistory accountId={accountId}/>
     <section className="space-y-3"><h2 className="text-lg font-semibold">บัญชีรับเงิน</h2><Card className="p-4">{bank.isError?<ErrorNotice retry={bank.refetch}/>:bank.isFetching||!bank.data?<p role="status">กำลังโหลดบัญชี...</p>:bank.data.configured?<><p>{bank.data.bankName}</p><p className="font-semibold tabular-nums">•••• {bank.data.last4}</p><p className="text-xs text-muted-foreground">แสดงเฉพาะ 4 หลักท้าย · ยังไม่มีการจ่ายเงินจริง</p></>:<p>ยังไม่มีข้อมูลบัญชีรับเงิน</p>}</Card></section>
   </main>;
 }
