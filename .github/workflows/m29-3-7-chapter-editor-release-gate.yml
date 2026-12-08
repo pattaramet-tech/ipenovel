@@ -199,6 +199,7 @@ jobs:
           server/services/authorEarningsLedger.integration.test.ts
           server/services/authorSettlements.integration.test.ts
           server/services/authorDashboard.integration.test.ts
+          server/episodeWriterEditor.integration.test.ts
           server/services/authorEarningsOcr.integration.test.ts
 
       - name: Package Split bounded inventory integration qualification
@@ -412,6 +413,7 @@ jobs:
           server/services/authorEarningsLedger.integration.test.ts
           server/services/authorSettlements.integration.test.ts
           server/services/authorDashboard.integration.test.ts
+          server/episodeWriterEditor.integration.test.ts
           server/services/authorEarningsOcr.integration.test.ts
 
       - name: Package Split bounded inventory integration qualification (MariaDB)

@@ -28,6 +28,7 @@ import {
 interface AdminLayoutProps {
   children: React.ReactNode;
   compactTheme?: boolean;
+  focusMode?: boolean;
 }
 
 /** A small, centered, non-alarming placeholder shown while auth is resolving or a redirect is about to happen - never "Access Denied", which would otherwise flash for every legitimately logged-in admin on every fresh page load. */
@@ -42,7 +43,7 @@ function CenteredStatus({ text }: { text: string }) {
   );
 }
 
-export default function AdminLayout({ children, compactTheme = false }: AdminLayoutProps) {
+export default function AdminLayout({ children, compactTheme = false, focusMode = false }: AdminLayoutProps) {
   // Every admin page renders through this one layout, so setting
   // noindex,nofollow here covers the entire /admin/* section in one place
   // instead of touching each of the 20+ individual admin page components.
@@ -249,6 +250,8 @@ export default function AdminLayout({ children, compactTheme = false }: AdminLay
       </div>
     </>
   );
+
+  if (focusMode) return <main className="min-h-screen min-w-0 bg-background p-3 sm:p-6">{children}</main>;
 
   return (
     <div className={`min-h-screen overflow-x-clip bg-slate-50 ${compactTheme ? "dark:bg-background dark:text-foreground" : ""}`}>
