@@ -82,7 +82,7 @@ export default function AuthorWorkspacePage() {
     <main className="mx-auto max-w-5xl space-y-6 p-6" data-testid="author-workspace">
       <h1 className="text-2xl font-semibold">My Workspace</h1>
       <p className="text-sm text-muted-foreground">Edit, check, approve, and stage your own novels.</p>
-      <Link href="/admin/novels" className="text-sm underline">Manage my novels</Link>
+      <div className="flex flex-wrap gap-3"><Link href="/admin/novels" className="text-sm underline">Manage my novels</Link><Link href="/author/dashboard" className="text-sm underline">รายได้ของฉัน</Link></div>
       {workspaces.isLoading && <p role="status">Loading owned workspaces…</p>}
       {workspaces.isError && <p role="alert">Could not load your workspaces.</p>}
       {!workspaces.isLoading && !workspaces.isError && workspaceRows.length === 0 &&

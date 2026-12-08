@@ -278,6 +278,7 @@ export default function Navbar() {
     ...(user?.role === "admin" ? [{ label: t("nav.admin"), href: "/admin", icon: Settings }] : []),
     ...(user?.role === "author" ? [
             { label: "My Novels", href: "/admin/novels", icon: BookOpen },
+            { label: language === "th" ? "รายได้ของฉัน" : "My Earnings", href: "/author/dashboard", icon: Wallet },
             { label: "My Workspace", href: "/workspace", icon: BookOpen },
           ] : []),
   ];
@@ -620,6 +621,12 @@ export default function Navbar() {
                 </button>
               )}
 
+              {user?.role === "author" && (
+                <button onClick={()=>{navigateFromMenu("/author/dashboard",mobileToggleRef.current);setMobileMenuOpen(false);}}
+                  className="flex items-center gap-3 px-4 py-3 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-50 font-medium transition text-sm">
+                  <Wallet className="w-4 h-4" /> {language==="th"?"รายได้ของฉัน":"My Earnings"}
+                </button>
+              )}
               {/* Divider */}
               <div className="border-t border-slate-100 my-2" />
 
