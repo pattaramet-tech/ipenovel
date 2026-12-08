@@ -195,6 +195,16 @@ export async function quoteCartPricing(
     throw new Error("Invalid user ID");
   }
 
+  // Reject stale carts before quoting or creating a new order. Historical
+  // orders and their already-recorded entitlements are not rewritten.
+  const episodeIds = Array.from(new Set<number>(cartItems.filter(item => item.episodeId).map(item => item.episodeId)));
+  if (episodeIds.length) {
+    const states = await db.getEpisodePublicationStates(episodeIds, tx);
+    if (states.length !== episodeIds.length || states.some(row => row.isPublished !== true)) {
+      throw new Error("Some items in your cart are no longer available. Please refresh your cart.");
+    }
+  }
+
   // Check for already purchased episodes
   for (const item of cartItems) {
     if (item.episodeId) {

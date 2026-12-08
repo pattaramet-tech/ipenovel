@@ -378,6 +378,19 @@ describe("package-owner entitlement and the pay guard", () => {
     expect(row.canRead).toBe(true);
   });
 
+  it("R6: package ownership never exposes unpublished split chapters; publication restores access", async () => {
+    const { novelId, packageId } = await createPackageWorld();
+    const result = await splitPackage(packageId, "5", false);
+    const owner = await createTestUser();
+    await seedOrderOwnership(owner.id, novelId, packageId);
+    const chapterId = result.createdEpisodeIds[0];
+    expect(await canReadEpisode(owner.id, chapterId)).toBe(false);
+    await expect(caller({ id: owner.id, role: "user" }).reader.getEpisode({ episodeId: chapterId })).rejects.toMatchObject({ code: "NOT_FOUND" });
+    expect(await canReadEpisode(owner.id, packageId)).toBe(true);
+    await testDb.update(episodesTable).set({ isPublished: true, publishedAt: new Date() }).where(eq(episodesTable.id, chapterId));
+    expect(await canReadEpisode(owner.id, chapterId)).toBe(true);
+  });
+
   it("wallet purchase of a chapter the user owns via package is refused - no debit, no purchase row", async () => {
     const { novelId, packageId } = await createPackageWorld();
     const result = await splitPackage(packageId, "5", true);

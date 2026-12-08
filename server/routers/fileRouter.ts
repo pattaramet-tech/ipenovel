@@ -23,16 +23,15 @@ export const fileRouter = router({
         // getEpisodeDownloadUrl; a PAID download additionally requires this
         // session to hold the reading lease (no auto-acquire).
         const episode = await db.getEpisodeById(input.episodeId);
-        if (episode) {
-          const leaseGate = await leaseService.evaluatePaidRead({
-            user: ctx.user,
-            authSession: ctx.authSession,
-            isFree: episode.isFree === true,
-            autoAcquire: false,
-          });
-          if (!leaseGate.allowed) {
-            throw new Error("Reading session required for this download.");
-          }
+        if (!episode || episode.isPublished !== true) throw new Error("Episode not found");
+        const leaseGate = await leaseService.evaluatePaidRead({
+          user: ctx.user,
+          authSession: ctx.authSession,
+          isFree: episode.isFree === true,
+          autoAcquire: false,
+        });
+        if (!leaseGate.allowed) {
+          throw new Error("Reading session required for this download.");
         }
         const url = await fileService.getEpisodeDownloadUrl(ctx.user.id, input.episodeId);
         return { downloadUrl: url };

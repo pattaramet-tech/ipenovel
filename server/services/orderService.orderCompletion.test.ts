@@ -20,6 +20,18 @@ let currentOrder: Record<string, unknown>;
 const notificationEvents: Array<Record<string, unknown>> = [];
 const notificationOutbox: Array<Record<string, unknown>> = [];
 let failNotificationInsert = false;
+let failEarnings = false;
+let earningsRecorded = false;
+
+// This receipt-producer unit fixture has no real financial line items.
+// Author earnings are verified separately against the real database.
+vi.mock("./authorEarningsLedger", () => ({
+  recordOrderEarnings: vi.fn(async (_tx: unknown, orderId: number) => {
+    if (currentOrder.id !== orderId || currentOrder.status !== "approved" || currentOrder.paymentStatus !== "approved") throw Error("Mock order must be approved first");
+    if (failEarnings) throw Error("earnings fixture failure");
+    earningsRecorded = true;
+  }),
+}));
 
 // The factory only closes over hoisted function declarations and lazily-read
 // module state (standard vitest hoisting rules).
@@ -58,6 +70,7 @@ vi.mock("../db", () => {
         return {
           values(values: Record<string, unknown>) {
             if (name === "notificationEvents") {
+              if (!earningsRecorded) throw Error("Receipt emitted before earnings");
               if (failNotificationInsert) throw new Error("notification insert infra failure");
               notificationEvents.push(values);
               return Promise.resolve({ insertId: notificationEvents.length });
@@ -80,7 +93,7 @@ vi.mock("../db", () => {
     transaction: vi.fn(async (fn: (tx: any) => Promise<unknown>) => fn(makeTx())),
     getDb: vi.fn(async () => ({ transaction: async (fn: (tx: any) => Promise<unknown>) => fn(makeTx()) })),
     updatePayment: vi.fn(async () => ({})),
-    updateOrder: vi.fn(async () => ({})),
+    updateOrder: vi.fn(async (_id: number, values: Record<string, unknown>) => { currentOrder = { ...currentOrder, ...values }; return {}; }),
     approvePayment: vi.fn(async () => ({})),
     recordOrderHistory: vi.fn(async () => ({})),
     getOrderById: vi.fn(async (_orderId: number, _tx?: any) => currentOrder),
@@ -114,6 +127,8 @@ beforeEach(() => {
   notificationEvents.length = 0;
   notificationOutbox.length = 0;
   failNotificationInsert = false;
+  failEarnings = false;
+  earningsRecorded = false;
 });
 
 async function importServiceWithFlags(notificationsEnabled: string) {
@@ -168,6 +183,14 @@ describe("P3-B order_completed emission through approvePaymentInTx", () => {
     const service = await importServiceWithFlags("");
     const result = await service.approvePayment(900, "7", undefined);
     expect(result.message).toContain("approved successfully");
+    expect(notificationEvents).toHaveLength(0);
+    expect(notificationOutbox).toHaveLength(0);
+  });
+
+  it("does not emit if the earnings producer fails", async () => {
+    const service = await importServiceWithFlags("true");
+    failEarnings = true;
+    await expect(service.approvePayment(900, "7", undefined)).rejects.toThrow(/earnings fixture failure/);
     expect(notificationEvents).toHaveLength(0);
     expect(notificationOutbox).toHaveLength(0);
   });

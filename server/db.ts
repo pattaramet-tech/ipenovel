@@ -784,6 +784,13 @@ export async function getEpisodesByNovelId(novelId: number) {
  * either an N+1 loop of getEpisodeById() calls or shipping every episode's
  * full content over the wire for a page that never displays it.
  */
+/** Narrow publication check for cart pricing; never loads chapter text. */
+export async function getEpisodePublicationStates(episodeIds: number[], tx?: any): Promise<Array<{ id: number; isPublished: boolean }>> {
+  const database = tx || await getDb();
+  if (!database || episodeIds.length === 0) return [];
+  return database.select({ id: episodes.id, isPublished: episodes.isPublished }).from(episodes).where(inArray(episodes.id, episodeIds));
+}
+
 export async function getEpisodesByIdsLite(episodeIds: number[]) {
   const db = await getDb();
   if (!db || episodeIds.length === 0) return [];

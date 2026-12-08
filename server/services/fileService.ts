@@ -59,7 +59,7 @@ export async function uploadEpisodeFile(
 export async function getEpisodeDownloadUrl(userId: number, episodeId: number): Promise<string> {
   // Verify user has access to this episode
   const episode = await db.getEpisodeById(episodeId);
-  if (!episode) {
+  if (!episode || episode.isPublished !== true) {
     throw new Error("Episode not found");
   }
 
