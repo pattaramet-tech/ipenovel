@@ -125,6 +125,8 @@ jobs:
           server/services/authorEarningsDomain.test.ts
           server/services/authorSettlementDomain.test.ts
           server/services/authorEarningsWiring.test.ts
+          server/services/episodePurchaseService.purchaseId.test.ts
+          server/services/orderService.orderCompletion.test.ts
           server/services/earningsDeadlockRetry.test.ts
 
       # IPE-RELEASE-R02: the notification delivery write point refuses
@@ -392,6 +394,8 @@ jobs:
           server/services/authorEarningsDomain.test.ts
           server/services/authorSettlementDomain.test.ts
           server/services/authorEarningsWiring.test.ts
+          server/services/episodePurchaseService.purchaseId.test.ts
+          server/services/orderService.orderCompletion.test.ts
           server/services/earningsDeadlockRetry.test.ts
 
       # IPE-RELEASE-R02: the notification delivery merge boundary (guarded
