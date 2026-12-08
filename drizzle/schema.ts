@@ -885,6 +885,69 @@ export const walletTransactions = mysqlTable("walletTransactions", {
   createdAtIdx: index("walletTransactions_createdAt_idx").on(table.createdAt),
 }));
 
+export const authorEarningsReversals=mysqlTable("authorEarningsReversals",{
+  ledgerId:int("ledgerId").primaryKey(),
+  refundTransactionId:int("refundTransactionId").notNull(),
+  actorAdminId:int("actorAdminId").notNull(),
+  periodStart:varchar("periodStart",{length:10}).notNull(),
+  recognizedAt:timestamp("recognizedAt").notNull(),
+  refundSatang:decimal("refundSatang",{precision:14,scale:0}).notNull(),
+  authorSatang:decimal("authorSatang",{precision:14,scale:0}).notNull(),
+  websiteSatang:decimal("websiteSatang",{precision:14,scale:0}).notNull(),
+  createdAt:timestamp("createdAt").defaultNow().notNull(),
+},table=>({
+  ledgerFk:foreignKey({name:"authorEarningsReversals_ledger_fk",columns:[table.ledgerId],foreignColumns:[authorEarningsLedger.id]}).onDelete("restrict"),
+  refundFk:foreignKey({name:"authorEarningsReversals_refund_fk",columns:[table.refundTransactionId],foreignColumns:[walletTransactions.id]}).onDelete("restrict"),
+  actorFk:foreignKey({name:"authorEarningsReversals_actor_fk",columns:[table.actorAdminId],foreignColumns:[users.id]}).onDelete("restrict"),
+  refundIdx:index("authorEarningsReversals_refund_idx").on(table.refundTransactionId),
+  periodIdx:index("authorEarningsReversals_period_idx").on(table.periodStart,table.ledgerId),
+  integrity:check("authorEarningsReversals_check",sql`${table.refundSatang} > 0 AND ${table.authorSatang} >= 0 AND ${table.websiteSatang} >= 0 AND ${table.refundSatang} = ${table.authorSatang} + ${table.websiteSatang}`),
+}));
+export const authorSettlements=mysqlTable("authorSettlements",{
+  id:int("id").autoincrement().primaryKey(),
+  authorUserId:int("authorUserId").notNull(),
+  actorAdminId:int("actorAdminId").notNull(),
+  periodStart:varchar("periodStart",{length:10}).notNull(),
+  periodEnd:varchar("periodEnd",{length:10}).notNull(),
+  coverage:varchar("coverage",{length:24}).notNull(),
+  digest:char("digest",{length:64}).notNull(),
+  firstCapturedAt:timestamp("firstCapturedAt").notNull(),
+  saleCount:int("saleCount").notNull(),
+  reversalCount:int("reversalCount").notNull(),
+  lateCount:int("lateCount").notNull(),
+  unresolvedAttributionCount:int("unresolvedAttributionCount").notNull(),
+  grossSatang:decimal("grossSatang",{precision:22,scale:0}).notNull(),
+  couponSatang:decimal("couponSatang",{precision:22,scale:0}).notNull(),
+  pointsSatang:decimal("pointsSatang",{precision:22,scale:0}).notNull(),
+  netSatang:decimal("netSatang",{precision:22,scale:0}).notNull(),
+  authorSatang:decimal("authorSatang",{precision:22,scale:0}).notNull(),
+  websiteSatang:decimal("websiteSatang",{precision:22,scale:0}).notNull(),
+  refundSatang:decimal("refundSatang",{precision:22,scale:0}).notNull(),
+  reversedAuthorSatang:decimal("reversedAuthorSatang",{precision:22,scale:0}).notNull(),
+  reversedWebsiteSatang:decimal("reversedWebsiteSatang",{precision:22,scale:0}).notNull(),
+  settledAuthorSatang:decimal("settledAuthorSatang",{precision:22,scale:0}).notNull(),
+  closedAt:timestamp("closedAt").defaultNow().notNull(),
+},table=>({
+  authorFk:foreignKey({name:"authorSettlements_author_fk",columns:[table.authorUserId],foreignColumns:[users.id]}).onDelete("restrict"),
+  actorFk:foreignKey({name:"authorSettlements_actor_fk",columns:[table.actorAdminId],foreignColumns:[users.id]}).onDelete("restrict"),
+  authorPeriod:uniqueIndex("authorSettlements_author_period_unique").on(table.authorUserId,table.periodStart),
+  integrity:check("authorSettlements_check",sql`${table.saleCount} >= 0 AND ${table.reversalCount} >= 0 AND ${table.lateCount} >= 0 AND ${table.unresolvedAttributionCount} >= 0 AND ${table.grossSatang} >= 0 AND ${table.couponSatang} >= 0 AND ${table.pointsSatang} >= 0 AND ${table.netSatang} >= 0 AND ${table.authorSatang} >= 0 AND ${table.refundSatang} >= 0 AND ${table.reversedAuthorSatang} >= 0 AND ${table.reversedWebsiteSatang} >= 0 AND ${table.grossSatang} = ${table.couponSatang} + ${table.pointsSatang} + ${table.netSatang} AND ${table.netSatang} = ${table.authorSatang} + ${table.websiteSatang} AND ${table.refundSatang} = ${table.reversedAuthorSatang} + ${table.reversedWebsiteSatang} AND ${table.settledAuthorSatang} = ${table.authorSatang} - ${table.reversedAuthorSatang}`),
+}));
+export const authorSettlementEntries=mysqlTable("authorSettlementEntries",{
+  id:int("id").autoincrement().primaryKey(),
+  settlementId:int("settlementId").notNull(),
+  ledgerId:int("ledgerId"),
+  reversalLedgerId:int("reversalLedgerId"),
+},table=>({
+  settlementFk:foreignKey({name:"authorSettlementEntries_settlement_fk",columns:[table.settlementId],foreignColumns:[authorSettlements.id]}).onDelete("restrict"),
+  ledgerFk:foreignKey({name:"authorSettlementEntries_ledger_fk",columns:[table.ledgerId],foreignColumns:[authorEarningsLedger.id]}).onDelete("restrict"),
+  reversalFk:foreignKey({name:"authorSettlementEntries_reversal_fk",columns:[table.reversalLedgerId],foreignColumns:[authorEarningsReversals.ledgerId]}).onDelete("restrict"),
+  ledgerUnique:uniqueIndex("authorSettlementEntries_ledger_unique").on(table.ledgerId),
+  reversalUnique:uniqueIndex("authorSettlementEntries_reversal_unique").on(table.reversalLedgerId),
+  settlementIdx:index("authorSettlementEntries_settlement_idx").on(table.settlementId),
+  integrity:check("authorSettlementEntries_check",sql`(${table.ledgerId} IS NULL) <> (${table.reversalLedgerId} IS NULL)`),
+}));
+
 export type WalletTransaction = typeof walletTransactions.$inferSelect;
 export type InsertWalletTransaction = typeof walletTransactions.$inferInsert;
 

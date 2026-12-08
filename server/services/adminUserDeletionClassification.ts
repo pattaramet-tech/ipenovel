@@ -80,6 +80,9 @@ export type AdminUserDeletionColumnClassification = {
 };
 
 export const ADMIN_USER_DELETION_CLASSIFICATION: AdminUserDeletionColumnClassification[] = [
+  { table:"authorSettlements", column:"authorUserId", category:"user_owned", reference:"Author Settlement", reason:"Preserve immutable settlement." },
+  { table:"authorSettlements", column:"actorAdminId", category:"audit_or_actor", reference:"Author Settlement Admin", reason:"Preserve audit attribution." },
+  { table:"authorEarningsReversals", column:"actorAdminId", category:"audit_or_actor", reference:"Author Reversal Admin", reason:"Preserve audit attribution." },
   { table:"authorEarningsLedger", column:"authorUserId", category:"user_owned", reference:"Author Earnings Ledger", reason:"Preserve immutable financial attribution." },
   { table:"authorRevenueRateChanges", column:"userId", category:"user_owned", reference:"Author Revenue Rate", reason:"Preserve rate agreement history." },
   { table:"authorRevenueRateChanges", column:"actorAdminId", category:"audit_or_actor", reference:"Author Revenue Rate Admin", reason:"Preserve rate change actor attribution." },

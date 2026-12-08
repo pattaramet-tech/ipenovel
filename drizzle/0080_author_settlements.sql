@@ -1,0 +1,61 @@
+CREATE TABLE IF NOT EXISTS `authorEarningsReversals` (
+  `ledgerId` INT NOT NULL PRIMARY KEY,
+  `refundTransactionId` INT NOT NULL,
+  `actorAdminId` INT NOT NULL,
+  `periodStart` VARCHAR(10) NOT NULL,
+  `recognizedAt` TIMESTAMP NOT NULL,
+  `refundSatang` DECIMAL(14,0) NOT NULL,
+  `authorSatang` DECIMAL(14,0) NOT NULL,
+  `websiteSatang` DECIMAL(14,0) NOT NULL,
+  `createdAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT `authorEarningsReversals_ledger_fk` FOREIGN KEY (`ledgerId`) REFERENCES `authorEarningsLedger` (`id`) ON DELETE RESTRICT,
+  CONSTRAINT `authorEarningsReversals_refund_fk` FOREIGN KEY (`refundTransactionId`) REFERENCES `walletTransactions` (`id`) ON DELETE RESTRICT,
+  CONSTRAINT `authorEarningsReversals_actor_fk` FOREIGN KEY (`actorAdminId`) REFERENCES `users` (`id`) ON DELETE RESTRICT,
+  INDEX `authorEarningsReversals_refund_idx` (`refundTransactionId`),
+  INDEX `authorEarningsReversals_period_idx` (`periodStart`,`ledgerId`),
+  CONSTRAINT `authorEarningsReversals_check` CHECK (`refundSatang` > 0 AND `authorSatang` >= 0 AND `websiteSatang` >= 0 AND `refundSatang` = `authorSatang` + `websiteSatang`)
+);
+--> statement-breakpoint
+CREATE TABLE IF NOT EXISTS `authorSettlements` (
+  `id` INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  `authorUserId` INT NOT NULL,
+  `actorAdminId` INT NOT NULL,
+  `periodStart` VARCHAR(10) NOT NULL,
+  `periodEnd` VARCHAR(10) NOT NULL,
+  `coverage` VARCHAR(24) NOT NULL,
+  `digest` CHAR(64) NOT NULL,
+  `firstCapturedAt` TIMESTAMP NOT NULL,
+  `saleCount` INT NOT NULL,
+  `reversalCount` INT NOT NULL,
+  `lateCount` INT NOT NULL,
+  `unresolvedAttributionCount` INT NOT NULL,
+  `grossSatang` DECIMAL(22,0) NOT NULL,
+  `couponSatang` DECIMAL(22,0) NOT NULL,
+  `pointsSatang` DECIMAL(22,0) NOT NULL,
+  `netSatang` DECIMAL(22,0) NOT NULL,
+  `authorSatang` DECIMAL(22,0) NOT NULL,
+  `websiteSatang` DECIMAL(22,0) NOT NULL,
+  `refundSatang` DECIMAL(22,0) NOT NULL,
+  `reversedAuthorSatang` DECIMAL(22,0) NOT NULL,
+  `reversedWebsiteSatang` DECIMAL(22,0) NOT NULL,
+  `settledAuthorSatang` DECIMAL(22,0) NOT NULL,
+  `closedAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT `authorSettlements_author_fk` FOREIGN KEY (`authorUserId`) REFERENCES `users` (`id`) ON DELETE RESTRICT,
+  CONSTRAINT `authorSettlements_actor_fk` FOREIGN KEY (`actorAdminId`) REFERENCES `users` (`id`) ON DELETE RESTRICT,
+  UNIQUE INDEX `authorSettlements_author_period_unique` (`authorUserId`,`periodStart`),
+  CONSTRAINT `authorSettlements_check` CHECK (`saleCount` >= 0 AND `reversalCount` >= 0 AND `lateCount` >= 0 AND `unresolvedAttributionCount` >= 0 AND `grossSatang` >= 0 AND `couponSatang` >= 0 AND `pointsSatang` >= 0 AND `netSatang` >= 0 AND `authorSatang` >= 0 AND `refundSatang` >= 0 AND `reversedAuthorSatang` >= 0 AND `reversedWebsiteSatang` >= 0 AND `grossSatang` = `couponSatang` + `pointsSatang` + `netSatang` AND `netSatang` = `authorSatang` + `websiteSatang` AND `refundSatang` = `reversedAuthorSatang` + `reversedWebsiteSatang` AND `settledAuthorSatang` = `authorSatang` - `reversedAuthorSatang`)
+);
+--> statement-breakpoint
+CREATE TABLE IF NOT EXISTS `authorSettlementEntries` (
+  `id` INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  `settlementId` INT NOT NULL,
+  `ledgerId` INT NULL,
+  `reversalLedgerId` INT NULL,
+  CONSTRAINT `authorSettlementEntries_settlement_fk` FOREIGN KEY (`settlementId`) REFERENCES `authorSettlements` (`id`) ON DELETE RESTRICT,
+  CONSTRAINT `authorSettlementEntries_ledger_fk` FOREIGN KEY (`ledgerId`) REFERENCES `authorEarningsLedger` (`id`) ON DELETE RESTRICT,
+  CONSTRAINT `authorSettlementEntries_reversal_fk` FOREIGN KEY (`reversalLedgerId`) REFERENCES `authorEarningsReversals` (`ledgerId`) ON DELETE RESTRICT,
+  UNIQUE INDEX `authorSettlementEntries_ledger_unique` (`ledgerId`),
+  UNIQUE INDEX `authorSettlementEntries_reversal_unique` (`reversalLedgerId`),
+  INDEX `authorSettlementEntries_settlement_idx` (`settlementId`),
+  CONSTRAINT `authorSettlementEntries_check` CHECK ((`ledgerId` IS NULL) <> (`reversalLedgerId` IS NULL))
+);

@@ -1,0 +1,258 @@
+import {beforeAll,describe,it,expect} from "vitest";
+import {and,eq} from "drizzle-orm";
+import {authorEarningsLedger,authorEarningsReversals,authorSettlements,authorSettlementEntries,novels,episodes,users,walletAccounts,walletTransactions,episodePurchases,orders,payments,pointsTransactions} from "../../drizzle/schema";
+import * as db from "../db";
+import {appRouter} from "../routers";
+import type {TrpcContext} from "../_core/context";
+import {ensureVerifiedTestDb} from "../test-helpers/testDb";
+import {createTestUser,createTestNovel,createTestEpisode,createTestCoupon} from "../test-helpers/fixtures";
+import {purchaseEpisodeWithWallet} from "./episodePurchaseService";
+import {earningsPeriod} from "./authorEarningsDomain";
+const caller=(id:number|null,role:"user"|"author"|"admin"="user")=>appRouter.createCaller({user:id===null?null:{id,role} as TrpcContext["user"],req:{protocol:"https",headers:{}} as TrpcContext["req"],res:{} as TrpcContext["res"]});
+const P1="2001-01-01",P2="2001-01-16",P3="2001-02-01";
+const at=(period:string)=>new Date(period+"T12:00:00+07:00");
+async function world(){
+  const conn=await ensureVerifiedTestDb();
+  const author=(await createTestUser({role:"author"})).id,admin=(await createTestUser({role:"admin"})).id;
+  const novel=(await createTestNovel()).id;
+  await conn.update(novels).set({authorUserId:author}).where(eq(novels.id,novel));
+  return {conn,author,admin,novel,api:caller(admin,"admin").authorRegistration};
+}
+type World=Awaited<ReturnType<typeof world>>;
+// Isolated fixture only: exercise actual purchase, then date the synthetic
+// receipt/debit/purchase to a closed period. Never mutate real ledger data.
+async function sale(w:World,period=P1,price="100.00"){
+  const buyer=(await createTestUser()).id;
+  const episode=(await createTestEpisode(w.novel,{price})).id;
+  await db.getOrCreateWalletAccount(buyer);
+  await w.conn.update(walletAccounts).set({balance:"300.00"}).where(eq(walletAccounts.userId,buyer));
+  const result=await purchaseEpisodeWithWallet(buyer,episode);
+  expect(result.success).toBe(true);
+  const [l]=await w.conn.select().from(authorEarningsLedger).where(and(eq(authorEarningsLedger.sourceType,"wallet_chapter"),eq(authorEarningsLedger.sourceId,result.episodePurchaseId!)));
+  expect(l.authorUserId).toBe(w.author);
+  await w.conn.update(authorEarningsLedger).set({periodStart:period,recognizedAt:at(period),createdAt:at(period)}).where(eq(authorEarningsLedger.id,l.id));
+  await w.conn.update(walletTransactions).set({createdAt:at(period)}).where(eq(walletTransactions.id,l.walletTransactionId!));
+  await w.conn.update(episodePurchases).set({purchasedAt:at(period)}).where(eq(episodePurchases.id,l.sourceId));
+  const [ledger]=await w.conn.select().from(authorEarningsLedger).where(eq(authorEarningsLedger.id,l.id));
+  return {buyer,episode,ledger};
+}
+async function refund(w:World,s:Awaited<ReturnType<typeof sale>>,period=P2,amount="100.00"){
+  const [wallet]=await w.conn.select().from(walletAccounts).where(eq(walletAccounts.userId,s.buyer));
+  const after=(Number(wallet.balance)+Number(amount)).toFixed(2);
+  // Fixture represents a previously completed wallet refund, not a refund API.
+  const [{id}]=await w.conn.insert(walletTransactions).values({userId:s.buyer,type:"refund",amount,balanceBefore:wallet.balance,balanceAfter:after,referenceType:"episode_purchase",referenceId:s.episode,createdAt:at(period)}).$returningId();
+  await w.conn.update(walletAccounts).set({balance:after}).where(eq(walletAccounts.userId,s.buyer));
+  return id;
+}
+const input=(w:World,periodStart=P1)=>({expectedAccountId:w.admin,userId:w.author,periodStart});
+const closeInput=(w:World,expectedDigest:string,periodStart=P1)=>({...input(w,periodStart),expectedDigest,confirmed:true as const,acknowledgeProspective:true as const,acknowledgeUnattributed:true as const});
+async function close(w:World,period=P1){
+  const {preview}=await w.api.settlementPreview(input(w,period));
+  expect(preview?.blockers).toEqual([]);
+  return w.api.settlementClose(closeInput(w,preview!.digest,period));
+}
+describe("AUTHOR-07 settlement on real isolated DB",()=>{
+  beforeAll(async()=>{await ensureVerifiedTestDb();});
+  it("closes only captured evidence, stale preview rejected, concurrent close idempotent, late sales carry forward",async()=>{
+    const w=await world();
+    const s=await sale(w);
+    const first=await w.api.settlementPreview(input(w));
+    expect(first.preview).toMatchObject({coverage:"prospective_only",saleCount:1,settledAuthorSatang:"5000",blockers:[],payoutReady:false});
+    const s2=await sale(w,P1,"20.00");
+    await expect(w.api.settlementClose(closeInput(w,first.preview!.digest))).rejects.toMatchObject({code:"CONFLICT",message:"SETTLEMENT_PREVIEW_CHANGED"});
+    const next=await w.api.settlementPreview(input(w));
+    const confirm=closeInput(w,next.preview!.digest);
+    const results=await Promise.all([w.api.settlementClose(confirm),w.api.settlementClose(confirm)]);
+    expect(results.filter(r=>!r.replayed)).toHaveLength(1);
+    expect(results[0].settlement.id).toBe(results[1].settlement.id);
+    const receipt=results[0].settlement;
+    expect(receipt).toMatchObject({authorUserId:w.author,saleCount:2,settledAuthorSatang:"6000",actorAdminId:w.admin,coverage:"prospective_only"});
+    const evidence=await w.api.settlementDetails({expectedAccountId:w.admin,userId:w.author,settlementId:receipt.id});
+    expect(evidence.rows.map(r=>r.entry.ledgerId).sort()).toEqual([s.ledger.id,s2.ledger.id].sort());
+    const late=await sale(w,P1,"40.00");
+    const later=await close(w,P2);
+    expect(later.settlement).toMatchObject({saleCount:1,lateCount:1,settledAuthorSatang:"2000"});
+    expect((await w.api.settlementDetails({expectedAccountId:w.admin,userId:w.author,settlementId:later.settlement.id})).rows[0].entry.ledgerId).toBe(late.ledger.id);
+    expect((await w.api.settlementPreview(input(w))).closed).toEqual(receipt);
+    await expect(w.conn.insert(authorSettlementEntries).values({settlementId:later.settlement.id,ledgerId:s.ledger.id})).rejects.toThrow();
+    expect(await w.conn.select().from(authorEarningsLedger).where(eq(authorEarningsLedger.id,s.ledger.id))).toEqual([s.ledger]);
+    expect(await db.findAccountRecoveryUserOwnedData(w.author,0)).toContainEqual({table:"authorSettlements",count:1});
+    expect((await db.getAdminUserDeleteAssessment(w.author)).blockers).toEqual(expect.arrayContaining([expect.objectContaining({table:"authorSettlements"})]));
+    expect((await db.getAdminUserDeleteAssessment(w.admin)).blockers).toEqual(expect.arrayContaining([expect.objectContaining({table:"authorSettlements"})]));
+  });
+  it("imports verified full wallet reversal once and preserves a prior close and wallet balance",async()=>{
+    const w=await world(),s=await sale(w);
+    const first=(await close(w)).settlement;
+    const refundId=await refund(w,s);
+    const before=await w.api.settlementPreview(input(w,P2));
+    expect(before.preview?.blockers).toContain("UNRECONCILED_WALLET_REFUND");
+    const p=await w.api.refundPreview({expectedAccountId:w.admin,refundTransactionId:refundId});
+    expect(p.rows).toEqual([{ledgerId:s.ledger.id,authorUserId:w.author,refundSatang:"10000",authorSatang:"5000",websiteSatang:"5000"}]);
+    const req={expectedAccountId:w.admin,refundTransactionId:refundId,expectedDigest:p.digest,confirmed:true as const};
+    await expect(w.api.refundImport({...req,expectedDigest:"a".repeat(64)})).rejects.toMatchObject({code:"CONFLICT"});
+    const walletBefore=await w.conn.select().from(walletAccounts).where(eq(walletAccounts.userId,s.buyer));
+    const results=await Promise.all([w.api.refundImport(req),w.api.refundImport(req)]);
+    expect(results.filter(r=>!r.replayed)).toHaveLength(1);
+    const reversals=await w.conn.select().from(authorEarningsReversals).where(eq(authorEarningsReversals.ledgerId,s.ledger.id));
+    expect(reversals).toHaveLength(1);
+    expect(reversals[0]).toMatchObject({actorAdminId:w.admin,refundTransactionId:refundId,periodStart:P2,authorSatang:"5000"});
+    const second=(await close(w,P2)).settlement;
+    expect(second).toMatchObject({saleCount:0,reversalCount:1,settledAuthorSatang:"-5000"});
+    expect((await w.api.settlementPreview(input(w))).closed).toEqual(first);
+    expect(await w.conn.select().from(walletAccounts).where(eq(walletAccounts.userId,s.buyer))).toEqual(walletBefore);
+    expect(await w.conn.select().from(authorEarningsLedger).where(eq(authorEarningsLedger.id,s.ledger.id))).toEqual([s.ledger]);
+    expect((await w.api.settlementPreview(input(w,P3))).preview?.blockers).toContain("NO_UNALLOCATED_EVIDENCE");
+  });
+  it("holds partial and duplicate refunds, rejects an uncaptured legacy debit",async()=>{
+    const w=await world(),s=await sale(w);
+    const id=await refund(w,s,P1,"25.00");
+    await expect(w.api.refundPreview({expectedAccountId:w.admin,refundTransactionId:id})).rejects.toMatchObject({code:"CONFLICT",message:"PARTIAL_OR_UNVERIFIED_REFUND"});
+    const p=await w.api.settlementPreview(input(w));
+    expect(p.preview?.blockers).toContain("UNRECONCILED_WALLET_REFUND");
+    await expect(w.api.settlementClose(closeInput(w,p.preview!.digest))).rejects.toMatchObject({code:"CONFLICT"});
+    await refund(w,s,P1,"75.00");
+    await expect(w.api.refundPreview({expectedAccountId:w.admin,refundTransactionId:id})).rejects.toMatchObject({message:"REFUND_SOURCE_AMBIGUOUS"});
+    const [{id:legacy}]=await w.conn.insert(walletTransactions).values({userId:s.buyer,type:"debit",amount:"10.00",balanceBefore:"100.00",balanceAfter:"90.00",referenceType:"episode_purchase",referenceId:987654321,createdAt:at(P1)}).$returningId();
+    const [{id:legacyRefund}]=await w.conn.insert(walletTransactions).values({userId:s.buyer,type:"refund",amount:"10.00",balanceBefore:"90.00",balanceAfter:"100.00",referenceType:"episode_purchase",referenceId:987654321,createdAt:at(P2)}).$returningId();
+    expect(legacy).toBeGreaterThan(0);
+    await expect(w.api.refundPreview({expectedAccountId:w.admin,refundTransactionId:legacyRefund})).rejects.toMatchObject({message:"REFUND_OUTSIDE_CAPTURED_LEDGER"});
+    expect(await w.conn.select().from(authorEarningsReversals).where(eq(authorEarningsReversals.ledgerId,s.ledger.id))).toEqual([]);
+  });
+  it("full multi-author wallet order reversal is atomic and never recalculates the original share",async()=>{
+    const w=await world(),other=(await createTestUser({role:"author"})).id;
+    const otherNovel=(await createTestNovel()).id;
+    await w.conn.update(novels).set({authorUserId:other}).where(eq(novels.id,otherNovel));
+    const a=(await createTestEpisode(w.novel,{price:"100.00"})).id,b=(await createTestEpisode(otherNovel,{price:"60.00"})).id;
+    await w.conn.update(episodes).set({saleMode:"package",episodeNumber:"1 - 10"}).where(eq(episodes.id,a));
+    await w.conn.update(episodes).set({saleMode:"package",episodeNumber:"1 - 10"}).where(eq(episodes.id,b));
+    const buyer=(await createTestUser()).id;
+    await db.getOrCreateWalletAccount(buyer);
+    await w.conn.update(walletAccounts).set({balance:"300.00"}).where(eq(walletAccounts.userId,buyer));
+    const api=caller(buyer);
+    await api.cart.add({episodeId:a});await api.cart.add({episodeId:b});
+    const result=await api.checkout.walletCheckout({});
+    expect(result.success).toBe(true);
+    const orderId=result.order.id;
+    const rows=await w.conn.select().from(authorEarningsLedger).where(eq(authorEarningsLedger.orderId,orderId));
+    expect(rows).toHaveLength(2);
+    await w.conn.update(authorEarningsLedger).set({periodStart:P1,recognizedAt:at(P1),createdAt:at(P1)}).where(eq(authorEarningsLedger.orderId,orderId));
+    await w.conn.update(walletTransactions).set({createdAt:at(P1)}).where(eq(walletTransactions.id,rows[0].walletTransactionId!));
+    const [{id}]=await w.conn.insert(walletTransactions).values({userId:buyer,type:"refund",amount:"160.00",balanceBefore:"140.00",balanceAfter:"300.00",referenceType:"order",referenceId:orderId,createdAt:at(P2)}).$returningId();
+    await w.conn.update(walletAccounts).set({balance:"300.00"}).where(eq(walletAccounts.userId,buyer));
+    const p=await w.api.refundPreview({expectedAccountId:w.admin,refundTransactionId:id});
+    expect(p.rows).toHaveLength(2);
+    expect(p.rows.map(r=>Number(r.authorSatang)).sort((a,b)=>a-b)).toEqual([3000,5000]);
+    // Ownership can change later; reverse the original author evidence only.
+    await w.conn.update(novels).set({authorUserId:other}).where(eq(novels.id,w.novel));
+    const result2=await w.api.refundImport({expectedAccountId:w.admin,refundTransactionId:id,expectedDigest:p.digest,confirmed:true});
+    expect(result2).toMatchObject({count:2,replayed:false,payoutReady:false});
+    expect((await close(w,P2)).settlement).toMatchObject({saleCount:1,reversalCount:1,settledAuthorSatang:"0",refundSatang:"10000"});
+    const otherWorld={...w,author:other};
+    expect((await close(otherWorld,P2)).settlement).toMatchObject({saleCount:1,reversalCount:1,settledAuthorSatang:"0",refundSatang:"6000"});
+  });
+  it("discounted order refunds are held instead of guessing author clawback",async()=>{
+    const w=await world();
+    const ep=(await createTestEpisode(w.novel,{price:"100.00"})).id;
+    await w.conn.update(episodes).set({saleMode:"package",episodeNumber:"1 - 10"}).where(eq(episodes.id,ep));
+    const buyer=(await createTestUser()).id;
+    await db.getOrCreateWalletAccount(buyer);
+    await w.conn.update(walletAccounts).set({balance:"300.00"}).where(eq(walletAccounts.userId,buyer));
+    const coupon=await createTestCoupon({discountType:"flat",discountValue:"20.00"});
+    const api=caller(buyer);
+    await api.cart.add({episodeId:ep});
+    const {order}=await api.checkout.walletCheckout({couponCode:coupon.code});
+    const [row]=await w.conn.select().from(authorEarningsLedger).where(eq(authorEarningsLedger.orderId,order.id));
+    expect(row).toMatchObject({couponSatang:"2000",netSatang:"8000",authorSatang:"5000"});
+    await w.conn.update(authorEarningsLedger).set({periodStart:P1,recognizedAt:at(P1),createdAt:at(P1)}).where(eq(authorEarningsLedger.id,row.id));
+    await w.conn.update(walletTransactions).set({createdAt:at(P1)}).where(eq(walletTransactions.id,row.walletTransactionId!));
+    const [{id:pointRefund}]=await w.conn.insert(pointsTransactions).values({userId:buyer,type:"refund",amount:"1.00",balanceAfter:"1.00",referenceType:"order",referenceId:order.id,createdAt:new Date("2001-01-15T17:00:00Z")}).$returningId();
+    expect((await w.api.settlementPreview(input(w,P1))).preview?.blockers).toEqual([]);
+    expect((await w.api.settlementPreview(input(w,P2))).preview?.blockers).toContain("UNRECONCILED_POINTS_REFUND");
+    await w.conn.update(pointsTransactions).set({createdAt:new Date("2001-01-15T16:59:59Z")}).where(eq(pointsTransactions.id,pointRefund));
+    expect((await w.api.settlementPreview(input(w,P1))).preview?.blockers).toContain("UNRECONCILED_POINTS_REFUND");
+    const [{id}]=await w.conn.insert(walletTransactions).values({userId:buyer,type:"refund",amount:"80.00",balanceBefore:"220.00",balanceAfter:"300.00",referenceType:"order",referenceId:order.id,createdAt:at(P2)}).$returningId();
+    await expect(w.api.refundPreview({expectedAccountId:w.admin,refundTransactionId:id})).rejects.toMatchObject({message:"REFUND_POLICY_REVIEW_REQUIRED"});
+    expect((await w.api.settlementPreview(input(w,P2))).preview?.blockers).toContain("UNRECONCILED_WALLET_REFUND");
+    expect(await w.conn.select().from(authorEarningsReversals).where(eq(authorEarningsReversals.ledgerId,row.id))).toEqual([]);
+  });
+  it("refund cutoff is half-open at Bangkok midnight and close racing import cannot allocate stale totals",async()=>{
+    const w=await world(),s=await sale(w);
+    const prior=await w.api.settlementPreview(input(w));
+    const id=await refund(w,s,P2);
+    await w.conn.update(walletTransactions).set({createdAt:new Date("2001-01-15T17:00:00Z")}).where(eq(walletTransactions.id,id));
+    const boundary=await w.api.settlementPreview(input(w));
+    expect(boundary.preview?.digest).toBe(prior.preview?.digest);
+    expect(boundary.preview?.blockers).toEqual([]);
+    // One second before the boundary is a refund in P1, not P2.
+    await w.conn.update(walletTransactions).set({createdAt:new Date("2001-01-15T16:59:59Z")}).where(eq(walletTransactions.id,id));
+    const blocked=await w.api.settlementPreview(input(w));
+    expect(blocked.preview?.blockers).toContain("UNRECONCILED_WALLET_REFUND");
+    const proof=await w.api.refundPreview({expectedAccountId:w.admin,refundTransactionId:id});
+    expect(proof.periodStart).toBe(P1);
+    const outcomes=await Promise.allSettled([
+      w.api.settlementClose(closeInput(w,prior.preview!.digest)),
+      w.api.refundImport({expectedAccountId:w.admin,refundTransactionId:id,expectedDigest:proof.digest,confirmed:true})
+    ]);
+    expect(outcomes[0].status).toBe("rejected");
+    expect(outcomes[1].status).toBe("fulfilled");
+    const result=await close(w);
+    expect(result.settlement).toMatchObject({saleCount:1,reversalCount:1,settledAuthorSatang:"0"});
+    expect((await w.api.settlementPreview(input(w,P2))).preview?.blockers).toContain("NO_UNALLOCATED_EVIDENCE");
+  });
+  it("qualifies bounded 5000-entry preview and close, rejects 5001 without allocating",async()=>{
+    const w=await world(),s=await sale(w);
+    const {id:unused,...template}=s.ledger;
+    // Synthetic scale fixture: real source-key shape and linked purchase/debit
+    // rows, no external effects. IDs are isolated to this disposable database.
+    let remaining=5000;
+    while(remaining){
+      const n=Math.min(250,remaining),offset=5000-remaining;
+      await w.conn.transaction(async tx=>{
+        const moves=Array.from({length:n},(_,i)=>({
+          userId:s.buyer,type:"debit" as const,amount:"1.00",balanceBefore:"1.00",balanceAfter:"0.00",
+          referenceType:"episode_purchase",referenceId:1900000000+offset+i,createdAt:at(P1)
+        }));
+        const debits=await tx.insert(walletTransactions).values(moves).$returningId();
+        const purchases=await tx.insert(episodePurchases).values(moves.map((m,i)=>({userId:s.buyer,novelId:w.novel,episodeId:m.referenceId,pricePaid:"1.00",walletTransactionId:debits[i].id,purchasedAt:at(P1),createdAt:at(P1)}))).$returningId();
+        await tx.insert(authorEarningsLedger).values(moves.map((m,i)=>({...template,sourceId:purchases[i].id,episodeId:m.referenceId,walletTransactionId:debits[i].id,grossSatang:"100",netSatang:"100",authorSatang:"50",websiteSatang:"50"})));
+      });
+      remaining-=n;
+    }
+    await expect(w.api.settlementPreview(input(w))).rejects.toMatchObject({message:"SETTLEMENT_BATCH_LIMIT"});
+    expect(await w.conn.select().from(authorSettlements).where(eq(authorSettlements.authorUserId,w.author))).toEqual([]);
+    // Move one synthetic line to next period to exercise exactly 5000.
+    await w.conn.update(authorEarningsLedger).set({periodStart:P2,recognizedAt:at(P2)}).where(and(eq(authorEarningsLedger.authorUserId,w.author),eq(authorEarningsLedger.episodeId,1900004999)));
+    const start=performance.now();
+    const preview=await w.api.settlementPreview(input(w));
+    const previewMs=Math.round(performance.now()-start);
+    expect(preview.preview).toMatchObject({saleCount:5000,settledAuthorSatang:"254950",blockers:[]});
+    const closeStart=performance.now();
+    const result=await w.api.settlementClose(closeInput(w,preview.preview!.digest));
+    const closeMs=Math.round(performance.now()-closeStart);
+    console.log(JSON.stringify({AUTHOR07_SCALE:5000,previewMs,closeMs}));
+    expect(result.settlement).toMatchObject({saleCount:5000,settledAuthorSatang:"254950"});
+    const memberships=await w.conn.select({id:authorSettlementEntries.id}).from(authorSettlementEntries).where(eq(authorSettlementEntries.settlementId,result.settlement.id));
+    expect(memberships).toHaveLength(5000);
+    expect((await close(w,P2)).settlement).toMatchObject({saleCount:1,settledAuthorSatang:"50"});
+  });
+  it("requires live Admin, exact account binding, explicit confirmation and ended period",async()=>{
+    const w=await world(),s=await sale(w);
+    const valid=input(w);
+    await expect(caller(null).authorRegistration.settlementPreview(valid)).rejects.toMatchObject({code:"UNAUTHORIZED"});
+    await expect(caller(w.author,"author").authorRegistration.settlementPreview({...valid,expectedAccountId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(w.api.settlementPreview({...valid,expectedAccountId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(w.api.settlementPreview({...valid,periodStart:"2001-01-02"})).rejects.toMatchObject({code:"BAD_REQUEST"});
+    const current=earningsPeriod(new Date());
+    const p=await w.api.settlementPreview(input(w,current));
+    expect(p.preview?.blockers).toContain("PERIOD_OPEN");
+    await expect(w.api.settlementClose(closeInput(w,p.preview!.digest,current))).rejects.toMatchObject({message:"PERIOD_OPEN"});
+    const historical=await w.api.settlementPreview(valid);
+    await expect(w.api.settlementClose({...closeInput(w,historical.preview!.digest),confirmed:false as true})).rejects.toMatchObject({code:"BAD_REQUEST"});
+    const receipt=(await close(w)).settlement;
+    const other=(await createTestUser({role:"author"})).id;
+    await expect(w.api.settlementDetails({expectedAccountId:w.admin,userId:other,settlementId:receipt.id})).rejects.toMatchObject({code:"NOT_FOUND"});
+    await w.conn.update(users).set({role:"user"}).where(eq(users.id,w.admin));
+    await expect(w.api.settlementHistory({expectedAccountId:w.admin,userId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
+    expect(await w.conn.select().from(authorEarningsLedger).where(eq(authorEarningsLedger.id,s.ledger.id))).toEqual([s.ledger]);
+  });
+});
