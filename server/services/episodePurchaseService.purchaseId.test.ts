@@ -20,6 +20,9 @@ vi.mock("../notifications/episodePurchaseProducer", () => ({
   recordEpisodeWalletPurchaseIfEnabled,
 }));
 
+const recordChapterEarnings = vi.hoisted(() => vi.fn(async (_tx: unknown, _purchaseId: number) => {}));
+vi.mock("./authorEarningsLedger", () => ({ recordChapterEarnings }));
+
 const assertMergeAllowed = vi.hoisted(() => vi.fn(async () => {}));
 // Hoisted holder so the vi.mock factory can reach the per-test fake database
 // (the factory is hoisted above any module-level declaration).
@@ -115,13 +118,25 @@ function buildWorld(options: FakeOptions) {
     },
   };
 
+  const transactionState = { commits: 0, rollbacks: 0 };
   const fakeDb: any = {
     select: (_fields: unknown) => ({ from: (table: any) => selectChain(table) }),
-    transaction: async (fn: (tx: any) => Promise<unknown>) => fn(fakeTx),
+    transaction: async (fn: (tx: any) => Promise<unknown>) => {
+      try {
+        const result = await fn(fakeTx);
+        transactionState.commits++;
+        return result;
+      } catch (error) {
+        transactionState.rollbacks++;
+        insertedWalletTransactions.length = 0;
+        insertedPurchases.length = 0;
+        throw error;
+      }
+    },
   };
 
   dbRef.current = fakeDb;
-  return { fakeDb, insertedWalletTransactions, insertedPurchases };
+  return { fakeDb, fakeTx, transactionState, insertedWalletTransactions, insertedPurchases };
 }
 
 let service: typeof import("./episodePurchaseService");
@@ -133,6 +148,8 @@ beforeAll(async () => {
 beforeEach(() => {
   ownershipGuard.refuse = false;
   vi.clearAllMocks();
+  recordChapterEarnings.mockReset();
+  recordChapterEarnings.mockResolvedValue(undefined);
   recordEpisodeWalletPurchaseIfEnabled.mockClear();
   recordEpisodeWalletPurchaseIfEnabled.mockImplementation(
     async () => ({ status: "created" as const, eventKey: "event-key" })
@@ -153,6 +170,10 @@ describe("wallet purchase transaction id extraction (R40R52R1)", () => {
     const result = await service.purchaseEpisodeWithWallet(7, 9);
     expect(result.success).toBe(true);
     expect(result.episodePurchaseId).toBe(777);
+    expect(recordChapterEarnings).toHaveBeenCalledTimes(1);
+    expect(recordChapterEarnings).toHaveBeenCalledWith(world.fakeTx, 777);
+    expect(recordChapterEarnings.mock.invocationCallOrder[0]).toBeLessThan(recordEpisodeWalletPurchaseIfEnabled.mock.invocationCallOrder[0]);
+    expect(world.transactionState).toEqual({ commits: 1, rollbacks: 0 });
     expect(recordEpisodeWalletPurchaseIfEnabled).toHaveBeenCalledTimes(1);
     expect(recordEpisodeWalletPurchaseIfEnabled).toHaveBeenCalledWith(
       expect.anything(),
@@ -177,20 +198,37 @@ describe("wallet purchase transaction id extraction (R40R52R1)", () => {
     const result = await service.purchaseEpisodeWithWallet(7, 9);
     expect(result.success).toBe(true);
     expect(result.episodePurchaseId).toBe(777);
+    expect(recordChapterEarnings).toHaveBeenCalledTimes(1);
+    expect(recordChapterEarnings).toHaveBeenCalledWith(world.fakeTx, 777);
+    expect(world.transactionState).toEqual({ commits: 1, rollbacks: 0 });
     expect(world.insertedPurchases[0]).toMatchObject({ walletTransactionId: 888 });
   });
 
-  it("succeeds WITHOUT emitting when the purchase id cannot be proven (fail closed)", async () => {
-    const world = buildWorld({
-      ...baseOptions(),
-      purchaseInsertResult: [ {}, [] ], // no insertId
-    });
+  // AUTHOR-06 requires both authoritative financial receipt IDs.
+  // A missing ID is no longer a notification-only skip: abort the transaction.
+  it.each(["purchaseInsertResult", "walletTxInsertResult"] as const)("rolls back when %s has no authoritative insert id", async (missingId) => {
+    const world = buildWorld({ ...baseOptions(), [missingId]: [ {}, [] ] });
     const result = await service.purchaseEpisodeWithWallet(7, 9);
-    expect(result.success).toBe(true);
+    expect(result.success).toBe(false);
     expect(result.episodePurchaseId).toBeUndefined();
+    expect(recordChapterEarnings).not.toHaveBeenCalled();
     expect(recordEpisodeWalletPurchaseIfEnabled).not.toHaveBeenCalled();
-    // Debit + ledger still happened inside the transaction.
-    expect(world.insertedWalletTransactions).toHaveLength(1);
+    expect(world.transactionState).toEqual({ commits: 0, rollbacks: 1 });
+    expect(world.insertedWalletTransactions).toHaveLength(0);
+    expect(world.insertedPurchases).toHaveLength(0);
+  });
+
+  it("rolls back when earnings recording fails before notification", async () => {
+    const world = buildWorld(baseOptions());
+    recordChapterEarnings.mockRejectedValueOnce(new Error("earnings ledger unavailable"));
+    const result = await service.purchaseEpisodeWithWallet(7, 9);
+    expect(result.success).toBe(false);
+    expect(recordChapterEarnings).toHaveBeenCalledTimes(1);
+    expect(recordChapterEarnings).toHaveBeenCalledWith(world.fakeTx, 777);
+    expect(recordEpisodeWalletPurchaseIfEnabled).not.toHaveBeenCalled();
+    expect(world.transactionState).toEqual({ commits: 0, rollbacks: 1 });
+    expect(world.insertedWalletTransactions).toHaveLength(0);
+    expect(world.insertedPurchases).toHaveLength(0);
   });
 });
 
@@ -246,9 +284,13 @@ describe("purchase flow regression through the service", () => {
     const world = buildWorld(baseOptions());
     recordEpisodeWalletPurchaseIfEnabled.mockRejectedValueOnce(new Error("notification infra down"));
     const result = await service.purchaseEpisodeWithWallet(7, 9);
-    // Money-safe: the purchase fails as a whole (no partial debit committed);
-    // the buyer retries. No partial event/outbox can survive a rollback.
     expect(result.success).toBe(false);
+    expect(recordChapterEarnings).toHaveBeenCalledTimes(1);
+    expect(recordChapterEarnings).toHaveBeenCalledWith(world.fakeTx, 777);
+    expect(recordEpisodeWalletPurchaseIfEnabled).toHaveBeenCalledTimes(1);
+    expect(world.transactionState).toEqual({ commits: 0, rollbacks: 1 });
+    expect(world.insertedWalletTransactions).toHaveLength(0);
+    expect(world.insertedPurchases).toHaveLength(0);
   });
 
   it("does not notify when the atomic debit matches no row (insufficient balance)", async () => {
