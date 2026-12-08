@@ -6,6 +6,7 @@ import {digest} from "./authorSettlementDomain";
 import {payoutBalance,normalizePayoutEvidence} from "../../shared/authorPayoutDomain";
 import {decryptAuthorBankDetails} from "./authorBankProfileCipher";
 import {retryEarningsDeadlock} from "./earningsDeadlockRetry";
+import {MIN_PAYOUT_SATANG,payoutEligibility,payoutSchedule} from "./authorPayoutPolicy";
 
 type DB=NonNullable<Awaited<ReturnType<typeof db.getDb>>>;
 type Tx=Parameters<Parameters<DB["transaction"]>[0]>[0];
@@ -37,6 +38,7 @@ async function plan(tx:Tx,userId:number){
   if(receipts.length>MAX)blockers.push("PAYOUT_BATCH_LIMIT");
   const {amountSatang:amount,positive,fits}=payoutBalance(receipts);
   if(!positive)blockers.push("NON_POSITIVE_BALANCE");
+  else if(BigInt(amount)<BigInt(MIN_PAYOUT_SATANG))blockers.push("BELOW_MINIMUM_PAYOUT");
   if(!fits)blockers.push("AMOUNT_OUT_OF_RANGE");
   if(receipts.some(r=>r.coverage!=="prospective_only"))blockers.push("UNKNOWN_COVERAGE");
   // Do not ignore negative evidence awaiting a subsequent close.
@@ -59,7 +61,7 @@ async function plan(tx:Tx,userId:number){
   if(row){try{const b=decryptAuthorBankDetails(row.encryptedDetails,userId,row.revision);bank={bankName:b.bankName,last4:b.accountNumber.slice(-4),revision:row.revision};}catch{blockers.push("BANK_UNAVAILABLE");}}
   else blockers.push("BANK_NOT_CONFIGURED");
   const data={userId,receipts,amountSatang:amount,bankRevision:row?.revision??0,unclosed,walletRefunds,pointRefunds};
-  return {...data,bank,blockers,digest:digest(data),policyEnabled:enabled(),coverage:"prospective_only" as const,transferSupported:false as const};
+  return {...data,bank,blockers,eligibility:payoutEligibility(amount,blockers,new Date()),digest:digest(data),policyEnabled:enabled(),coverage:"prospective_only" as const,transferSupported:false as const};
 }
 async function active(tx:Tx,userId:number){
   const rows=await tx.select({id:authorPayoutReviews.id}).from(authorPayoutReviews)
@@ -124,7 +126,10 @@ export function approve(actor:number,input:Decision){
     const a=await load(tx,input.userId,input.reviewId);bindReview(a.review,input);
     if(a.terminal)conflict("PAYOUT_TERMINAL");
     await fresh(tx,a.review);
-    if(!a.approval)await tx.insert(authorPayoutEvents).values({reviewId:a.review.id,stage:"approval",kind:"approved",actorAdminId:actor});
+    if(!a.approval){
+      if(!payoutSchedule(new Date()).isPayoutDay)conflict("PAYOUT_DAY_REQUIRED");
+      await tx.insert(authorPayoutEvents).values({reviewId:a.review.id,stage:"approval",kind:"approved",actorAdminId:actor});
+    }
     const r=await load(tx,input.userId,a.review.id);return safe(r.review,r.approval,r.terminal);
   });
 }

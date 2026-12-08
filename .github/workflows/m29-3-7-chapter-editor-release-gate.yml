@@ -192,6 +192,13 @@ jobs:
           pnpm exec vitest run -c vitest.integration.config.ts
           server/workspace
 
+      - name: Author payout policy unit and UI qualification
+        run: >-
+          pnpm exec vitest run -c vitest.config.ts
+          server/services/authorPayoutPolicy.test.ts
+          server/services/authorPayoutDomain.test.ts
+          client/src/pages/AdminAuthorPayoutPage.test.ts
+
       - name: Author registration and approval integration qualification
         run: >-
           pnpm exec vitest run -c vitest.integration.config.ts
@@ -408,6 +415,13 @@ jobs:
           pnpm exec vitest run -c vitest.integration.config.ts
           server/notifications/s6DeliveryMergeGuard.integration.test.ts
           server/notifications/s6DeliveryInbox.integration.test.ts
+
+      - name: Author payout policy unit and UI qualification
+        run: >-
+          pnpm exec vitest run -c vitest.config.ts
+          server/services/authorPayoutPolicy.test.ts
+          server/services/authorPayoutDomain.test.ts
+          client/src/pages/AdminAuthorPayoutPage.test.ts
 
       - name: Author registration and approval integration qualification
         run: >-

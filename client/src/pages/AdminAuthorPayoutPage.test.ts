@@ -2,7 +2,7 @@
 import React,{createElement} from "react";
 import {render,cleanup,screen,fireEvent} from "@testing-library/react";
 import {beforeEach,afterEach,it,describe,expect,vi} from "vitest";
-const state=vi.hoisted(()=>({role:"admin",id:9,enabled:false,active:false,stale:false,blockers:[] as string[],queueState:"ready",historyState:"ready",mineState:"ready",review:vi.fn(),approve:vi.fn(),cancel:vi.fn(),record:vi.fn(),preview:vi.fn(),mine:vi.fn()}));
+const state=vi.hoisted(()=>({role:"admin",id:9,enabled:false,active:false as boolean|string,stale:false,payoutDay:true,blockers:[] as string[],queueState:"ready",historyState:"ready",mineState:"ready",review:vi.fn(),approve:vi.fn(),cancel:vi.fn(),record:vi.fn(),preview:vi.fn(),mine:vi.fn()}));
 vi.mock("@/_core/hooks/useAuth",()=>({useAuth:()=>({user:{id:state.id,role:state.role},loading:false})}));
 vi.mock("@/components/AdminLayout",()=>({default:({children}:any)=>children}));
 vi.mock("wouter",()=>({Link:({href,children}:any)=>React.createElement("a",{href},children)}));
@@ -10,7 +10,7 @@ vi.mock("@/lib/trpc",()=>({trpc:{
   useUtils:()=>({authorPayout:{queue:{invalidate:vi.fn()}}}),
   authorPayout:{
     queue:{useQuery:()=>({data:{rows:state.queueState==="empty"?[]:[{userId:21,name:"Fixture Author",penName:null,amountSatang:"10000",unpaidCount:2}],nextCursor:null},isFetching:state.queueState==="loading",isError:state.queueState==="error",refetch:vi.fn()})},
-    preview:{useQuery:(input:any)=>{state.preview(input);return {data:{amountSatang:"10000",receipts:[{id:1,periodStart:"2026-11-01",amount:"15000"},{id:2,periodStart:"2026-11-16",amount:"-5000"}],policyEnabled:state.enabled,bank:{bankName:"Test Bank",last4:"5678",revision:2},blockers:state.blockers,digest:"a".repeat(64),active:state.active?{id:3,status:"approved",digest:(state.stale?"b":"a").repeat(64),amountSatang:"10000"}:null},isError:false,isFetching:false,refetch:vi.fn()}}},
+    preview:{useQuery:(input:any)=>{state.preview(input);return {data:{amountSatang:"10000",receipts:[{id:1,periodStart:"2026-11-01",amount:"15000"},{id:2,periodStart:"2026-11-16",amount:"-5000"}],policyEnabled:state.enabled,eligibility:{status:state.blockers.includes("BELOW_MINIMUM_PAYOUT")?"CARRY_FORWARD":state.payoutDay?"READY_FOR_APPROVAL":"WAITING_PAYOUT_DAY",minimumSatang:"10000",nextPayoutDate:"2026-12-16",isPayoutDay:state.payoutDay,businessDate:"2026-12-15"},bank:{bankName:"Test Bank",last4:"5678",revision:2},blockers:state.blockers,digest:"a".repeat(64),active:state.active?{id:3,status:state.active==="reviewed"?"reviewed":"approved",digest:(state.stale?"b":"a").repeat(64),amountSatang:"10000"}:null},isError:false,isFetching:false,refetch:vi.fn()}}},
     history:{useQuery:()=>({data:{rows:[],nextCursor:null},isError:state.historyState==="error",isFetching:state.historyState==="loading",refetch:vi.fn()})},
     review:{useMutation:()=>({mutate:state.review,isPending:false})},approve:{useMutation:()=>({mutate:state.approve,isPending:false})},cancel:{useMutation:()=>({mutate:state.cancel,isPending:false})},record:{useMutation:()=>({mutate:state.record,isPending:false})},
     mine:{useQuery:(input:any)=>{state.mine(input);return {data:{accountId:21,rows:state.mineState==="empty"?[]:[{id:3,status:"recorded",amountSatang:"10000",settlementCount:2,createdAt:new Date("2026-12-01"),paidAt:new Date("2026-12-08")}],nextCursor:null},isError:state.mineState==="error",isFetching:state.mineState==="loading"}}}
@@ -21,7 +21,7 @@ import AuthorPayoutHistory from "./AuthorPayoutHistory";
 const button=(name:string)=>screen.getByRole("button",{name}) as HTMLButtonElement;
 function open(){render(createElement(AdminAuthorPayoutPage));fireEvent.click(button("ตรวจรายละเอียด"));}
 describe("payout UI guards",()=>{
-  beforeEach(()=>{vi.stubGlobal("React",React);vi.stubGlobal("confirm",()=>true);Object.assign(state,{role:"admin",id:9,enabled:false,active:false,stale:false,blockers:[],queueState:"ready",historyState:"ready",mineState:"ready"});for(const f of [state.preview,state.review,state.approve,state.record,state.cancel,state.mine])f.mockClear();});
+  beforeEach(()=>{vi.stubGlobal("React",React);vi.stubGlobal("confirm",()=>true);Object.assign(state,{role:"admin",id:9,enabled:false,active:false as boolean|string,stale:false,payoutDay:true,blockers:[],queueState:"ready",historyState:"ready",mineState:"ready"});for(const f of [state.preview,state.review,state.approve,state.record,state.cancel,state.mine])f.mockClear();});
   afterEach(()=>{cleanup();vi.unstubAllGlobals();});
   it("requires review acknowledgement bound to exact account and digest, shows signed receipts",()=>{
     open();expect(button("บันทึกผลตรวจสอบ").disabled).toBe(true);
@@ -41,6 +41,18 @@ describe("payout UI guards",()=>{
     expect(state.record).not.toHaveBeenCalled();
     cleanup();state.enabled=true;state.stale=true;open();
     expect(button("บันทึกการโอนที่เกิดขึ้นแล้ว").disabled).toBe(true);
+  });
+  it("shows minimum carry forward and disables review",()=>{
+    state.blockers=["BELOW_MINIMUM_PAYOUT"];open();
+    expect(screen.getByText(/สะสมยอดไปงวดถัดไป/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("checkbox"));
+    expect(button("บันทึกผลตรวจสอบ").disabled).toBe(true);
+  });
+  it("shows next payout day and disables new approval outside schedule",()=>{
+    state.enabled=true;state.active="reviewed";state.payoutDay=false;open();
+    expect(screen.getByText(/รอรอบจ่าย/)).toBeTruthy();
+    expect(button("อนุมัติรายการ").disabled).toBe(true);
+    expect(state.approve).not.toHaveBeenCalled();
   });
   it("rejects wrong amount and binds the exact reviewed amount when recording a fixture",()=>{
     state.enabled=true;state.active=true;open();
