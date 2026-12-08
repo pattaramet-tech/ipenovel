@@ -2,6 +2,8 @@ import {z} from "zod";
 import {TRPCError} from "@trpc/server";
 import {router,adminProcedure,mergeAwareAuthenticatedProcedure} from "./_core/trpc";
 import * as payout from "./services/authorPayouts";
+import {openingBalanceInput} from "./services/authorOpeningBalanceDomain";
+import {previewHistoricalOpeningBalance} from "./services/authorOpeningBalance";
 const id=z.number().int().positive().max(2147483647);
 const binding=z.object({expectedAccountId:id}).strict();
 const target=binding.extend({userId:id});
@@ -12,6 +14,7 @@ function bind(ctx:{user:{id:number};res:{setHeader?:(n:string,v:string)=>unknown
   ctx.res.setHeader?.("Cache-Control","private, no-store");
 }
 export const authorPayoutRouter=router({
+  openingBalancePreview:adminProcedure.input(target.extend({manifest:openingBalanceInput})).mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return previewHistoricalOpeningBalance(ctx.user.id,input.userId,input.manifest);}),
   queue:adminProcedure.input(binding.extend({afterId:id.optional()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return payout.queue(ctx.user.id,input.afterId);}),
   preview:adminProcedure.input(target).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return payout.preview(ctx.user.id,input.userId);}),
   review:adminProcedure.input(target.extend({expectedDigest,confirmed:z.literal(true),acknowledgeProspective:z.literal(true),acknowledgeExternalReview:z.literal(true),bankVerified:z.literal(true)})).mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return payout.review(ctx.user.id,input);}),
