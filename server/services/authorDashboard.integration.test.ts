@@ -5,6 +5,7 @@ import * as db from "../db";
 import {appRouter} from "../routers";
 import type {TrpcContext} from "../_core/context";
 import {ensureVerifiedTestDb} from "../test-helpers/testDb";
+import {seedLegacyAuthorReversal} from "../test-helpers/legacyAuthorReversalFixture";
 import {createTestUser,createTestNovel,createTestEpisode,createTestCoupon} from "../test-helpers/fixtures";
 import {purchaseEpisodeWithWallet} from "./episodePurchaseService";
 import {earningsPeriod} from "./authorEarningsDomain";
@@ -65,7 +66,8 @@ describe("AUTHOR-08 self-scoped dashboard on isolated DB",()=>{
     const [{id}]=await w.conn.insert(walletTransactions).values({userId:w.buyer,type:"refund",amount:"100.00",balanceBefore:wallet.balance,balanceAfter:after,referenceType:"episode_purchase",referenceId:sale.episodeId,createdAt:at(P2)}).$returningId();
     await w.conn.update(walletAccounts).set({balance:after}).where(eq(walletAccounts.userId,w.buyer));
     const refund=await w.adminApi.refundPreview({expectedAccountId:w.admin,refundTransactionId:id});
-    await w.adminApi.refundImport({expectedAccountId:w.admin,refundTransactionId:id,expectedDigest:refund.digest,confirmed:true});
+    await seedLegacyAuthorReversal(w.admin,id,refund);
+    expect((await w.adminApi.refundImport({expectedAccountId:w.admin,refundTransactionId:id,expectedDigest:refund.digest,confirmed:true})).replayed).toBe(true);
     const next=await w.api.overview(input(w,P2));
     expect(next.totals).toMatchObject({saleCount:0,reversalCount:1,refundSatang:"10000",reversedAuthorSatang:"5000",recognizedAuthorSatang:"-5000"});
     expect(next.closedTotalSatang).toBe("8000");

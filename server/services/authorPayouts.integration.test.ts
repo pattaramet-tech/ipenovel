@@ -5,6 +5,7 @@ import * as db from "../db";
 import {appRouter} from "../routers";
 import type {TrpcContext} from "../_core/context";
 import {ensureVerifiedTestDb} from "../test-helpers/testDb";
+import {seedLegacyAuthorReversal} from "../test-helpers/legacyAuthorReversalFixture";
 import {createTestUser,createTestNovel,createTestEpisode} from "../test-helpers/fixtures";
 import {purchaseEpisodeWithWallet} from "./episodePurchaseService";
 import {digest,periodEnd} from "./authorSettlementDomain";
@@ -51,7 +52,8 @@ async function refund(w:World,l:Awaited<ReturnType<typeof sale>>,period=P2){
 }
 async function importRefund(w:World,id:number){
   const p=await w.api.authorRegistration.refundPreview({expectedAccountId:w.admin,refundTransactionId:id});
-  await w.api.authorRegistration.refundImport({expectedAccountId:w.admin,refundTransactionId:id,expectedDigest:p.digest,confirmed:true});
+  await seedLegacyAuthorReversal(w.admin,id,p);
+  expect((await w.api.authorRegistration.refundImport({expectedAccountId:w.admin,refundTransactionId:id,expectedDigest:p.digest,confirmed:true})).replayed).toBe(true);
 }
 async function review(w:World){
   const p=await w.p.preview(w.base);

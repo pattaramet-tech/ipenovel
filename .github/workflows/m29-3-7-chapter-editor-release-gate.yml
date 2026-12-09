@@ -197,6 +197,8 @@ jobs:
           pnpm exec vitest run -c vitest.config.ts
           server/services/authorPayoutPolicy.test.ts
           server/services/authorRefundEvidenceDomain.test.ts
+          server/services/authorAdjustmentDomain.test.ts
+          client/src/pages/AdminAuthorAdjustment.test.ts
           client/src/pages/AdminAuthorRefundAudit.test.ts
           server/services/authorOpeningBalanceDomain.test.ts
           client/src/pages/AdminAuthorOpeningBalance.test.ts
@@ -211,6 +213,7 @@ jobs:
           server/services/authorRevenueRates.integration.test.ts
           server/services/authorEarningsLedger.integration.test.ts
           server/services/authorSettlements.integration.test.ts
+          server/services/authorAdjustments.integration.test.ts
           server/services/authorDashboard.integration.test.ts
           server/episodeWriterEditor.integration.test.ts
           server/services/authorPayouts.integration.test.ts
@@ -426,6 +429,8 @@ jobs:
           pnpm exec vitest run -c vitest.config.ts
           server/services/authorPayoutPolicy.test.ts
           server/services/authorRefundEvidenceDomain.test.ts
+          server/services/authorAdjustmentDomain.test.ts
+          client/src/pages/AdminAuthorAdjustment.test.ts
           client/src/pages/AdminAuthorRefundAudit.test.ts
           server/services/authorOpeningBalanceDomain.test.ts
           client/src/pages/AdminAuthorOpeningBalance.test.ts
@@ -440,6 +445,7 @@ jobs:
           server/services/authorRevenueRates.integration.test.ts
           server/services/authorEarningsLedger.integration.test.ts
           server/services/authorSettlements.integration.test.ts
+          server/services/authorAdjustments.integration.test.ts
           server/services/authorDashboard.integration.test.ts
           server/episodeWriterEditor.integration.test.ts
           server/services/authorPayouts.integration.test.ts

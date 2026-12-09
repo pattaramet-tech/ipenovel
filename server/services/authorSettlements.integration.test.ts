@@ -5,6 +5,7 @@ import * as db from "../db";
 import {appRouter} from "../routers";
 import type {TrpcContext} from "../_core/context";
 import {ensureVerifiedTestDb} from "../test-helpers/testDb";
+import {seedLegacyAuthorReversal} from "../test-helpers/legacyAuthorReversalFixture";
 import {createTestUser,createTestNovel,createTestEpisode,createTestCoupon} from "../test-helpers/fixtures";
 import {purchaseEpisodeWithWallet} from "./episodePurchaseService";
 import {earningsPeriod} from "./authorEarningsDomain";
@@ -80,7 +81,7 @@ describe("AUTHOR-07 settlement on real isolated DB",()=>{
     expect((await db.getAdminUserDeleteAssessment(w.author)).blockers).toEqual(expect.arrayContaining([expect.objectContaining({table:"authorSettlements"})]));
     expect((await db.getAdminUserDeleteAssessment(w.admin)).blockers).toEqual(expect.arrayContaining([expect.objectContaining({table:"authorSettlements"})]));
   });
-  it("imports verified full wallet reversal once and preserves a prior close and wallet balance",async()=>{
+  it("replays historical full wallet reversal and preserves prior close and wallet balance",async()=>{
     const w=await world(),s=await sale(w);
     const first=(await close(w)).settlement;
     const refundId=await refund(w,s);
@@ -91,8 +92,10 @@ describe("AUTHOR-07 settlement on real isolated DB",()=>{
     const req={expectedAccountId:w.admin,refundTransactionId:refundId,expectedDigest:p.digest,confirmed:true as const};
     await expect(w.api.refundImport({...req,expectedDigest:"a".repeat(64)})).rejects.toMatchObject({code:"CONFLICT"});
     const walletBefore=await w.conn.select().from(walletAccounts).where(eq(walletAccounts.userId,s.buyer));
+    await expect(w.api.refundImport(req)).rejects.toMatchObject({message:"ADJUSTMENT_V2_REQUIRED"});
+    await seedLegacyAuthorReversal(w.admin,refundId,p);
     const results=await Promise.all([w.api.refundImport(req),w.api.refundImport(req)]);
-    expect(results.filter(r=>!r.replayed)).toHaveLength(1);
+    expect(results.every(r=>r.replayed)).toBe(true);
     const reversals=await w.conn.select().from(authorEarningsReversals).where(eq(authorEarningsReversals.ledgerId,s.ledger.id));
     expect(reversals).toHaveLength(1);
     expect(reversals[0]).toMatchObject({actorAdminId:w.admin,refundTransactionId:refundId,periodStart:P2,authorSatang:"5000"});
@@ -149,8 +152,9 @@ describe("AUTHOR-07 settlement on real isolated DB",()=>{
     expect(p.rows.map(r=>Number(r.authorSatang)).sort((a,b)=>a-b)).toEqual([3000,5000]);
     // Ownership can change later; reverse the original author evidence only.
     await w.conn.update(novels).set({authorUserId:other}).where(eq(novels.id,w.novel));
+    await seedLegacyAuthorReversal(w.admin,id,proof);
     const result2=await w.api.refundImport({expectedAccountId:w.admin,refundTransactionId:id,expectedDigest:proof.digest,confirmed:true});
-    expect(result2).toMatchObject({count:2,replayed:false,payoutReady:false});
+    expect(result2).toMatchObject({count:2,replayed:true,payoutReady:false});
     expect((await close(w,P2)).settlement).toMatchObject({saleCount:1,reversalCount:1,settledAuthorSatang:"0",refundSatang:"10000"});
     const otherWorld={...w,author:other};
     expect((await close(otherWorld,P2)).settlement).toMatchObject({saleCount:1,reversalCount:1,settledAuthorSatang:"0",refundSatang:"6000"});
@@ -187,7 +191,7 @@ describe("AUTHOR-07 settlement on real isolated DB",()=>{
     expect((await w.api.settlementPreview(input(w,P2))).preview?.blockers).toContain("UNRECONCILED_WALLET_REFUND");
     expect(await w.conn.select().from(authorEarningsReversals).where(eq(authorEarningsReversals.ledgerId,row.id))).toEqual([]);
   });
-  it("refund cutoff is half-open at Bangkok midnight and close racing import cannot allocate stale totals",async()=>{
+  it("refund cutoff is half-open at Bangkok midnight and legacy fixtures cannot allocate stale totals",async()=>{
     const w=await world(),s=await sale(w);
     const prior=await w.api.settlementPreview(input(w));
     const id=await refund(w,s,P2);
@@ -201,12 +205,9 @@ describe("AUTHOR-07 settlement on real isolated DB",()=>{
     expect(blocked.preview?.blockers).toContain("UNRECONCILED_WALLET_REFUND");
     const proof=await w.api.refundPreview({expectedAccountId:w.admin,refundTransactionId:id});
     expect(proof.periodStart).toBe(P1);
-    const outcomes=await Promise.allSettled([
-      w.api.settlementClose(closeInput(w,prior.preview!.digest)),
-      w.api.refundImport({expectedAccountId:w.admin,refundTransactionId:id,expectedDigest:proof.digest,confirmed:true})
-    ]);
-    expect(outcomes[0].status).toBe("rejected");
-    expect(outcomes[1].status).toBe("fulfilled");
+    await expect(w.api.settlementClose(closeInput(w,prior.preview!.digest))).rejects.toMatchObject({code:"CONFLICT"});
+    await seedLegacyAuthorReversal(w.admin,id,proof);
+    await expect(w.api.settlementClose(closeInput(w,prior.preview!.digest))).rejects.toMatchObject({code:"CONFLICT",message:"SETTLEMENT_PREVIEW_CHANGED"});
     const result=await close(w);
     expect(result.settlement).toMatchObject({saleCount:1,reversalCount:1,settledAuthorSatang:"0"});
     expect((await w.api.settlementPreview(input(w,P2))).preview?.blockers).toContain("NO_UNALLOCATED_EVIDENCE");
@@ -275,7 +276,7 @@ describe("AUTHOR-07 settlement on real isolated DB",()=>{
     expect(p).toMatchObject({status:"FULL_REFUND_RECONCILABLE",blockers:[],supportedReversal:{rows:[{ledgerId:s.ledger.id,authorSatang:"5000",websiteSatang:"5000",refundSatang:"10000"}]}});
     const before=await w.conn.select().from(walletAccounts).where(eq(walletAccounts.userId,s.buyer));
     const req={expectedAccountId:w.admin,refundTransactionId:id,expectedDigest:p.supportedReversal!.digest,confirmed:true as const};
-    await w.api.refundImport(req);expect((await w.api.refundImport(req)).replayed).toBe(true);
+    await seedLegacyAuthorReversal(w.admin,id,{periodStart:p.periodStart,rows:p.supportedReversal!.rows});expect((await w.api.refundImport(req)).replayed).toBe(true);
     expect((await w.api.refundAudit(base))).toMatchObject({status:"ALREADY_RECORDED",supportedReversal:null,lines:[{reversal:{refundTransactionId:id,actorAdminId:w.admin}}]});
     expect(await w.conn.select().from(walletAccounts).where(eq(walletAccounts.userId,s.buyer))).toEqual(before);
   });
