@@ -91,18 +91,20 @@ export const PLUGIN_CAPABILITIES = {
   "chapter.list": {
     requiredScope: "chapter:read",
     effect: "READ_ONLY",
-    description: "List the latest-draft chapter tabs of one visible editorial episode pack.",
+    description:
+      "List the latest-draft chapter tabs of one visible editorial episode pack (chapterId, sourceTabId, tabOrder, chapterNumber). chapterId is the id of the tab in the pack's CURRENT latest draft and every draft.edit re-mints it; sourceTabId is the stable identity that survives edits. Call this again after any draft.edit before chapter.get / chapter.read or anything else addressed by chapterId.",
   },
   "chapter.get": {
     requiredScope: "chapter:read",
     effect: "READ_ONLY",
-    description: "Read one chapter tab of the latest draft - only if its pack's workspace is visible to the bound user.",
+    description:
+      "Read one chapter tab (metadata, no paragraph text) of the latest draft - only if its pack's workspace is visible to the bound user. NOT_FOUND for a chapterId that worked before means the pack was re-drafted (chapter ids are re-minted on every draft.edit) or is not visible: call chapter.list again.",
   },
   "draft.get": {
     requiredScope: "draft:read",
     effect: "READ_ONLY",
     description:
-      "Read the latest draft of one visible editorial episode pack (identity triple draftId/version/sha256, tabs, paragraphs with fingerprints for echo-back edits).",
+      "Read the latest draft of one visible editorial episode pack (identity triple draftId/version/sha256, tabs, paragraphs with fingerprints for echo-back edits). Tabs are keyed by sourceTabId, the stable identity; chapter ids are re-minted by every draft.edit - chapter.list has the current ones.",
   },
   "checker.get": {
     requiredScope: "checker:read",
@@ -114,7 +116,7 @@ export const PLUGIN_CAPABILITIES = {
     requiredScope: "draft:write",
     effect: "MUTATION",
     description:
-      "Apply ONE bounded paragraph edit (replace_sentence | replace_range | replace_paragraph) to the latest draft of a visible pack under optimistic concurrency (expectedDraftId/Version/Sha256) with idempotency-key replay safety.",
+      "Apply ONE bounded paragraph edit (replace_sentence | replace_range | replace_paragraph) to the latest draft of a visible pack under optimistic concurrency (expectedDraftId/Version/Sha256) with idempotency-key replay safety. The draft identity and the paragraph keys come from chapter.read or draft.get. A successful edit creates a NEW draft version: echo the returned draftId/version/draftSha256 in the next edit, and because every chapterId and paragraphKey of the pack is re-minted, read the chapter again before editing further. CONFLICT DRAFT_CONFLICT means the draft changed since it was read (it is no longer the latest): re-read it and re-apply the edit on the current text. replayed: true means the same idempotencyKey with the same command was already applied.",
   },
   "checker.run": {
     requiredScope: "checker:run",
@@ -127,13 +129,13 @@ export const PLUGIN_CAPABILITIES = {
     requiredScope: "chapter:read",
     effect: "READ_ONLY",
     description:
-      "Read the paragraph text of ONE chapter of a visible pack's latest draft, a page at a time (cursor + nextCursor) - use instead of draft.get to review a single chapter without loading the whole pack. Returns the draft identity (draftId/version/draftSha256) and the paragraph keys/fingerprints draft.edit needs.",
+      "Read the paragraph text of ONE chapter of a visible pack's latest draft, a page at a time (cursor + nextCursor) - use instead of draft.get to review a single chapter without loading the whole pack. Returns the draft identity (draftId/version/draftSha256) and the paragraph keys/fingerprints draft.edit needs. Chapter ids are re-minted by every draft.edit, yours or an editor's. NOT_FOUND for a chapterId that worked before: the pack was re-drafted (or is not visible) - call chapter.list and start the chapter again. CONFLICT DRAFT_CONFLICT: the draft changed between two pages, a cursor is only valid for the draft it was issued for - call chapter.list and restart the chapter from its first page.",
   },
   "continuity.scan": {
     requiredScope: "chapter:read",
     effect: "READ_ONLY",
     description:
-      "Scan chapter continuity without changing anything: duplicate, missing and out-of-order chapter numbers, episode packs whose ranges overlap or leave a gap, chapters with identical text, and chapters that look truncated. packId scans one pack with the text-based checkers (plus the end/start of each adjacent chapter pair). novelId scans every pack of the novel across pack boundaries without reading the text: numbering, pack ranges, chapters whose text is exactly identical, empty or unusually short chapters - chapters that merely share most of their text are only reported by a packId scan.",
+      "Scan chapter continuity without changing anything: duplicate, missing and out-of-order chapter numbers, episode packs whose ranges overlap or leave a gap, chapters with identical text, and chapters that look truncated. packId scans one pack: every text check runs over the whole pack - including chapters with identical text - except the near-identical comparison, which one call covers for about 50 chapters of 10,000 characters. A larger pack is compared in windows: coverage.status is then 'partial' and coverage.scope says which window of how many was compared. An answer holds one page of at most 100 findings (findingsFrom says where the page starts) - when findingsTruncated is true, coverage.nextCursor brings the rest of that answer's findings first, then the next window. Pass nextCursor back as cursor until it is null: the windows together compare every pair of chapters exactly once, so only after the last window is the duplicate-content check complete. The first answer and its pages hold the whole pack's findings with its window's kept ahead of the pack's own errors; an answer for any other window holds only the near-identical chapters that window compared. The scan cursor is bound to what it was cut for - the pack's draft, and for a further page of findings the list of findings: CONFLICT WINDOW_CONFLICT means the pack was re-drafted, or the cursor was not cut for the findings the scan reports now - scan it again without a cursor. novelId scans every pack of the novel across pack boundaries without reading the text (coverage marks the text checks not_in_scope): numbering, pack ranges, chapters whose text is exactly identical, empty or unusually short chapters - chapters that merely share most of their text are only reported by a packId scan. An answer also holds at most 100 packs and 100 chapters; summary counts always cover the whole answer, so scan one packId to drill down. The chapterIds follow the chapter.read rule: re-minted by every draft.edit.",
   },
   "story_standards.get": {
     requiredScope: "story:read",
@@ -157,7 +159,7 @@ export const PLUGIN_CAPABILITIES = {
     requiredScope: "story:write",
     effect: "MUTATION",
     description:
-      "Update the Novel Memory of one workspace-bound novel under optimistic concurrency: upsert entries by key and/or remove keys (only the changed keys are sent), passing the current expectedVersion (omit it for the first write). Returns the key index and the new version, not the memory.",
+      "Update the Novel Memory of one workspace-bound novel under optimistic concurrency: upsert entries by key and/or remove keys (only the changed keys are sent), passing the current expectedVersion (omit it for the first write). Returns the key index and the new version, not the memory. Keep entries concise: novel_memory.get returns the whole memory (at most 200 entries).",
   },
   "story_data.list": {
     requiredScope: "story:read",
@@ -181,7 +183,7 @@ export const PLUGIN_CAPABILITIES = {
     requiredScope: "review:write",
     effect: "MUTATION",
     description:
-      "Append one editorial issue to the novel's Editorial Issue Log: category, severity, what is wrong, an optional short quote, and where it sits (packId / sourceTabId / chapterNumber). idempotencyKey makes retries safe; an optional dedupeKey stops a re-run of the same review from logging the same open problem twice.",
+      "Append one editorial issue to the novel's Editorial Issue Log: category, severity, what is wrong, an optional short quote, and where it sits (packId / sourceTabId / chapterNumber). Anchor by sourceTabId / chapterNumber - the identities that survive draft edits - not by chapterId; paragraphKey / paragraphFingerprint are point-in-time evidence of the draft the issue was raised on. idempotencyKey makes retries safe; an optional dedupeKey stops a re-run of the same review from logging the same open problem twice.",
   },
   "issue.update": {
     requiredScope: "review:write",
@@ -199,11 +201,81 @@ export const PLUGIN_CAPABILITIES = {
     requiredScope: "review:write",
     effect: "MUTATION",
     description:
-      "Save a review Checkpoint of one workspace-bound novel under optimistic concurrency: the review cursor, working notes, and an optional checkpointKey for a separate review pass. Omit expectedVersion to create it.",
+      "Save a review Checkpoint of one workspace-bound novel under optimistic concurrency: the review cursor, working notes, and an optional checkpointKey for a separate review pass. Omit expectedVersion to create it. cursor.chapterId is valid only for the draft version it was read from: keep sourceTabId / chapterNumber in the cursor too and re-resolve them with chapter.list after any draft.edit.",
   },
 } as const satisfies Record<string, PluginCapabilityDefinition>;
 
 export type PluginCapability = keyof typeof PLUGIN_CAPABILITIES;
+
+/**
+ * What one scope lets an application do, in the words the consent page shows
+ * the account owner (IPE-PLUGIN-001E-R1). Keyed by scope, so a scope cannot
+ * be added without saying what it exposes. Whether a scope can CHANGE data is
+ * never typed here: it is derived from the capability effects
+ * (pluginScopeChangesData), so the page cannot present a scope as read-only
+ * while a MUTATION capability sits behind it.
+ */
+export const PLUGIN_SCOPE_CONSENT_COPY = {
+  "identity:read": {
+    label: "ข้อมูลผู้ใช้",
+    detail: "ดูชื่อและตัวระบุบัญชี IpeNovel ของคุณ",
+  },
+  "workspace:read": {
+    label: "Workspace",
+    detail: "ดูรายการและรายละเอียดของ Workspace ที่คุณเป็นเจ้าของหรือสมาชิก",
+  },
+  "novel:read": {
+    label: "นิยายใน Workspace",
+    detail: "ดูรายการนิยายที่เชื่อมอยู่กับ Workspace แต่ละแห่ง",
+  },
+  "pack:read": {
+    label: "แพ็กตอน",
+    detail: "ดูรายการและรายละเอียดของแพ็กตอน (Episode Pack) งานบรรณาธิการ",
+  },
+  "chapter:read": {
+    label: "เนื้อหาบท",
+    detail: "อ่านเลขลำดับ หัวบท และเนื้อความของแต่ละบททีละหน้า และสแกนลำดับและความต่อเนื่องของบทโดยไม่แก้ไขอะไร",
+  },
+  "draft:read": {
+    label: "ร่างบท",
+    detail: "ดูร่างบทฉบับล่าสุดของแพ็กตอน ทั้งเนื้อความและโครงสร้างย่อหน้า",
+  },
+  "checker:read": {
+    label: "ผลการตรวจ",
+    detail: "ดูประวัติการรันตัวตรวจและผลการตรวจที่บันทึกไว้",
+  },
+  "story:read": {
+    label: "ข้อมูลเรื่อง",
+    detail: "ดูมาตรฐานการเขียน (Story Standards) ความจำนิยาย (Novel Memory) และข้อมูลเรื่อง เช่น ตัวละคร สถานที่ ระดับพลัง ไทม์ไลน์",
+  },
+  "review:read": {
+    label: "บันทึกการตรวจ",
+    detail: "ดูรายการปัญหาบรรณาธิการ (Issue Log) และจุดตรวจ (Checkpoint) ของนิยาย",
+  },
+  "draft:write": {
+    label: "แก้ไขร่างบท",
+    detail: "แก้ข้อความในร่างบทของแพ็กตอนที่คุณมีสิทธิ์แก้ไข เช่น แทนที่ประโยค ช่วงข้อความ หรือย่อหน้า",
+  },
+  "checker:run": {
+    label: "สั่งรันตัวตรวจ",
+    detail: "สั่งรันตัวตรวจกับร่างบทล่าสุด บันทึกผลการตรวจ และเลื่อนการ์ดบนบอร์ดบรรณาธิการ",
+  },
+  "story:write": {
+    label: "เขียนข้อมูลเรื่อง",
+    detail: "สร้างหรือแก้ไขมาตรฐานการเขียน ความจำนิยาย และข้อมูลเรื่อง โดยไม่แก้เนื้อความนิยาย",
+  },
+  "review:write": {
+    label: "บันทึกการตรวจ",
+    detail: "บันทึกหรือปรับสถานะปัญหาบรรณาธิการ และบันทึกจุดตรวจ โดยไม่แก้เนื้อความนิยาย",
+  },
+} as const satisfies Record<PluginPermissionScope, { label: string; detail: string }>;
+
+/** True when a MUTATION capability sits behind the scope - such a scope is never presented as read-only. */
+export function pluginScopeChangesData(scope: PluginPermissionScope): boolean {
+  return Object.values(PLUGIN_CAPABILITIES).some(
+    capability => capability.requiredScope === scope && capability.effect === "MUTATION"
+  );
+}
 
 /**
  * Fail-closed enablement allowlist - only capabilities listed here are ever

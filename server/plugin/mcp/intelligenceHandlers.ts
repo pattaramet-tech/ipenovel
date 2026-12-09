@@ -5,6 +5,8 @@ import {
   assembleChapterPage,
   chapterPagePosition,
   decodeChapterReadCursor,
+  decodeContinuityScanCursor,
+  encodeContinuityScanCursor,
   type ChapterReadArgs,
   type ContinuityScanArgs,
   type IssueListArgs,
@@ -121,6 +123,7 @@ export type IntelligenceToolDeps = {
   scanContinuity: (input: NovelTarget & {
     actorUserId: number;
     packId?: number | null;
+    window?: { index: number; draftId: number; offset?: number; tag?: string };
   }) => Promise<unknown>;
 };
 
@@ -257,9 +260,61 @@ export async function handleContinuityScan(
   } else {
     return { status: "invalid", message: "Pass exactly one of novelId or packId." };
   }
+  // The cursor was already refused without a packId by the argument schema,
+  // so here it can only continue the pack scan.
+  const cursor = args.cursor === undefined ? null : decodeContinuityScanCursor(args.cursor);
+  if (args.cursor !== undefined && !cursor) {
+    return { status: "invalid", message: "The scan cursor is not valid. Scan the pack again without a cursor." };
+  }
   return await withNovel(principal, target, deps, async () =>
-    row(await deps.scanContinuity({ ...target, actorUserId: principal.userId, packId }))
+    withScanCursor(
+      row(
+        await deps.scanContinuity({
+          ...target,
+          actorUserId: principal.userId,
+          packId,
+          ...(cursor
+            ? {
+                window: {
+                  index: cursor.w,
+                  draftId: cursor.d,
+                  // A findings page is only served for the list it was cut from.
+                  ...(cursor.o === undefined ? {} : { offset: cursor.o, ...(cursor.t === undefined ? {} : { tag: cursor.t }) }),
+                },
+              }
+            : {}),
+        })
+      )
+    )
   );
+}
+
+/**
+ * The service says what to ask for next - a window, a findings page, the
+ * draft both belong to and the list the page was cut from; the agent gets
+ * them back as the opaque cursor it passes on - nothing it could edit.
+ */
+function withScanCursor(raw: Record<string, unknown>): Record<string, unknown> {
+  const coverage = raw.coverage as
+    | (Record<string, unknown> & { nextWindow: { index: number; draftId: number; offset: number; tag?: string } | null })
+    | undefined;
+  if (!coverage || typeof coverage !== "object") return raw;
+  const { nextWindow, ...rest } = coverage;
+  return {
+    ...raw,
+    coverage: {
+      ...rest,
+      nextCursor:
+        nextWindow === null
+          ? null
+          : encodeContinuityScanCursor({
+              v: 1,
+              d: nextWindow.draftId,
+              w: nextWindow.index,
+              ...(nextWindow.offset > 0 ? { o: nextWindow.offset, t: nextWindow.tag ?? "" } : {}),
+            }),
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------

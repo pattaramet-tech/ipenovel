@@ -248,6 +248,16 @@ export function mapEditorialServiceError(error: unknown): EditorialToolStatus<ne
   ) {
     return { status: "conflict", code: code || "CONFLICT" };
   }
+  // IPE-PLUGIN-001E-R1: a continuity-scan cursor that names a window or a
+  // findings page the pack does not have. The fixed text tells the agent how
+  // to start over.
+  if (code === "WINDOW_INVALID") {
+    return {
+      status: "invalid",
+      message:
+        "The scan cursor names a window or a findings page this pack does not have. Scan the pack again without a cursor and follow coverage.nextCursor.",
+    };
+  }
   if (EDITORIAL_INVALID_ERROR_CODES.has(code)) {
     return { status: "invalid", message: "The edit payload was rejected by the editorial service." };
   }

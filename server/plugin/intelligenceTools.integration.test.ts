@@ -403,7 +403,15 @@ describe("plugin AI Editorial Intelligence (001E)", () => {
   }
 
   function findingsOf(result: Record<string, unknown>) {
-    return (result.findings as Array<{ kind: string; severity: string; chapterNumbers: string[]; findingKey: string }>) ?? [];
+    return (
+      (result.findings as Array<{
+        kind: string;
+        severity: string;
+        chapterNumbers: string[];
+        chapterIds: number[];
+        findingKey: string;
+      }>) ?? []
+    );
   }
 
   beforeAll(async () => {
@@ -477,6 +485,45 @@ describe("plugin AI Editorial Intelligence (001E)", () => {
   it("a token consented for every scope carries all four new scopes", async () => {
     const whoami = await ok(grantOwner, "identity.whoami");
     expect([...String(whoami.scope).split(" ")].sort()).toEqual([...ALL_SCOPES.split(" ")].sort());
+  });
+
+  // IPE-PLUGIN-001E-R1: the consent page is the only place the account owner
+  // sees what an application will be able to do.
+  it("R1: the consent page shows read and change permissions as the requested scopes really are", async () => {
+    const authorizePage = async (scope: string) => {
+      const response = await fetch(
+        `${baseUrl}/api/plugin/oauth/authorize?${new URLSearchParams({
+          client_id: fullClient.clientId,
+          redirect_uri: REDIRECT_URI,
+          response_type: "code",
+          response_mode: "query",
+          scope,
+          state: uniqueTestTag("state"),
+          code_challenge: computePkceS256Challenge(generatePluginOpaqueToken()),
+          code_challenge_method: "S256",
+        })}`,
+        { headers: { cookie: await sessionCookie(owner) }, redirect: "manual" }
+      );
+      expect(response.status).toBe(200);
+      return await response.text();
+    };
+
+    const readOnly = await authorizePage(READ_SCOPES);
+    expect(readOnly).toContain("<h2>อ่านข้อมูล</h2>");
+    expect(readOnly).toContain("สิทธิ์เหล่านี้เป็นแบบอ่านอย่างเดียว");
+    expect(readOnly).not.toContain("<h2>เปลี่ยนแปลงข้อมูล</h2>");
+    for (const scope of READ_SCOPES.split(" ")) expect(readOnly).toContain(`<code>${scope}</code>`);
+
+    const withWrites = await authorizePage(ALL_SCOPES);
+    expect(withWrites).toContain("<h2>เปลี่ยนแปลงข้อมูล</h2>");
+    expect(withWrites).toContain("ไม่ได้มีสิทธิ์แบบอ่านอย่างเดียว");
+    // The read-only sentence must never be shown next to a scope that can change data.
+    expect(withWrites).not.toContain("สิทธิ์เหล่านี้เป็นแบบอ่านอย่างเดียว");
+    const changeSection = withWrites.slice(withWrites.indexOf("<h2>เปลี่ยนแปลงข้อมูล</h2>"));
+    for (const scope of [...WRITE_SCOPES.split(" "), "draft:write", "checker:run"]) {
+      expect(changeSection).toContain(`<code>${scope}</code>`);
+    }
+    expect(changeSection).not.toContain("<code>chapter:read</code>");
   });
 
   it("tools/list advertises 26 tools - the 13 original ones unchanged + the 13 intelligence tools as closed objects", async () => {
@@ -981,7 +1028,11 @@ describe("plugin AI Editorial Intelligence (001E)", () => {
   describe("continuity.scan - duplicate, missing and out-of-order chapters", () => {
     it("pack scope on a healthy pack: no findings, chapter boundaries for judging the flow", async () => {
       const scan = await ok(grantOwner, "continuity.scan", { workspaceId: w1, packId: packMain });
-      expect(scan).toMatchObject({ scope: "pack", analysis: "engine", workspaceId: w1, novelId: novelA, packId: packMain, boundariesTruncated: false, chapterCount: 3 });
+      expect(scan).toMatchObject({
+        scope: "pack", analysis: "engine", coverage: { status: "complete", scope: { kind: "pack", tabCount: 3 }, nextCursor: null },
+        workspaceId: w1, novelId: novelA, packId: packMain,
+        boundariesTruncated: false, chapterCount: 3, packCount: 1, findingsTruncated: false, chaptersTruncated: false,
+      });
       expect(findingsOf(scan)).toEqual([]);
       // A pack scan lists its chapters in reading order.
       expect((scan.chapters as Array<{ chapterNumber: string | null }>).map(chapter => chapter.chapterNumber)).toEqual(["1", "2", "3"]);
@@ -1008,7 +1059,11 @@ describe("plugin AI Editorial Intelligence (001E)", () => {
 
     it("novel scope finds what only shows across packs: a gap, a chapter shipped twice, a step back in the order", async () => {
       const scan = await ok(grantOwner, "continuity.scan", { workspaceId: w1, novelId: novelA });
-      expect(scan).toMatchObject({ scope: "novel", analysis: "metadata", packId: null, boundaries: [] });
+      expect(scan).toMatchObject({
+        scope: "novel", analysis: "metadata", coverage: { status: "complete", scope: { kind: "novel", packCount: 5 }, nextCursor: null },
+        packId: null, boundaries: [],
+        packCount: 5, findingsTruncated: false, packsTruncated: false,
+      });
       expect((scan.packs as unknown[]).length).toBe(5);
       expect(scan.chapterCount).toBe(12);
       const findings = findingsOf(scan);
@@ -1016,7 +1071,7 @@ describe("plugin AI Editorial Intelligence (001E)", () => {
       // Only the chapters a finding refers to come back - the whole index is what chapter.list is for.
       const referenced = new Set(findings.flatMap(finding => finding.chapterIds));
       expect(referenced.size).toBeGreaterThan(0);
-      expect(((scan.chapters as Array<{ chapterId: number }>).map(chapter => chapter.chapterId)).sort()).toEqual([...referenced].sort());
+      expect(((scan.chapters as Array<{ chapterId: number }>).map(chapter => chapter.chapterId)).sort()).toEqual(Array.from(referenced).sort());
       expect(kinds).toContain("pack_range_gap");
       expect(kinds).toContain("duplicate_chapter_number");
       expect(kinds).toContain("duplicate_content");
@@ -1066,6 +1121,236 @@ describe("plugin AI Editorial Intelligence (001E)", () => {
       expect(readTool(await callTool(grantOwner, "continuity.scan", { workspaceId: w1 })).errorCode).toBe("INVALID_PARAMS");
       expect(readTool(await callTool(grantOwner, "continuity.scan", { workspaceId: w1, novelId: novelA, packId: packMain })).errorCode).toBe("INVALID_PARAMS");
     });
+
+    // IPE-PLUGIN-001E-R1: chapter numbers, pack ranges and pack sizes come
+    // from the manuscript and the board - the scan must stay bounded on them.
+    it("R1: hostile numbers cannot stall the scan and a flood of findings is capped", async () => {
+      const other = await createBinding(owner, w1, "นิยาย C");
+      const packWide = await createPack({
+        owner, workspaceId: w1, bindingId: other.bindingId, episodeNumber: "040",
+        tabs: [chapterTab(40, ["เนื้อหาบทสี่สิบ"]), chapterTab(999999999, ["เนื้อหาบทที่เลขบทพิมพ์เกิน"], "ch-wide")],
+      });
+      const started = Date.now();
+      const wide = await ok(grantOwner, "continuity.scan", { workspaceId: w1, packId: packWide });
+      // Billions of "missing" numbers: ONE range finding, never one per number.
+      expect(findingsOf(wide).filter(finding => finding.kind === "missing_chapter").map(finding => finding.chapterNumbers)).toEqual([["41", "999999998"]]);
+      expect(Date.now() - started).toBeLessThan(10_000);
+
+      // 130 unnumbered tabs make 130 info findings; the answer carries at most 100.
+      await createPack({
+        owner, workspaceId: w1, bindingId: other.bindingId, episodeNumber: "050",
+        tabs: Array.from({ length: 130 }, (_, index) => ({
+          sourceTabId: `unnumbered-${index}`,
+          title: `บทใหม่ ${index}`,
+          paragraphs: [`บทใหม่ ${index}`, `เนื้อเรื่องของบทที่ ${index} ซึ่งไม่มีเลขบท`],
+        })),
+      });
+      const novel = await ok(grantOwner, "continuity.scan", { workspaceId: w1, novelId: other.novelId });
+      const summary = novel.summary as { counts: { unnumbered_chapter: number }; errorCount: number };
+      expect(summary.counts.unnumbered_chapter).toBe(130);
+      expect(novel).toMatchObject({ findingsTruncated: true, packCount: 2, packsTruncated: false });
+      expect(findingsOf(novel)).toHaveLength(100);
+      // Every error survives the cap; only the infos are cut.
+      expect(findingsOf(novel).filter(finding => finding.severity === "error")).toHaveLength(summary.errorCount);
+      expect(Date.now() - started).toBeLessThan(10_000);
+    }, 60_000);
+
+    // IPE-PLUGIN-001E-R1: a pack above the engines' budget is compared one
+    // window per call. Every answer must say which window of how many it is
+    // and how to continue - and the chain must compare every pair once,
+    // without ever losing a finding in silence.
+    it("R1: a pack too big for one call is continued with a cursor until every chapter was compared - and says so at every step", async () => {
+      const other = await createBinding(owner, w1, "นิยาย D");
+      const words = ["ทะเลสาบ", "ภูเขาไฟ", "สายฝน", "แสงไฟ", "ซอยเล็ก", "ป่าลึก", "นกเค้า", "แม่น้ำ", "เรือใบ", "ดวงจันทร์", "ไพ่ทุ่ง", "ถ้ำลึก", "เมืองเก่า", "วัดร้าง", "ตลาด", "คลื่นลม"];
+      // Every paragraph carries a marker of its own chapter and position, so
+      // two different chapters share almost no five-character run.
+      const body = (number: number, twisted = -1) =>
+        Array.from({ length: 60 }, (_, index) =>
+          Array.from(
+            { length: 16 },
+            (_, word) => `${number}_${index}${words[(number * 7 + index * 3 + word + (index === twisted ? 8 : 0)) % words.length]}`
+          ).join(" ")
+        );
+      const longChapter = (number: number, paragraphs = body(number)) => chapterTab(number, paragraphs);
+      // 80 chapter tabs of ~11,400 characters - past what one call compares.
+      //
+      // Planted, by tabOrder (0-based):
+      //   60 = 61 (tabs 0, 1)      identical text - a whole-pack finding
+      //   64 ~ 65 (tabs 4, 5)      near-identical, neighbours
+      //   62 ~ 130 (tabs 2, 70)    near-identical, 68 chapters apart
+      //   135 ~ 136 (tabs 75, 76)  near-identical, neighbours at the end
+      //   139 (tab 79)             a heading and nothing else - a whole-pack finding
+      const tabs = Array.from({ length: 80 }, (_, index) => longChapter(60 + index));
+      tabs[1] = longChapter(61, body(60));
+      tabs[5] = longChapter(65, body(64, 59));
+      tabs[70] = longChapter(130, body(62, 59));
+      tabs[76] = longChapter(136, body(135, 59));
+      tabs[79] = { sourceTabId: "ch-139", title: "บทที่ 139", paragraphs: ["บทที่ 139 การเดินทาง", "จบตอน"] };
+      const packHuge = await createPack({
+        owner, workspaceId: w1, bindingId: other.bindingId, episodeNumber: "060-139", tabs,
+      });
+
+      type Scan = Record<string, unknown> & {
+        coverage: {
+          status: string;
+          scope: {
+            kind: string;
+            index?: number;
+            count?: number;
+            tabCount?: number;
+            packTabCount?: number;
+            chapters?: { fromTabOrder: number; toTabOrder: number };
+          };
+          checks: Array<{ name: string; status: string; reason: string | null }>;
+          nextCursor: string | null;
+        };
+      };
+      const checksOf = (scan: Scan) => Object.fromEntries(scan.coverage.checks.map(check => [check.name, check.status]));
+      const duplicateReason = (scan: Scan) => scan.coverage.checks.find(check => check.name === "duplicate_content")!.reason ?? "";
+      const nearPairsOf = (scan: Scan) =>
+        findingsOf(scan)
+          .filter(finding => finding.kind === "near_duplicate_content")
+          .map(finding => finding.chapterNumbers.slice().sort().join("|"))
+          .sort();
+      const wholePackKeysOf = (scan: Scan) =>
+        findingsOf(scan)
+          .filter(finding => finding.kind !== "near_duplicate_content")
+          .map(finding => `${finding.kind}:${finding.chapterNumbers.slice().sort().join("|")}`)
+          .sort();
+      /** Bytes of each answer as the agent receives it: the cost of a chain adds up. */
+      const sizes: number[] = [];
+      /** One bounded call: the time is checked on every answer of the chain. */
+      const timedScan = async (args: Record<string, unknown>) => {
+        const before = Date.now();
+        const scan = (await ok(grantOwner, "continuity.scan", { workspaceId: w1, packId: packHuge, ...args })) as Scan;
+        sizes.push(Buffer.byteLength(JSON.stringify(scan), "utf8"));
+        expect(Date.now() - before, JSON.stringify(args)).toBeLessThan(15_000);
+        return scan;
+      };
+
+      const started = Date.now();
+      // The first call is already the first window of the chain.
+      const first = await timedScan({});
+      expect(first).toMatchObject({ scope: "pack", analysis: "engine", chapterCount: 80, findingsTruncated: false });
+      expect(first.coverage).toMatchObject({ status: "partial", scope: { kind: "window", index: 0, packTabCount: 80 } });
+      expect(first.coverage.scope.count).toBeGreaterThanOrEqual(2);
+      const count = first.coverage.scope.count!;
+      expect(checksOf(first)).toEqual({
+        chapter_tab_shape: "ran", pack_structure: "ran", heading_sequence: "ran", duplicate_content: "partial", metadata_sequence: "ran",
+      });
+      expect(duplicateReason(first)).toContain(`window 1 of ${count}`);
+      // Everything but the near-identical comparison already ran over the whole pack.
+      expect(wholePackKeysOf(first)).toEqual(["duplicate_content:60|61", "heading_only_tab:139", "short_chapter:139"]);
+      // The reading aid runs between the chapters this window compared with the ones after them, and the chapter that follows.
+      const opening = first.coverage.scope.chapters!;
+      expect(first.boundaries as unknown[]).toHaveLength(Math.min(opening.toTabOrder - opening.fromTabOrder + 1, 20));
+
+      // Then one call per cursor until coverage.nextCursor is null.
+      const answers: Scan[] = [];
+      let cursor = first.coverage.nextCursor;
+      while (cursor !== null) {
+        answers.push(await timedScan({ cursor }));
+        cursor = answers[answers.length - 1]!.coverage.nextCursor;
+        expect(answers.length).toBeLessThan(8);
+      }
+      // What the whole chain costs the agent: one page of at most 256 KB per
+      // window - a pack grows with its number of windows, never by a whole
+      // pack's findings again in every answer.
+      const chainBytes = sizes.slice(0, count);
+      expect(chainBytes).toHaveLength(count);
+      for (const bytes of chainBytes) expect(bytes).toBeLessThan(256 * 1024);
+      expect(chainBytes.reduce((sum, bytes) => sum + bytes, 0)).toBeLessThan(256 * 1024 * count);
+      // Every window once, in order. The first answer holds the whole pack's
+      // findings; the ones that follow a cursor carry only their window's.
+      expect(answers.map(answer => answer.coverage.scope.index)).toEqual(Array.from({ length: count - 1 }, (_, index) => index + 1));
+      for (const [position, answer] of [first, ...answers].map((answer, position) => [position, answer] as const)) {
+        expect(answer.coverage.status).toBe("partial");
+        expect(duplicateReason(answer)).toContain(`window ${position + 1} of ${count}`);
+        if (position === 0) {
+          expect(wholePackKeysOf(answer)).toEqual(["duplicate_content:60|61", "heading_only_tab:139", "short_chapter:139"]);
+        } else {
+          expect(wholePackKeysOf(answer)).toEqual([]);
+          expect(duplicateReason(answer)).toContain("this answer carries only what its window adds");
+        }
+        // The reading aid runs between the chapters the window compared with the ones after them, and the chapter that follows.
+        const { fromTabOrder, toTabOrder } = answer.coverage.scope.chapters!;
+        expect(answer.boundaries as unknown[]).toHaveLength(Math.min(toTabOrder - fromTabOrder + 1, 20));
+      }
+      // Across the chain the reading aid covers the transitions between
+      // neighbouring chapters in order - each once, never one that does not
+      // exist (a window with more than 20 chapters shows its first 20).
+      const inReadingOrder = (first.chapters as Array<{ chapterId: number }>).map(chapter => chapter.chapterId);
+      const transitions = new Set(
+        [first, ...answers].flatMap(answer =>
+          (answer.boundaries as Array<{ fromChapterId: number; toChapterId: number }>).map(pair => `${pair.fromChapterId}>${pair.toChapterId}`)
+        )
+      );
+      const everyTransition = inReadingOrder.slice(0, -1).map((chapterId, index) => `${chapterId}>${inReadingOrder[index + 1]}`);
+      // What each answer shows: the transitions that start at its own chapters, at most 20.
+      const shownByEach = [first, ...answers].flatMap(answer => {
+        const { fromTabOrder, toTabOrder } = answer.coverage.scope.chapters!;
+        return everyTransition.slice(fromTabOrder, fromTabOrder + Math.min(toTabOrder - fromTabOrder + 1, 20));
+      });
+      expect(transitions.size).toBe(shownByEach.length);
+      expect(Array.from(transitions).sort()).toEqual(shownByEach.slice().sort());
+      expect(answers[answers.length - 1]!.coverage.nextCursor).toBeNull();
+      expect(duplicateReason(answers[answers.length - 1]!)).toContain("This is the last window");
+      // Following the chain is a chapter:read like the scan itself: a read-only
+      // grant and a viewer role can do it, and a window is the same for both.
+      const continuing = { workspaceId: w1, packId: packHuge, cursor: first.coverage.nextCursor };
+      const readOnly = (await ok(grantReadOnly, "continuity.scan", continuing)) as Scan;
+      const viewer = (await ok(grantViewer, "continuity.scan", continuing)) as Scan;
+      expect(readOnly.coverage).toMatchObject({ status: "partial", scope: { kind: "window", index: 1 } });
+      expect(viewer.coverage).toMatchObject({ status: "partial", scope: { kind: "window", index: 1 } });
+      expect(findingsOf(viewer)).toEqual(findingsOf(readOnly));
+      // The windows together found every planted near-identical pair exactly
+      // once - also 62 ~ 130, 68 chapters apart.
+      const seen = [first, ...answers].flatMap(nearPairsOf);
+      expect(new Set(seen).size).toBe(seen.length);
+      expect(seen.slice().sort()).toEqual(["130|62", "135|136", "64|65"]);
+
+      // A cursor is only a request. A connection that drops is retried with
+      // the same cursor, two of the same request in flight are one request,
+      // and a chain is resumed from any of its cursors long after: each gets
+      // the answer that cursor was cut for - and so does the call that starts
+      // the chain.
+      const resumed = await Promise.all([
+        timedScan({ cursor: first.coverage.nextCursor }),
+        timedScan({ cursor: first.coverage.nextCursor }),
+        timedScan({ cursor: first.coverage.nextCursor }),
+      ]);
+      for (const answer of resumed) expect(answer).toEqual(answers[0]);
+      // The same further along the chain.
+      expect(await timedScan({ cursor: answers[1]!.coverage.nextCursor })).toEqual(answers[2]);
+      expect(await timedScan({})).toEqual(first);
+
+      // The cursor belongs to one scan of one pack: on another pack's scan it
+      // is a conflict, never a window of that pack.
+      const packDraftId = (first.packs as Array<{ draftId: number }>)[0]!.draftId;
+      const cursorOf = (value: Record<string, unknown>) => Buffer.from(JSON.stringify(value)).toString("base64url");
+      const packCursor = cursorOf({ v: 1, d: packDraftId, w: 1 });
+      expect(readTool(await callTool(grantOwner, "continuity.scan", { workspaceId: w1, packId: packMain, cursor: packCursor }))).toMatchObject({
+        marker: "CONFLICT",
+        result: { code: "WINDOW_CONFLICT" },
+      });
+      // A cursor this server did not issue, a window the pack does not have,
+      // and a cursor on a novel scan are invalid arguments.
+      expect(readTool(await callTool(grantOwner, "continuity.scan", { workspaceId: w1, packId: packHuge, cursor: "not-a-cursor" })).errorCode).toBe("INVALID_PARAMS");
+      const forged = cursorOf({ v: 1, d: packDraftId, w: count + 5 });
+      expect(readTool(await callTool(grantOwner, "continuity.scan", { workspaceId: w1, packId: packHuge, cursor: forged })).errorCode).toBe("INVALID_PARAMS");
+      expect(readTool(await callTool(grantOwner, "continuity.scan", { workspaceId: w1, novelId: other.novelId, cursor: packCursor })).errorCode).toBe("INVALID_PARAMS");
+      // A page of findings is served only for the list its cursor was cut
+      // from: one that names no list is not a cursor this server issues, and
+      // one cut for another list is a conflict.
+      const pageWithoutList = cursorOf({ v: 1, d: packDraftId, w: 1, o: 100 });
+      expect(readTool(await callTool(grantOwner, "continuity.scan", { workspaceId: w1, packId: packHuge, cursor: pageWithoutList })).errorCode).toBe("INVALID_PARAMS");
+      const pageOfAnotherList = cursorOf({ v: 1, d: packDraftId, w: 1, o: 100, t: "0000000000000000" });
+      expect(readTool(await callTool(grantOwner, "continuity.scan", { workspaceId: w1, packId: packHuge, cursor: pageOfAnotherList }))).toMatchObject({
+        marker: "CONFLICT",
+        result: { code: "WINDOW_CONFLICT" },
+      });
+      expect(Date.now() - started).toBeLessThan(120_000);
+    }, 180_000);
   });
 
   // ---------------------------------------------------------------------

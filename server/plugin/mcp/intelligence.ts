@@ -73,12 +73,20 @@ export type ChapterReadArgs = z.infer<typeof ChapterReadArgsSchema>;
 export const ContinuityScanArgsSchema = z
   .object({
     workspaceId: positiveInt,
-    novelId: positiveInt.optional().describe("Scan every pack of this novel across pack boundaries."),
-    packId: positiveInt.optional().describe("Scan this one pack with the text-based checkers."),
+    novelId: positiveInt.optional().describe("novelId from novel.list. Scan every pack of this novel across pack boundaries, without reading the text."),
+    packId: positiveInt.optional().describe("packId from pack.list. Scan this one pack with the text-based checkers."),
+    cursor: opaqueCursor
+      .optional()
+      .describe(
+        "Pack scope only: coverage.nextCursor of a pack too large for one call - it continues the same scan with the rest of the answer's findings or the next window. Repeat until coverage.nextCursor is null."
+      ),
   })
   .strict()
   .refine(args => (args.novelId !== undefined) !== (args.packId !== undefined), {
     message: "Pass exactly one of novelId or packId.",
+  })
+  .refine(args => args.packId !== undefined || args.cursor === undefined, {
+    message: "cursor needs packId: it continues the scan of one pack.",
   });
 export type ContinuityScanArgs = z.infer<typeof ContinuityScanArgsSchema>;
 
@@ -274,6 +282,44 @@ export function decodeChapterReadCursor(value: string): ChapterReadCursor | null
 }
 
 function encodeChapterReadCursor(cursor: ChapterReadCursor): string {
+  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+}
+
+/**
+ * The opaque continuity-scan cursor: bound to the draft the pack's windows
+ * were cut for (a draft edited between two windows moves the chapters, so
+ * the rest of the chain is stale), the window it continues with, and - when
+ * an answer holds more findings than one page - where that page starts and
+ * the list of findings it was cut from (`t`: the scan runs again for every
+ * page, and refuses a page for a list it no longer produces).
+ */
+const ContinuityScanCursorSchema = z
+  .object({
+    v: z.literal(1),
+    d: z.number().int().positive(),
+    w: z.number().int().nonnegative(),
+    o: z.number().int().positive().optional(),
+    t: z.string().regex(/^[0-9a-f]{16}$/).optional(),
+  })
+  .strict()
+  .refine(cursor => (cursor.o === undefined) === (cursor.t === undefined), {
+    message: "a findings page (o) goes together with the list it was cut from (t).",
+  });
+export type ContinuityScanCursor = z.infer<typeof ContinuityScanCursorSchema>;
+
+/** null when the string is not a cursor this server issued. */
+export function decodeContinuityScanCursor(value: string): ContinuityScanCursor | null {
+  try {
+    const parsed = ContinuityScanCursorSchema.safeParse(
+      JSON.parse(Buffer.from(value, "base64url").toString("utf8"))
+    );
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+export function encodeContinuityScanCursor(cursor: ContinuityScanCursor): string {
   return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
 }
 

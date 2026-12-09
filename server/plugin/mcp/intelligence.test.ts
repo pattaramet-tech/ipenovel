@@ -16,6 +16,8 @@ import {
   assembleChapterPage,
   chapterPagePosition,
   decodeChapterReadCursor,
+  decodeContinuityScanCursor,
+  encodeContinuityScanCursor,
   intelligenceJsonSchema,
   type PluginChapterHeader,
   type PluginChapterParagraph,
@@ -85,6 +87,39 @@ describe("chapter.read cursor", () => {
       base64('{"v":1,"d":900}'),
     ]) {
       expect(decodeChapterReadCursor(value), value).toBeNull();
+    }
+  });
+
+  // IPE-PLUGIN-001E-R1: the scan cursor carries the window and the draft it
+  // was cut for - and nothing an agent could add.
+  it("decodes a continuity-scan cursor this server issued, and nothing else", () => {
+    const cursor = encodeContinuityScanCursor({ v: 1, d: 900, w: 3 });
+    expect(decodeContinuityScanCursor(cursor)).toEqual({ v: 1, d: 900, w: 3 });
+    // A cursor that continues with the rest of an answer's findings, and the
+    // list they were cut from.
+    expect(
+      decodeContinuityScanCursor(encodeContinuityScanCursor({ v: 1, d: 900, w: 3, o: 100, t: "0123456789abcdef" }))
+    ).toEqual({ v: 1, d: 900, w: 3, o: 100, t: "0123456789abcdef" });
+    // Not a chapter page cursor, and nothing edited.
+    for (const value of [
+      "not-a-cursor",
+      base64("[1,2]"),
+      base64("null"),
+      cursorFor({ d: 900, o: 1, c: 0 }),
+      base64('{"v":2,"d":900,"w":1}'),
+      base64('{"v":1,"d":900,"w":-1}'),
+      base64('{"v":1,"d":900,"w":1.5}'),
+      base64('{"v":1,"d":900}'),
+      base64('{"v":1,"d":900,"w":1,"o":-1}'),
+      base64('{"v":1,"d":900,"w":1,"o":1.5}'),
+      // A findings page goes together with the list it was cut from.
+      base64('{"v":1,"d":900,"w":1,"o":100}'),
+      base64('{"v":1,"d":900,"w":1,"t":"0123456789abcdef"}'),
+      base64('{"v":1,"d":900,"w":1,"o":100,"t":"not-a-tag"}'),
+      base64('{"v":1,"d":900,"w":1,"o":0,"t":"0123456789abcdef"}'),
+      base64('{"v":1,"d":900,"w":1,"extra":true}'),
+    ]) {
+      expect(decodeContinuityScanCursor(value), value).toBeNull();
     }
   });
 
@@ -359,12 +394,15 @@ describe("tool argument schemas", () => {
     }
   });
 
-  it("continuity.scan takes exactly one of novelId or packId", () => {
+  it("continuity.scan takes exactly one of novelId or packId, and a cursor only for a pack", () => {
     expect(ContinuityScanArgsSchema.safeParse({ workspaceId: 1, novelId: 2 }).success).toBe(true);
     expect(ContinuityScanArgsSchema.safeParse({ workspaceId: 1, packId: 2 }).success).toBe(true);
     expect(ContinuityScanArgsSchema.safeParse({ workspaceId: 1 }).success).toBe(false);
     expect(ContinuityScanArgsSchema.safeParse({ workspaceId: 1, novelId: 2, packId: 3 }).success).toBe(false);
     expect(ContinuityScanArgsSchema.safeParse({ workspaceId: 1, packId: 2, actorUserId: 9 }).success).toBe(false);
+    expect(ContinuityScanArgsSchema.safeParse({ workspaceId: 1, packId: 2, cursor: "abc" }).success).toBe(true);
+    expect(ContinuityScanArgsSchema.safeParse({ workspaceId: 1, novelId: 2, cursor: "abc" }).success).toBe(false);
+    expect(ContinuityScanArgsSchema.safeParse({ workspaceId: 1, packId: 2, cursor: "" }).success).toBe(false);
   });
 
   it("novel_memory.set is a delta: at least one key, unique upsert keys, bounded", () => {
@@ -545,7 +583,7 @@ describe("001E advertised tools/list schema", () => {
     const propertiesOf = (name: (typeof INTELLIGENCE_TOOLS)[number]) =>
       Object.keys(intelligenceJsonSchema(INTELLIGENCE_TOOL_SCHEMAS[name]).properties as Record<string, unknown>).sort();
     expect(propertiesOf("chapter.read")).toEqual(["chapterId", "cursor", "limit", "maxChars", "workspaceId"]);
-    expect(propertiesOf("continuity.scan")).toEqual(["novelId", "packId", "workspaceId"]);
+    expect(propertiesOf("continuity.scan")).toEqual(["cursor", "novelId", "packId", "workspaceId"]);
     expect(propertiesOf("story_standards.get")).toEqual(["novelId", "workspaceId"]);
     expect(propertiesOf("novel_memory.set")).toEqual(["expectedVersion", "novelId", "removeKeys", "upsert", "workspaceId"]);
     expect(propertiesOf("issue.update")).toEqual(["expectedVersion", "issueId", "note", "novelId", "status", "workspaceId"]);
@@ -589,6 +627,10 @@ describe("001E advertised tools/list schema", () => {
     const scan = intelligenceJsonSchema(ContinuityScanArgsSchema).properties as Record<string, Record<string, unknown>>;
     expect(scan.novelId.description).toContain("every pack");
     expect(scan.packId.description).toContain("one pack");
+    // The continuation of a pack too large for one call: the same cursor
+    // idiom as chapter.read, and optional like a page cursor.
+    expect(scan.cursor.description).toContain("nextCursor");
+    expect(intelligenceJsonSchema(ContinuityScanArgsSchema).required).toEqual(["workspaceId"]);
 
     const entry = intelligenceJsonSchema(StoryDataUpsertArgsSchema).properties as Record<string, Record<string, unknown>>;
     // One variant per story data kind, each closed and told apart by `kind`.

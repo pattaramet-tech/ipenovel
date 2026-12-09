@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   PLUGIN_CAPABILITIES,
   PLUGIN_PERMISSION_SCOPES,
+  PLUGIN_SCOPE_CONSENT_COPY,
   PLUGIN_V1_ENABLED_CAPABILITIES,
   authorizePluginCapability,
   parsePluginScopes,
+  pluginScopeChangesData,
 } from "./controlPlane";
 
 // The thirteen 001B-001D tools, same names as before, plus the thirteen
@@ -121,6 +123,45 @@ describe("plugin capability registry (identity + tenant slice + editorial intell
 
   it("enable allowlist covers all twenty-six and nothing else", () => {
     expect([...PLUGIN_V1_ENABLED_CAPABILITIES].sort()).toEqual(ALL_TWENTY_SIX_CAPABILITIES);
+  });
+
+  // IPE-PLUGIN-001E-R1: the consent page reads this copy and this split.
+  it("every scope has consent copy, and nothing else has", () => {
+    expect(Object.keys(PLUGIN_SCOPE_CONSENT_COPY).sort()).toEqual([...PLUGIN_PERMISSION_SCOPES].sort());
+    for (const [scope, copy] of Object.entries(PLUGIN_SCOPE_CONSENT_COPY)) {
+      expect(copy.label.length, scope).toBeGreaterThan(0);
+      expect(copy.detail.length, scope).toBeGreaterThan(0);
+    }
+  });
+
+  it("a scope changes data exactly when a MUTATION capability sits behind it - never a :read scope", () => {
+    const changing = PLUGIN_PERMISSION_SCOPES.filter(scope => pluginScopeChangesData(scope)).sort();
+    expect(changing).toEqual(["checker:run", "draft:write", "review:write", "story:write"]);
+    // Derived from the registry, capability by capability - not a typed list.
+    for (const scope of PLUGIN_PERMISSION_SCOPES) {
+      const byRegistry = Object.values(PLUGIN_CAPABILITIES).some(
+        definition => definition.requiredScope === scope && definition.effect === "MUTATION"
+      );
+      expect(pluginScopeChangesData(scope), scope).toBe(byRegistry);
+      expect(scope.endsWith(":read"), scope).toBe(!byRegistry);
+    }
+  });
+
+  it("the tools an agent uses around a draft edit say how chapter ids and draft conflicts behave", () => {
+    const read = PLUGIN_CAPABILITIES["chapter.read"].description;
+    expect(read).toContain("re-minted");
+    expect(read).toContain("NOT_FOUND");
+    expect(read).toContain("DRAFT_CONFLICT");
+    expect(read).toContain("chapter.list");
+    const edit = PLUGIN_CAPABILITIES["draft.edit"].description;
+    expect(edit).toContain("NEW draft version");
+    expect(edit).toContain("DRAFT_CONFLICT");
+    expect(edit).toContain("re-minted");
+    for (const name of ["chapter.list", "chapter.get", "draft.get", "continuity.scan"]) {
+      expect(PLUGIN_CAPABILITIES[name as keyof typeof PLUGIN_CAPABILITIES].description, name).toContain("re-mint");
+    }
+    expect(PLUGIN_CAPABILITIES["issue.log"].description).toContain("sourceTabId");
+    expect(PLUGIN_CAPABILITIES["review_checkpoint.set"].description).toContain("chapter.list");
   });
 });
 

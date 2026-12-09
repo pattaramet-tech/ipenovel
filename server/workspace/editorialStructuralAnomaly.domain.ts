@@ -291,6 +291,24 @@ function classifyTab(tab: EditorialStructuralTabInput) {
 export function evaluateEditorialStructuralAnomalies(input: {
   tabs: readonly EditorialStructuralTabInput[];
   episodeNumber?: string | null;
+  /**
+   * "full" (default): identical AND near-identical chapter text.
+   * "exact": identical text only (IPE-PLUGIN-001E-R1). The near-identical
+   * comparison is the one part of this engine whose work grows with the
+   * square of the tab count, and it runs on the event loop; a caller that
+   * cannot afford it on a big pack asks for "exact" and is responsible for
+   * telling its user that near-identical chapters were not compared.
+   */
+  duplicateContent?: "full" | "exact";
+  /**
+   * IPE-PLUGIN-001E-R1: compare near-identical text only for pairs whose
+   * earlier tab (by tabOrder) is in this set. That is how a caller splits the
+   * quadratic comparison over several calls (earlier tabs of a window against
+   * the tabs after them) until every pair was compared once; the caller is
+   * responsible for saying how far it got. Identical text is compared for
+   * every pair whatever this says.
+   */
+  nearIdenticalPivots?: ReadonlySet<string>;
 }) {
   const tabs = [...input.tabs].sort(
     (a, b) => a.tabOrder - b.tabOrder || a.sourceTabId.localeCompare(b.sourceTabId)
@@ -467,6 +485,11 @@ export function evaluateEditorialStructuralAnomalies(input: {
         );
         continue;
       }
+
+      // IPE-PLUGIN-001E-R1: "exact" stops here. Identical text is a plain
+      // string comparison; the similarity below is the quadratic part.
+      if (input.duplicateContent === "exact") continue;
+      if (input.nearIdenticalPivots && !input.nearIdenticalPivots.has(left.tab.sourceTabId)) continue;
 
       const similarity = editorialDuplicateSimilarity(left.body, right.body);
       if (similarity.dice >= 0.92 || similarity.containment >= 0.95) {

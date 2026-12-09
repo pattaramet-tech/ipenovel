@@ -4,7 +4,13 @@ import { getPluginOAuthTransientCookieOptions, readCookie } from "../../_core/co
 import { ENV, isPluginFoundationActive } from "../../_core/env";
 import { safeErrorSummary } from "../../../scripts/lib/safeErrorSummary.mjs";
 import { sdk } from "../../_core/sdk";
-import { PLUGIN_PERMISSION_SCOPES, type PluginAuditSink, type PluginPermissionScope } from "../controlPlane";
+import {
+  PLUGIN_PERMISSION_SCOPES,
+  PLUGIN_SCOPE_CONSENT_COPY,
+  pluginScopeChangesData,
+  type PluginAuditSink,
+  type PluginPermissionScope,
+} from "../controlPlane";
 import { createDbPluginAuditSink, newPluginCorrelationId } from "../audit";
 import { escapePluginHtml, sendPluginOAuthError } from "../errors";
 import {
@@ -84,8 +90,14 @@ function notFound(res: Response): void {
 
 /**
  * The consent page - deliberately tiny, dependency-free HTML. Every dynamic
- * value is either a server-generated hidden field or the escaped client
- * name; user-facing strings are fixed (Thai, matching the site).
+ * value is either a server-generated hidden field or the escaped client name;
+ * user-facing strings are fixed (Thai, matching the site).
+ *
+ * IPE-PLUGIN-001E-R1: the page says what the application may READ and, under
+ * a heading of its own, what it may CHANGE. The split is not typed here - a
+ * scope goes under "เปลี่ยนแปลงข้อมูล" exactly when a MUTATION capability sits
+ * behind it in the capability registry - and the read-only sentence is shown
+ * only while every requested scope is read-only.
  */
 export function renderPluginConsentPage(input: {
   clientName: string;
@@ -93,7 +105,22 @@ export function renderPluginConsentPage(input: {
   state: string;
   csrfToken: string;
 }): string {
-  const scopeList = input.scopes.map(s => `<li>${escapePluginHtml(s)}</li>`).join("");
+  const changes = input.scopes.filter(scope => pluginScopeChangesData(scope));
+  const reads = input.scopes.filter(scope => !pluginScopeChangesData(scope));
+  const scopeItem = (scope: PluginPermissionScope) => {
+    const copy = PLUGIN_SCOPE_CONSENT_COPY[scope];
+    return `<li><strong>${escapePluginHtml(copy.label)}</strong> <code>${escapePluginHtml(scope)}</code><br>${escapePluginHtml(copy.detail)}</li>`;
+  };
+  const readSection =
+    reads.length > 0 ? `<h2>อ่านข้อมูล</h2>\n<ul>${reads.map(scopeItem).join("")}</ul>` : "";
+  const changeSection =
+    changes.length > 0
+      ? `<h2>เปลี่ยนแปลงข้อมูล</h2>\n<ul>${changes.map(scopeItem).join("")}</ul>`
+      : "";
+  const nature =
+    changes.length > 0
+      ? `<p>แอปพลิเคชันนี้<strong>ไม่ได้มีสิทธิ์แบบอ่านอย่างเดียว</strong>: สิทธิ์ในหัวข้อ "เปลี่ยนแปลงข้อมูล" ข้างต้นทำให้แอปพลิเคชันแก้ไขข้อมูลในบัญชีของคุณได้ โดยจะแก้ไขได้เฉพาะใน Workspace ที่คุณเป็นเจ้าของหรือบรรณาธิการ และคุณสามารถเพิกถอนได้ทุกเมื่อ</p>`
+      : `<p>สิทธิ์เหล่านี้เป็นแบบอ่านอย่างเดียว และคุณสามารถเพิกถอนได้ทุกเมื่อ</p>`;
   return `<!doctype html>
 <html lang="th">
 <head>
@@ -104,8 +131,9 @@ export function renderPluginConsentPage(input: {
 <body>
 <h1>ยืนยันการเชื่อมต่อแอปพลิเคชัน</h1>
 <p>แอปพลิเคชัน <strong>${escapePluginHtml(input.clientName)}</strong> ขอสิทธิ์เข้าถึงบัญชี IpeNovel ของคุณดังนี้:</p>
-<ul>${scopeList}</ul>
-<p>สิทธิ์เหล่านี้เป็นแบบอ่านอย่างเดียว และคุณสามารถเพิกถอนได้ทุกเมื่อ</p>
+${readSection}
+${changeSection}
+${nature}
 <form method="post" action="${PLUGIN_OAUTH_CONSENT_PATH}">
 <input type="hidden" name="state" value="${escapePluginHtml(input.state)}">
 <input type="hidden" name="csrfToken" value="${escapePluginHtml(input.csrfToken)}">
