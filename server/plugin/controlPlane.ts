@@ -15,6 +15,14 @@
 // kanban transitions, Stage, Publish - remains structurally absent from this
 // registry, and the static surface tests fail if that ever changes without
 // an explicit milestone authorization.
+//
+// 001E (AI Editorial Intelligence) adds: a per-chapter content read with
+// cursor pagination (chapter.read), a read-only continuity scan
+// (continuity.scan), and the per-novel editorial knowledge - Story Standards,
+// Novel Memory, story data, the Editorial Issue Log and review Checkpoints.
+// Those six writes only ever touch the 001E tables of ONE workspace-bound
+// novel (never a draft, a checker run, a Kanban card or an episode), and the
+// manuscript mutation surface stays exactly draft.edit.
 
 export const PLUGIN_PERMISSION_SCOPES = [
   "identity:read",
@@ -26,6 +34,10 @@ export const PLUGIN_PERMISSION_SCOPES = [
   "draft:write",
   "checker:read",
   "checker:run",
+  "story:read",
+  "story:write",
+  "review:read",
+  "review:write",
 ] as const;
 
 export type PluginPermissionScope = (typeof PLUGIN_PERMISSION_SCOPES)[number];
@@ -33,7 +45,7 @@ export type PluginPermissionScope = (typeof PLUGIN_PERMISSION_SCOPES)[number];
 export type PluginCapabilityDefinition = {
   /** The OAuth scope a token must carry for this capability. */
   requiredScope: PluginPermissionScope;
-  /** READ_ONLY surfaces data; MUTATION changes editorial state (001D bounded slice only). */
+  /** READ_ONLY surfaces data; MUTATION changes editorial state (the bounded 001D slice and the 001E per-novel knowledge writes only). */
   effect: "READ_ONLY" | "MUTATION";
   description: string;
 };
@@ -110,6 +122,85 @@ export const PLUGIN_CAPABILITIES = {
     description:
       "Run the deterministic foreign checker against the latest draft of a visible pack (optionally bound to an expectedDraftId); reuses the service's idempotency key so identical drafts never duplicate semantic runs; projects Kanban to needs_fix/pending_confirm only.",
   },
+  // ---- IPE-PLUGIN-001E AI Editorial Intelligence ----
+  "chapter.read": {
+    requiredScope: "chapter:read",
+    effect: "READ_ONLY",
+    description:
+      "Read the paragraph text of ONE chapter of a visible pack's latest draft, a page at a time (cursor + nextCursor) - use instead of draft.get to review a single chapter without loading the whole pack. Returns the draft identity (draftId/version/draftSha256) and the paragraph keys/fingerprints draft.edit needs.",
+  },
+  "continuity.scan": {
+    requiredScope: "chapter:read",
+    effect: "READ_ONLY",
+    description:
+      "Scan chapter continuity without changing anything: duplicate, missing and out-of-order chapter numbers, episode packs whose ranges overlap or leave a gap, chapters with identical text, and chapters that look truncated. packId scans one pack with the text-based checkers (plus the end/start of each adjacent chapter pair). novelId scans every pack of the novel across pack boundaries without reading the text: numbering, pack ranges, chapters whose text is exactly identical, empty or unusually short chapters - chapters that merely share most of their text are only reported by a packId scan.",
+  },
+  "story_standards.get": {
+    requiredScope: "story:read",
+    effect: "READ_ONLY",
+    description:
+      "Read the Story Standards of one workspace-bound novel (language, point of view, tone, naming and formatting rules, terminology, numbered rules) and the version to pass back when updating them.",
+  },
+  "story_standards.set": {
+    requiredScope: "story:write",
+    effect: "MUTATION",
+    description:
+      "Replace the Story Standards of one workspace-bound novel under optimistic concurrency: omit expectedVersion to create them, pass the current version to replace them.",
+  },
+  "novel_memory.get": {
+    requiredScope: "story:read",
+    effect: "READ_ONLY",
+    description:
+      "Read the Novel Memory of one workspace-bound novel - the keyed notes a review agent keeps while reading (synopsis, established facts, open threads, character state) - and the version to pass back when updating it.",
+  },
+  "novel_memory.set": {
+    requiredScope: "story:write",
+    effect: "MUTATION",
+    description:
+      "Update the Novel Memory of one workspace-bound novel under optimistic concurrency: upsert entries by key and/or remove keys (only the changed keys are sent), passing the current expectedVersion (omit it for the first write). Returns the key index and the new version, not the memory.",
+  },
+  "story_data.list": {
+    requiredScope: "story:read",
+    effect: "READ_ONLY",
+    description:
+      "List the story data of one workspace-bound novel - characters, locations, power levels and timeline events - optionally filtered by kind, with each entry's version (needed to update it).",
+  },
+  "story_data.upsert": {
+    requiredScope: "story:write",
+    effect: "MUTATION",
+    description:
+      "Create or replace one story data entry (character, location, power level or timeline event) of one workspace-bound novel. Omit expectedVersion to create (fails with CONFLICT if the entryKey exists); pass the entry's current version to replace it, including retiring it with status 'retired'.",
+  },
+  "issue.list": {
+    requiredScope: "review:read",
+    effect: "READ_ONLY",
+    description:
+      "List the Editorial Issue Log of one workspace-bound novel (issues raised by review agents or editors), by default the ones still outstanding; optionally filtered by status or pack.",
+  },
+  "issue.log": {
+    requiredScope: "review:write",
+    effect: "MUTATION",
+    description:
+      "Append one editorial issue to the novel's Editorial Issue Log: category, severity, what is wrong, an optional short quote, and where it sits (packId / sourceTabId / chapterNumber). idempotencyKey makes retries safe; an optional dedupeKey stops a re-run of the same review from logging the same open problem twice.",
+  },
+  "issue.update": {
+    requiredScope: "review:write",
+    effect: "MUTATION",
+    description:
+      "Change the status (open | accepted | fixed | ignored) and/or the note of one issue under optimistic concurrency (expectedVersion).",
+  },
+  "review_checkpoint.get": {
+    requiredScope: "review:read",
+    effect: "READ_ONLY",
+    description:
+      "Read a review Checkpoint of one workspace-bound novel - where a continuous review stopped (pack, chapter, paragraph, what was already reviewed) and the working notes - to resume the review in a later session.",
+  },
+  "review_checkpoint.set": {
+    requiredScope: "review:write",
+    effect: "MUTATION",
+    description:
+      "Save a review Checkpoint of one workspace-bound novel under optimistic concurrency: the review cursor, working notes, and an optional checkpointKey for a separate review pass. Omit expectedVersion to create it.",
+  },
 } as const satisfies Record<string, PluginCapabilityDefinition>;
 
 export type PluginCapability = keyof typeof PLUGIN_CAPABILITIES;
@@ -133,6 +224,19 @@ export const PLUGIN_V1_ENABLED_CAPABILITIES = [
   "checker.get",
   "draft.edit",
   "checker.run",
+  "chapter.read",
+  "continuity.scan",
+  "story_standards.get",
+  "story_standards.set",
+  "novel_memory.get",
+  "novel_memory.set",
+  "story_data.list",
+  "story_data.upsert",
+  "issue.list",
+  "issue.log",
+  "issue.update",
+  "review_checkpoint.get",
+  "review_checkpoint.set",
 ] as const satisfies readonly PluginCapability[];
 
 /** The bounded 001D mutation allowlist - the ONLY edit commands a plugin may carry. */

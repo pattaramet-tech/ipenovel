@@ -87,6 +87,10 @@ describe("findMissingSchemaObjects - required object lists", () => {
       "authorAdjustmentLines",
       "authorAdjustmentClaims",
       "authorAdjustmentSettlementEntries",
+      "workspaceNovelStoryDocuments",
+      "workspaceNovelStoryEntries",
+      "workspaceEditorialReviewIssues",
+      "workspaceEditorialReviewCheckpoints",
     ]);
   });
 
@@ -179,6 +183,10 @@ describe("findMissingSchemaObjects - required object lists", () => {
       "dailyCheckinRewardGrants_pointsTransactionId_unique",
       "dailyCheckinRewardRules_campaign_dedupe_unique",
       "dailyCheckinCampaigns_campaignKey_unique",
+      "wnsd_novel_kind_unique",
+      "wnse_novel_kind_key_unique",
+      "weri_novel_idempotency_unique",
+      "werc_novel_key_unique",
     ]);
   });
 

@@ -263,6 +263,50 @@ export const ACCOUNT_RECOVERY_USER_DATA_CLASSIFICATION: AccountRecoveryColumnCla
     reason: "Plugin audit actor provenance is append-only historical evidence, not mutable account-owned state.",
   },
 
+  // ---- IPE-PLUGIN-001E (migration 0083): the per-novel editorial knowledge
+  // written through the plugin MCP tools (Story Standards, Novel Memory,
+  // story data, the Editorial Issue Log, review Checkpoints). Every row
+  // belongs to the Workspace novel binding exactly like an editorial draft
+  // does - the user-id columns record WHO wrote or last changed shared
+  // editorial state, so they are actor provenance, never data Account
+  // Recovery should move or treat as a block on the source account. ----
+  {
+    table: "workspaceNovelStoryDocuments",
+    column: "updatedByUserId",
+    category: "deliberately_ignored",
+    reason: "The last writer of a shared Story Standards / Novel Memory document is durable provenance; the document belongs to the Workspace novel binding rather than the actor account.",
+  },
+  {
+    table: "workspaceNovelStoryEntries",
+    column: "createdByUserId",
+    category: "deliberately_ignored",
+    reason: "The creator of a shared story data entry (character / location / power level / timeline event) is durable provenance for the Workspace novel binding, not mutable account-owned state.",
+  },
+  {
+    table: "workspaceNovelStoryEntries",
+    column: "updatedByUserId",
+    category: "deliberately_ignored",
+    reason: "The last writer of a shared story data entry is durable provenance for the Workspace novel binding, not mutable account-owned state that Account Recovery should move.",
+  },
+  {
+    table: "workspaceEditorialReviewIssues",
+    column: "createdByUserId",
+    category: "deliberately_ignored",
+    reason: "Who raised an Editorial Issue Log entry is durable provenance for shared editorial evidence on the Workspace novel binding, not data owned by the source account.",
+  },
+  {
+    table: "workspaceEditorialReviewIssues",
+    column: "updatedByUserId",
+    category: "deliberately_ignored",
+    reason: "Who last changed an Editorial Issue Log entry (status/note) is durable provenance for shared editorial evidence, not mutable account-owned state.",
+  },
+  {
+    table: "workspaceEditorialReviewCheckpoints",
+    column: "updatedByUserId",
+    category: "deliberately_ignored",
+    reason: "Who saved a review Checkpoint is durable provenance for shared review progress on the Workspace novel binding, not data Account Recovery should move.",
+  },
+
   {
     table: "workspaceEditorialWorkItems",
     column: "assigneeUserId",

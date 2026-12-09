@@ -124,20 +124,33 @@ describe("plugin read-only HTTP surface lock", () => {
     expect(names.size).toBe(6);
   });
 
-  it("keeps the capability registry at exactly the thirteen tools (identity + tenant reads + 001D editorial slice)", () => {
+  it("keeps the capability registry at exactly the twenty-six tools (identity + tenant reads + 001D slice + 001E intelligence)", () => {
     expect([...Object.keys(PLUGIN_CAPABILITIES)].sort()).toEqual(
       [
         "checker.get",
         "checker.run",
         "chapter.get",
         "chapter.list",
+        "chapter.read",
+        "continuity.scan",
         "draft.edit",
         "draft.get",
         "identity.whoami",
+        "issue.list",
+        "issue.log",
+        "issue.update",
         "novel.get",
         "novel.list",
+        "novel_memory.get",
+        "novel_memory.set",
         "pack.get",
         "pack.list",
+        "review_checkpoint.get",
+        "review_checkpoint.set",
+        "story_data.list",
+        "story_data.upsert",
+        "story_standards.get",
+        "story_standards.set",
         "workspace.get",
         "workspace.list",
       ].sort()
@@ -151,9 +164,18 @@ describe("plugin read-only HTTP surface lock", () => {
     }
   });
 
-  it("keeps the 001D mutation surface at exactly draft.edit + checker.run", () => {
+  it("keeps the mutation surface at exactly the two 001D manuscript mutations + the six 001E knowledge writes", () => {
     const mutations = Object.entries(PLUGIN_CAPABILITIES).filter(([, definition]) => definition.effect === "MUTATION");
-    expect(mutations.map(([name]) => name).sort()).toEqual(["checker.run", "draft.edit"]);
+    expect(mutations.map(([name]) => name).sort()).toEqual([
+      "checker.run",
+      "draft.edit",
+      "issue.log",
+      "issue.update",
+      "novel_memory.set",
+      "review_checkpoint.set",
+      "story_data.upsert",
+      "story_standards.set",
+    ]);
   });
 
   it("never exposes any surface beyond the bounded editorial slice", () => {

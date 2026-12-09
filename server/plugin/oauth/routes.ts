@@ -9,6 +9,7 @@ import { createDbPluginAuditSink, newPluginCorrelationId } from "../audit";
 import { escapePluginHtml, sendPluginOAuthError } from "../errors";
 import {
   defaultEditorialToolDeps,
+  defaultIntelligenceToolDeps,
   defaultLoadUserDisplay,
   defaultWorkspaceToolDeps,
   dispatchPluginMcpRequest,
@@ -294,6 +295,7 @@ export function registerPluginFoundationRoutes(app: Express) {
           loadUserDisplay: defaultLoadUserDisplay,
           workspaceTools: defaultWorkspaceToolDeps(),
           editorialTools: defaultEditorialToolDeps(),
+          intelligenceTools: defaultIntelligenceToolDeps(),
         });
         if (outcome.kind === "notification_accepted") {
           res.status(202).end();

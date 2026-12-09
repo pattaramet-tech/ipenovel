@@ -32,11 +32,13 @@ import {
   type PluginPrincipal,
 } from "../contracts";
 import {
+  findPluginChapterHeader,
   findPluginPackChapter,
   findPluginUserDisplay,
   findPluginVisibleWorkspace,
   findPluginWorkspaceNovel,
   findPluginWorkspacePack,
+  listPluginChapterParagraphRows,
   listPluginPackChapters,
   listPluginVisibleWorkspaces,
   listPluginWorkspaceNovels,
@@ -51,7 +53,45 @@ import {
   runEditorialForeignChecker,
 } from "../../workspace/editorialForeignChecker.service";
 import { applyEditorialEditorEdit } from "../../workspace/editorialEditor.service";
+// IPE-PLUGIN-001E: the story context / editorial review / continuity scan
+// services, reused the same way.
+import {
+  getStoryDocument,
+  listStoryEntries,
+  setStoryStandards,
+  updateNovelMemory,
+  upsertStoryEntry,
+} from "../../workspace/storyContext.service";
+import {
+  getReviewCheckpoint,
+  listReviewIssues,
+  logReviewIssue,
+  setReviewCheckpoint,
+  updateReviewIssue,
+} from "../../workspace/editorialReview.service";
+import { scanNovelContinuity } from "../../workspace/continuityScan.service";
 import { newPluginCorrelationId } from "../audit";
+import {
+  INTELLIGENCE_TOOL_SCHEMAS,
+  intelligenceJsonSchema,
+  type IntelligenceCapability,
+} from "./intelligence";
+import {
+  handleChapterRead,
+  handleContinuityScan,
+  handleIssueList,
+  handleIssueLog,
+  handleIssueUpdate,
+  handleNovelMemoryGet,
+  handleNovelMemorySet,
+  handleReviewCheckpointGet,
+  handleReviewCheckpointSet,
+  handleStoryDataList,
+  handleStoryDataUpsert,
+  handleStoryStandardsGet,
+  handleStoryStandardsSet,
+  type IntelligenceToolDeps,
+} from "./intelligenceHandlers";
 import {
   handleChapterGet,
   handleChapterList,
@@ -93,6 +133,8 @@ export type McpDispatchDependencies = {
   workspaceTools: WorkspaceToolDeps;
   /** Editorial read/mutation deps (001D) - tenant proof + real Workspace services. */
   editorialTools: EditorialToolDeps;
+  /** AI Editorial Intelligence deps (001E) - tenant proof + story context / review services. */
+  intelligenceTools: IntelligenceToolDeps;
 };
 
 export type McpDispatchOutcome =
@@ -147,6 +189,42 @@ export function defaultEditorialToolDeps(): EditorialToolDeps {
       }),
     runChecker: input =>
       runEditorialForeignChecker({ ...input, accessPolicy: "plugin_checker_run" }),
+  };
+}
+
+/**
+ * Default AI Editorial Intelligence deps (001E): the 001C tenant proof via the
+ * plugin store, then the REAL story context / editorial review services. As
+ * in 001D the access policy is chosen HERE (server wiring) - never by client
+ * input: every read runs as plugin_read (owner/editor/reviewer/viewer) and
+ * every write as plugin_edit (owner/editor), so the service resolves the
+ * caller's effective role from the database and enforces it a second time.
+ */
+export function defaultIntelligenceToolDeps(): IntelligenceToolDeps {
+  return {
+    findVisibleWorkspace: findPluginVisibleWorkspace,
+    findWorkspaceNovel: findPluginWorkspaceNovel,
+    findWorkspacePack: findPluginWorkspacePack,
+    findChapterHeader: findPluginChapterHeader,
+    listChapterParagraphRows: listPluginChapterParagraphRows,
+    getStoryStandards: input =>
+      getStoryDocument({ ...input, docKind: "standards", accessPolicy: "plugin_read" }),
+    setStoryStandards: input =>
+      setStoryStandards({ ...input, accessPolicy: "plugin_edit" }),
+    getNovelMemory: input =>
+      getStoryDocument({ ...input, docKind: "memory", accessPolicy: "plugin_read" }),
+    updateNovelMemory: input =>
+      updateNovelMemory({ ...input, accessPolicy: "plugin_edit" }),
+    listStoryEntries: input => listStoryEntries({ ...input, accessPolicy: "plugin_read" }),
+    upsertStoryEntry: input => upsertStoryEntry({ ...input, accessPolicy: "plugin_edit" }),
+    listReviewIssues: input => listReviewIssues({ ...input, accessPolicy: "plugin_read" }),
+    logReviewIssue: input => logReviewIssue({ ...input, accessPolicy: "plugin_edit" }),
+    updateReviewIssue: input => updateReviewIssue({ ...input, accessPolicy: "plugin_edit" }),
+    getReviewCheckpoint: input =>
+      getReviewCheckpoint({ ...input, accessPolicy: "plugin_read" }),
+    setReviewCheckpoint: input =>
+      setReviewCheckpoint({ ...input, accessPolicy: "plugin_edit" }),
+    scanContinuity: input => scanNovelContinuity({ ...input, accessPolicy: "plugin_read" }),
   };
 }
 
@@ -233,9 +311,10 @@ function draftEditCommandJsonSchema(): Record<string, unknown> {
 export function buildPluginToolsList(): Array<{
   name: string;
   description: string;
-  inputSchema: ToolJsonSchema | EditorCommandJsonSchema;
+  inputSchema: ToolJsonSchema | EditorCommandJsonSchema | Record<string, unknown>;
 }> {
-  const schemas: Record<PluginCapability, ToolJsonSchema | EditorCommandJsonSchema> = {
+  // The 001B-001D tools keep their hand-written schemas byte for byte.
+  const schemas: Partial<Record<PluginCapability, ToolJsonSchema | EditorCommandJsonSchema>> = {
     "identity.whoami": toolInputSchema({}),
     "workspace.list": toolInputSchema({}),
     "workspace.get": toolInputSchema(WORKSPACE_ID_PROPERTY),
@@ -263,10 +342,19 @@ export function buildPluginToolsList(): Array<{
     },
     "checker.run": toolInputSchema({ ...WORKSPACE_ID_PROPERTY, packId: { type: "integer", minimum: 1 }, expectedDraftId: { type: "integer", minimum: 1 } }),
   };
+  // The 001E tools advertise the JSON Schema DERIVED from their zod
+  // arguments, so what tools/list promises is exactly what dispatch accepts.
+  const intelligenceSchemas = Object.fromEntries(
+    Object.entries(INTELLIGENCE_TOOL_SCHEMAS).map(([capability, schema]) => [
+      capability,
+      intelligenceJsonSchema(schema),
+    ])
+  ) as Record<IntelligenceCapability, Record<string, unknown>>;
   return PLUGIN_V1_ENABLED_CAPABILITIES.map(capability => ({
     name: capability,
     description: PLUGIN_CAPABILITIES[capability].description,
-    inputSchema: schemas[capability],
+    inputSchema:
+      schemas[capability] ?? intelligenceSchemas[capability as IntelligenceCapability],
   }));
 }
 
@@ -386,6 +474,124 @@ function pluginToolDispatch(
         return toToolOutcome(await handleCheckerRun({ userId: principal.userId }, parsed, deps.editorialTools));
       },
     },
+    // ---- IPE-PLUGIN-001E AI Editorial Intelligence ----
+    "chapter.read": {
+      argsSchema: INTELLIGENCE_TOOL_SCHEMAS["chapter.read"],
+      run: async args => {
+        const parsed = INTELLIGENCE_TOOL_SCHEMAS["chapter.read"].parse(args);
+        return toToolOutcome(
+          await handleChapterRead({ userId: principal.userId }, parsed, deps.intelligenceTools)
+        );
+      },
+    },
+    "continuity.scan": {
+      argsSchema: INTELLIGENCE_TOOL_SCHEMAS["continuity.scan"],
+      run: async args => {
+        const parsed = INTELLIGENCE_TOOL_SCHEMAS["continuity.scan"].parse(args);
+        return toToolOutcome(
+          await handleContinuityScan({ userId: principal.userId }, parsed, deps.intelligenceTools)
+        );
+      },
+    },
+    "story_standards.get": {
+      argsSchema: INTELLIGENCE_TOOL_SCHEMAS["story_standards.get"],
+      run: async args => {
+        const parsed = INTELLIGENCE_TOOL_SCHEMAS["story_standards.get"].parse(args);
+        return toToolOutcome(
+          await handleStoryStandardsGet({ userId: principal.userId }, parsed, deps.intelligenceTools)
+        );
+      },
+    },
+    "story_standards.set": {
+      argsSchema: INTELLIGENCE_TOOL_SCHEMAS["story_standards.set"],
+      run: async args => {
+        const parsed = INTELLIGENCE_TOOL_SCHEMAS["story_standards.set"].parse(args);
+        return toToolOutcome(
+          await handleStoryStandardsSet({ userId: principal.userId }, parsed, deps.intelligenceTools)
+        );
+      },
+    },
+    "novel_memory.get": {
+      argsSchema: INTELLIGENCE_TOOL_SCHEMAS["novel_memory.get"],
+      run: async args => {
+        const parsed = INTELLIGENCE_TOOL_SCHEMAS["novel_memory.get"].parse(args);
+        return toToolOutcome(
+          await handleNovelMemoryGet({ userId: principal.userId }, parsed, deps.intelligenceTools)
+        );
+      },
+    },
+    "novel_memory.set": {
+      argsSchema: INTELLIGENCE_TOOL_SCHEMAS["novel_memory.set"],
+      run: async args => {
+        const parsed = INTELLIGENCE_TOOL_SCHEMAS["novel_memory.set"].parse(args);
+        return toToolOutcome(
+          await handleNovelMemorySet({ userId: principal.userId }, parsed, deps.intelligenceTools)
+        );
+      },
+    },
+    "story_data.list": {
+      argsSchema: INTELLIGENCE_TOOL_SCHEMAS["story_data.list"],
+      run: async args => {
+        const parsed = INTELLIGENCE_TOOL_SCHEMAS["story_data.list"].parse(args);
+        return toToolOutcome(
+          await handleStoryDataList({ userId: principal.userId }, parsed, deps.intelligenceTools)
+        );
+      },
+    },
+    "story_data.upsert": {
+      argsSchema: INTELLIGENCE_TOOL_SCHEMAS["story_data.upsert"],
+      run: async args => {
+        const parsed = INTELLIGENCE_TOOL_SCHEMAS["story_data.upsert"].parse(args);
+        return toToolOutcome(
+          await handleStoryDataUpsert({ userId: principal.userId }, parsed, deps.intelligenceTools)
+        );
+      },
+    },
+    "issue.list": {
+      argsSchema: INTELLIGENCE_TOOL_SCHEMAS["issue.list"],
+      run: async args => {
+        const parsed = INTELLIGENCE_TOOL_SCHEMAS["issue.list"].parse(args);
+        return toToolOutcome(
+          await handleIssueList({ userId: principal.userId }, parsed, deps.intelligenceTools)
+        );
+      },
+    },
+    "issue.log": {
+      argsSchema: INTELLIGENCE_TOOL_SCHEMAS["issue.log"],
+      run: async args => {
+        const parsed = INTELLIGENCE_TOOL_SCHEMAS["issue.log"].parse(args);
+        return toToolOutcome(
+          await handleIssueLog({ userId: principal.userId }, parsed, deps.intelligenceTools)
+        );
+      },
+    },
+    "issue.update": {
+      argsSchema: INTELLIGENCE_TOOL_SCHEMAS["issue.update"],
+      run: async args => {
+        const parsed = INTELLIGENCE_TOOL_SCHEMAS["issue.update"].parse(args);
+        return toToolOutcome(
+          await handleIssueUpdate({ userId: principal.userId }, parsed, deps.intelligenceTools)
+        );
+      },
+    },
+    "review_checkpoint.get": {
+      argsSchema: INTELLIGENCE_TOOL_SCHEMAS["review_checkpoint.get"],
+      run: async args => {
+        const parsed = INTELLIGENCE_TOOL_SCHEMAS["review_checkpoint.get"].parse(args);
+        return toToolOutcome(
+          await handleReviewCheckpointGet({ userId: principal.userId }, parsed, deps.intelligenceTools)
+        );
+      },
+    },
+    "review_checkpoint.set": {
+      argsSchema: INTELLIGENCE_TOOL_SCHEMAS["review_checkpoint.set"],
+      run: async args => {
+        const parsed = INTELLIGENCE_TOOL_SCHEMAS["review_checkpoint.set"].parse(args);
+        return toToolOutcome(
+          await handleReviewCheckpointSet({ userId: principal.userId }, parsed, deps.intelligenceTools)
+        );
+      },
+    },
   };
 }
 
@@ -405,6 +611,21 @@ function toToolOutcome(status: import("./handlers").EditorialToolStatus<Record<s
     case "server_error":
       return { kind: "server_error" };
   }
+}
+
+/**
+ * The 001B-001D tools keep the fixed text. The 001E tools carry nested
+ * payloads (a standards document, a discriminated story entry, an issue with
+ * an anchor), so their failures also name WHICH argument broke WHICH rule -
+ * the argument path and the schema's own message, nothing else (no stored
+ * data is read before this point, so none can leak).
+ */
+function argumentValidationMessage(capability: string, error: { issues: ReadonlyArray<{ path: PropertyKey[]; message: string }> }): string {
+  if (!(capability in INTELLIGENCE_TOOL_SCHEMAS)) return "Tool arguments failed validation.";
+  const issues = error.issues
+    .slice(0, 5)
+    .map(issue => `${issue.path.map(String).join(".") || "(root)"}: ${issue.message}`.slice(0, 200));
+  return `Tool arguments failed validation. ${issues.join(" | ")}`;
 }
 
 function parsePrincipal(input: unknown): PluginPrincipal | null {
@@ -454,7 +675,7 @@ async function executeAuthorizedTool(
 
   const parsedArgs = dispatch.argsSchema.safeParse(rawArgs ?? {});
   if (!parsedArgs.success) {
-    return { kind: "invalid_params", message: "Tool arguments failed validation." };
+    return { kind: "invalid_params", message: argumentValidationMessage(capability, parsedArgs.error) };
   }
 
   const outcome = await dispatch.run(parsedArgs.data);

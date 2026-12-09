@@ -59,7 +59,21 @@ describe("buildPluginAuthorizationServerMetadata", () => {
   it("builds absolute URLs from the configured base only", () => {
     const metadata = buildPluginAuthorizationServerMetadata("https://ipenovel.com") as Record<string, unknown>;
     expect(metadata.issuer).toBe("https://ipenovel.com");
-    expect([...(metadata.scopes_supported as string[])].sort()).toEqual(["chapter:read", "checker:read", "checker:run", "draft:read", "draft:write", "identity:read", "novel:read", "pack:read", "workspace:read"]);
+    expect([...(metadata.scopes_supported as string[])].sort()).toEqual([
+      "chapter:read",
+      "checker:read",
+      "checker:run",
+      "draft:read",
+      "draft:write",
+      "identity:read",
+      "novel:read",
+      "pack:read",
+      "review:read",
+      "review:write",
+      "story:read",
+      "story:write",
+      "workspace:read",
+    ]);
     expect(JSON.stringify(metadata)).not.toContain("undefined");
   });
 });

@@ -3918,6 +3918,248 @@ export type PluginAccessGrant = typeof pluginAccessGrants.$inferSelect;
 export type PluginRefreshGrant = typeof pluginRefreshGrants.$inferSelect;
 export type PluginAuditLog = typeof pluginAuditLogs.$inferSelect;
 
+// ---------------------------------------------------------------------------
+// IPE-PLUGIN-001E AI Editorial Intelligence (migration
+// 0083_plugin_editorial_intelligence, purely additive): the per-novel
+// editorial knowledge the plugin MCP tools read and write - Story Standards,
+// Novel Memory, story data (characters / locations / power levels /
+// timeline), the Editorial Issue Log and review Checkpoints.
+//
+// These live in the Workspace domain rather than the plugin OAuth namespace
+// above because the data belongs to the workspace novel binding and is meant
+// to be reused by the Editorial Workspace through the same workspace services
+// (server/workspace/storyContext.service.ts / editorialReview.service.ts) -
+// the plugin is only the first caller. Every row hangs off workspaceNovels.id
+// (the binding of ONE novel into ONE workspace), so tenant isolation rides on
+// the binding and the rows are removed with it. The user-id columns are actor
+// provenance only (classified in the account lifecycle inventories).
+// ---------------------------------------------------------------------------
+
+/** Story Standards or Novel Memory - exactly one row per (novel binding, kind). */
+export const workspaceNovelStoryDocuments = mysqlTable(
+  "workspaceNovelStoryDocuments",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    workspaceNovelId: int("workspaceNovelId").notNull(),
+    docKind: mysqlEnum("docKind", ["standards", "memory"]).notNull(),
+    // Canonical JSON document - validated by the workspace service before it
+    // is ever stored (see server/workspace/storyContext.domain.ts).
+    contentJson: mediumtext("contentJson").notNull(),
+    // Optimistic-concurrency version - callers echo it back as expectedVersion.
+    version: int("version").default(1).notNull(),
+    updatedByUserId: int("updatedByUserId").notNull(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  table => ({
+    novelKindUnique: uniqueIndex("wnsd_novel_kind_unique").on(
+      table.workspaceNovelId,
+      table.docKind
+    ),
+    novelFk: foreignKey({
+      name: "wnsd_novel_fk",
+      columns: [table.workspaceNovelId],
+      foreignColumns: [workspaceNovels.id],
+    }).onDelete("cascade"),
+    updatedByFk: foreignKey({
+      name: "wnsd_updated_by_fk",
+      columns: [table.updatedByUserId],
+      foreignColumns: [users.id],
+    }),
+  })
+);
+
+/**
+ * Story data entries - characters, locations, power levels and timeline
+ * events. One row per (novel binding, kind, entryKey); `attributesJson` is a
+ * kind-specific JSON object validated by the workspace service.
+ */
+export const workspaceNovelStoryEntries = mysqlTable(
+  "workspaceNovelStoryEntries",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    workspaceNovelId: int("workspaceNovelId").notNull(),
+    entryKind: mysqlEnum("entryKind", [
+      "character",
+      "location",
+      "power_level",
+      "timeline_event",
+    ]).notNull(),
+    // Stable client-supplied identity within (novel binding, kind).
+    entryKey: varchar("entryKey", { length: 100 }).notNull(),
+    name: varchar("name", { length: 255 }).notNull(),
+    summary: text("summary"),
+    attributesJson: mediumtext("attributesJson").notNull(),
+    // Power-level rank (ascending) or chronological order of a timeline event.
+    sortOrder: int("sortOrder"),
+    // "retired" is a soft delete - entries are never hard-deleted by the tools.
+    status: mysqlEnum("status", ["active", "retired"]).default("active").notNull(),
+    sourceChapterNumber: varchar("sourceChapterNumber", { length: 100 }),
+    version: int("version").default(1).notNull(),
+    createdByUserId: int("createdByUserId").notNull(),
+    updatedByUserId: int("updatedByUserId").notNull(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  table => ({
+    novelKindKeyUnique: uniqueIndex("wnse_novel_kind_key_unique").on(
+      table.workspaceNovelId,
+      table.entryKind,
+      table.entryKey
+    ),
+    listIdx: index("wnse_list_idx").on(
+      table.workspaceNovelId,
+      table.entryKind,
+      table.status,
+      table.sortOrder
+    ),
+    novelFk: foreignKey({
+      name: "wnse_novel_fk",
+      columns: [table.workspaceNovelId],
+      foreignColumns: [workspaceNovels.id],
+    }).onDelete("cascade"),
+    createdByFk: foreignKey({
+      name: "wnse_created_by_fk",
+      columns: [table.createdByUserId],
+      foreignColumns: [users.id],
+    }),
+    updatedByFk: foreignKey({
+      name: "wnse_updated_by_fk",
+      columns: [table.updatedByUserId],
+      foreignColumns: [users.id],
+    }),
+  })
+);
+
+/**
+ * Editorial Issue Log - free-form editorial issues raised by an AI review
+ * agent (or an editor) against a workspace novel. Anchors are the STABLE
+ * editorial identities (work item + sourceTabId + chapterNumber, see
+ * server/workspace/editorialIdentityContract.domain.ts): draft tab ids and
+ * paragraph keys are re-minted on every draft version, so they are kept only
+ * as point-in-time evidence next to a bounded quote.
+ *
+ * Idempotency mirrors workspaceEditorialDraftEditEvents: (novel binding,
+ * idempotencyKey) is unique and the payload hash decides replay vs conflict.
+ * `dedupeKey` is the optional domain-level identity of a problem so a re-run
+ * of the same review never spams the same open issue.
+ */
+export const workspaceEditorialReviewIssues = mysqlTable(
+  "workspaceEditorialReviewIssues",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    workspaceNovelId: int("workspaceNovelId").notNull(),
+    // Null for novel-level issues, and set back to null if the pack is removed.
+    workItemId: int("workItemId"),
+    sourceTabId: varchar("sourceTabId", { length: 255 }),
+    chapterNumber: varchar("chapterNumber", { length: 100 }),
+    paragraphKey: varchar("paragraphKey", { length: 64 }),
+    paragraphFingerprint: varchar("paragraphFingerprint", { length: 64 }),
+    // Bounded quote of the offending text, captured when the issue was logged.
+    evidence: varchar("evidence", { length: 1000 }),
+    // Evolvable taxonomy, validated by the workspace service (zod enum).
+    category: varchar("category", { length: 40 }).notNull(),
+    severity: mysqlEnum("severity", ["info", "warning", "error"]).notNull(),
+    title: varchar("title", { length: 255 }).notNull(),
+    detail: text("detail").notNull(),
+    // ruleId of a Story Standards rule - same width as every other story key.
+    standardRuleId: varchar("standardRuleId", { length: 100 }),
+    checkerFindingKey: varchar("checkerFindingKey", { length: 64 }),
+    // Same vocabulary as workspaceEditorialCheckerFindingStates.disposition.
+    status: mysqlEnum("status", ["open", "accepted", "fixed", "ignored"]).default("open").notNull(),
+    statusNote: text("statusNote"),
+    dedupeKey: varchar("dedupeKey", { length: 100 }),
+    idempotencyKey: varchar("idempotencyKey", { length: 255 }).notNull(),
+    payloadSha256: varchar("payloadSha256", { length: 64 }).notNull(),
+    version: int("version").default(1).notNull(),
+    createdByUserId: int("createdByUserId").notNull(),
+    updatedByUserId: int("updatedByUserId").notNull(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  table => ({
+    novelIdempotencyUnique: uniqueIndex("weri_novel_idempotency_unique").on(
+      table.workspaceNovelId,
+      table.idempotencyKey
+    ),
+    dedupeIdx: index("weri_dedupe_idx").on(
+      table.workspaceNovelId,
+      table.dedupeKey,
+      table.status
+    ),
+    listIdx: index("weri_list_idx").on(
+      table.workspaceNovelId,
+      table.status,
+      table.id
+    ),
+    packIdx: index("weri_pack_idx").on(table.workItemId, table.status),
+    novelFk: foreignKey({
+      name: "weri_novel_fk",
+      columns: [table.workspaceNovelId],
+      foreignColumns: [workspaceNovels.id],
+    }).onDelete("cascade"),
+    workItemFk: foreignKey({
+      name: "weri_work_item_fk",
+      columns: [table.workItemId],
+      foreignColumns: [workspaceEditorialWorkItems.id],
+    }).onDelete("set null"),
+    createdByFk: foreignKey({
+      name: "weri_created_by_fk",
+      columns: [table.createdByUserId],
+      foreignColumns: [users.id],
+    }),
+    updatedByFk: foreignKey({
+      name: "weri_updated_by_fk",
+      columns: [table.updatedByUserId],
+      foreignColumns: [users.id],
+    }),
+  })
+);
+
+/**
+ * Review Checkpoint - where a continuous review of one novel stopped and the
+ * working notes needed to resume it. One row per (novel binding, key) so
+ * parallel review passes can keep separate checkpoints; `version` is the
+ * optimistic-concurrency guard.
+ */
+export const workspaceEditorialReviewCheckpoints = mysqlTable(
+  "workspaceEditorialReviewCheckpoints",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    workspaceNovelId: int("workspaceNovelId").notNull(),
+    checkpointKey: varchar("checkpointKey", { length: 100 }).notNull(),
+    // Review position (pack/chapter/paragraph cursor) - validated JSON.
+    cursorJson: mediumtext("cursorJson").notNull(),
+    notes: mediumtext("notes"),
+    version: int("version").default(1).notNull(),
+    updatedByUserId: int("updatedByUserId").notNull(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  table => ({
+    novelKeyUnique: uniqueIndex("werc_novel_key_unique").on(
+      table.workspaceNovelId,
+      table.checkpointKey
+    ),
+    novelFk: foreignKey({
+      name: "werc_novel_fk",
+      columns: [table.workspaceNovelId],
+      foreignColumns: [workspaceNovels.id],
+    }).onDelete("cascade"),
+    updatedByFk: foreignKey({
+      name: "werc_updated_by_fk",
+      columns: [table.updatedByUserId],
+      foreignColumns: [users.id],
+    }),
+  })
+);
+
+export type WorkspaceNovelStoryDocument = typeof workspaceNovelStoryDocuments.$inferSelect;
+export type WorkspaceNovelStoryEntry = typeof workspaceNovelStoryEntries.$inferSelect;
+export type WorkspaceEditorialReviewIssue = typeof workspaceEditorialReviewIssues.$inferSelect;
+export type WorkspaceEditorialReviewCheckpoint =
+  typeof workspaceEditorialReviewCheckpoints.$inferSelect;
+
 
 // IPE-NOTIFICATIONS (PAT-15–30): isolated notification tables, defined in
 // server/notifications/tables.ts and re-exported here (together with the
