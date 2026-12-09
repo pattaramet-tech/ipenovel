@@ -357,7 +357,7 @@ describe("plugin OAuth 2.1 + PKCE flow (happy path)", () => {
     expect(result!.clientId).toBe(client.clientId);
     expect(["user", "admin"]).toContain(result!.role);
 
-    // The tools/list surface exposes exactly the 13 tools (11 READ_ONLY + 2 bounded mutations).
+    // The tools/list surface exposes exactly the 26 tools (001B-001D's 13 + 001E's 13).
     const listing = await callMcp(grant.accessToken, { jsonrpc: "2.0", id: 2, method: "tools/list" });
     expect(listing.status).toBe(200);
     const tools = (listing.body!.result as Record<string, unknown>).tools as Array<Record<string, unknown>>;
@@ -377,13 +377,26 @@ describe("plugin OAuth 2.1 + PKCE flow (happy path)", () => {
         "checker.run",
         "chapter.get",
         "chapter.list",
+        "chapter.read",
+        "continuity.scan",
         "draft.edit",
         "draft.get",
         "identity.whoami",
+        "issue.list",
+        "issue.log",
+        "issue.update",
         "novel.get",
         "novel.list",
+        "novel_memory.get",
+        "novel_memory.set",
         "pack.get",
         "pack.list",
+        "review_checkpoint.get",
+        "review_checkpoint.set",
+        "story_data.list",
+        "story_data.upsert",
+        "story_standards.get",
+        "story_standards.set",
         "workspace.get",
         "workspace.list",
       ].sort()

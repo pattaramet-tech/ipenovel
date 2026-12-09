@@ -131,6 +131,14 @@ export const REQUIRED_TABLES = [
   "authorAdjustmentLines",
   "authorAdjustmentClaims",
   "authorAdjustmentSettlementEntries",
+  // IPE-PLUGIN-001E (migration 0083): the AI Editorial Intelligence tables.
+  // Listed so a migration that was silently skipped (the journal is
+  // order-sensitive by `when`) or half-applied fails the deploy here instead
+  // of surfacing as errors inside the plugin tools.
+  "workspaceNovelStoryDocuments",
+  "workspaceNovelStoryEntries",
+  "workspaceEditorialReviewIssues",
+  "workspaceEditorialReviewCheckpoints",
 ];
 export const REQUIRED_COLUMNS = [
   ...["id","actorAdminId","kind","policy","requestDigest","planDigest","evidenceSha256","reason","periodStart","recognizedAt","createdAt"].map(column => ({table:"authorAdjustmentEvents",column})),
@@ -229,6 +237,13 @@ export const REQUIRED_INDEXES = [
   { table: "dailyCheckinRewardGrants", index: "dailyCheckinRewardGrants_pointsTransactionId_unique" },
   { table: "dailyCheckinRewardRules", index: "dailyCheckinRewardRules_campaign_dedupe_unique" },
   { table: "dailyCheckinCampaigns", index: "dailyCheckinCampaigns_campaignKey_unique" },
+  // IPE-PLUGIN-001E: the one-row-per-(novel binding, key) guards. The issue
+  // idempotency uniqueness in particular is what makes a retried issue.log
+  // structurally unable to insert twice.
+  { table: "workspaceNovelStoryDocuments", index: "wnsd_novel_kind_unique" },
+  { table: "workspaceNovelStoryEntries", index: "wnse_novel_kind_key_unique" },
+  { table: "workspaceEditorialReviewIssues", index: "weri_novel_idempotency_unique" },
+  { table: "workspaceEditorialReviewCheckpoints", index: "werc_novel_key_unique" },
 ];
 
 /**

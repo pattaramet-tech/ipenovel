@@ -1,4 +1,4 @@
-import { and, eq, gt, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNull, lt, or, sql } from "drizzle-orm";
 import {
   novels,
   pluginAccessGrants,
@@ -9,6 +9,7 @@ import {
   pluginOAuthConsentAttempts,
   pluginRefreshGrants,
   users,
+  workspaceEditorialDraftParagraphs,
   workspaceEditorialDraftTabs,
   workspaceEditorialDrafts,
   workspaceEditorialWorkItems,
@@ -893,15 +894,15 @@ const pluginChapterSelection = {
 };
 
 /**
- * Chapter tabs of the LATEST draft version of one visible pack. The pack's
- * own tenancy predicate is joined INSIDE these queries, so a stale/foreign
- * packId or chapterId matches no rows at all. (The latest-version and pack
- * predicates are applied by each caller's WHERE - drizzle allows only one
- * where() per builder.)
+ * The tenant-proofed join chain from draft tabs down to the visible workspace
+ * (tab -> draft -> work item -> active binding -> active card -> editorial
+ * board -> workspace the bound user owns or is an active member of). Applied
+ * to any select whose FROM is workspaceEditorialDraftTabs (or a table joined
+ * onto it), so the chapter metadata reads and the IPE-PLUGIN-001E chapter
+ * content read share ONE definition of "chapter of a visible pack".
  */
-function pluginChapterQuery(db: PluginDb, userId: number) {
-  return db    .select(pluginChapterSelection)
-    .from(workspaceEditorialDraftTabs)
+function joinLatestDraftChapters(query: any, userId: number) {
+  return query
     .innerJoin(
       workspaceEditorialDrafts,
       eq(workspaceEditorialDrafts.id, workspaceEditorialDraftTabs.draftId)
@@ -933,6 +934,20 @@ function pluginChapterQuery(db: PluginDb, userId: number) {
         pluginWorkspaceVisibleCondition(userId)
       )
     );
+}
+
+/**
+ * Chapter tabs of the LATEST draft version of one visible pack. The pack's
+ * own tenancy predicate is joined INSIDE these queries, so a stale/foreign
+ * packId or chapterId matches no rows at all. (The latest-version and pack
+ * predicates are applied by each caller's WHERE - drizzle allows only one
+ * where() per builder.)
+ */
+function pluginChapterQuery(db: PluginDb, userId: number) {
+  return joinLatestDraftChapters(
+    db.select(pluginChapterSelection).from(workspaceEditorialDraftTabs),
+    userId
+  );
 }
 
 export async function listPluginPackChapters(
@@ -978,4 +993,147 @@ export async function findPluginPackChapter(
     )
     .limit(1);
   return rows[0] ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// IPE-PLUGIN-001E chapter content read. Same join chain and the same tenant
+// predicate as the 001C chapter reads above, carried INSIDE each WHERE, so a
+// foreign / paused / unlinked chapter matches no row at any page.
+// ---------------------------------------------------------------------------
+
+function latestDraftVersionOfTab() {
+  return sql`(
+    select max(latestVersions.version) from ${workspaceEditorialDrafts} latestVersions
+    where latestVersions.workItemId = ${workspaceEditorialDrafts.workItemId}
+  )`;
+}
+
+/** Identity + shape of one chapter of a visible pack's latest draft (no text). */
+export type PluginChapterHeaderRow = {
+  chapterId: number;
+  packId: number;
+  draftId: number;
+  version: number;
+  draftSha256: string;
+  sourceTabId: string;
+  tabOrder: number;
+  title: string;
+  chapterNumber: string | null;
+  chapterTitle: string | null;
+  structuralSha256: string;
+  paragraphCount: number;
+  /** MySQL CHAR_LENGTH total - a size hint, not a JS string length. */
+  characterCount: number;
+};
+
+export async function findPluginChapterHeader(
+  workspaceId: number,
+  chapterId: number,
+  userId: number
+): Promise<PluginChapterHeaderRow | null> {
+  const db = await requirePluginDb();
+  const rows = await joinLatestDraftChapters(
+    db
+      .select({
+        chapterId: workspaceEditorialDraftTabs.id,
+        packId: workspaceEditorialDrafts.workItemId,
+        draftId: workspaceEditorialDrafts.id,
+        version: workspaceEditorialDrafts.version,
+        draftSha256: workspaceEditorialDrafts.draftSha256,
+        sourceTabId: workspaceEditorialDraftTabs.sourceTabId,
+        tabOrder: workspaceEditorialDraftTabs.tabOrder,
+        title: workspaceEditorialDraftTabs.title,
+        chapterNumber: workspaceEditorialDraftTabs.chapterNumber,
+        chapterTitle: workspaceEditorialDraftTabs.chapterTitle,
+        structuralSha256: workspaceEditorialDraftTabs.structuralSha256,
+        paragraphCount: sql<string>`(
+          select count(*) from ${workspaceEditorialDraftParagraphs} counted
+          where counted.draftTabId = ${workspaceEditorialDraftTabs.id}
+        )`,
+        characterCount: sql<string>`(
+          select coalesce(sum(char_length(counted.text)), 0)
+          from ${workspaceEditorialDraftParagraphs} counted
+          where counted.draftTabId = ${workspaceEditorialDraftTabs.id}
+        )`,
+      })
+      .from(workspaceEditorialDraftTabs),
+    userId
+  )
+    .where(
+      and(
+        eq(workspaceWorkspaces.id, workspaceId),
+        eq(workspaceEditorialDraftTabs.id, chapterId),
+        pluginPackCondition(),
+        eq(workspaceEditorialDrafts.version, latestDraftVersionOfTab())
+      )
+    )
+    .limit(1);
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    ...row,
+    chapterId: Number(row.chapterId),
+    packId: Number(row.packId),
+    draftId: Number(row.draftId),
+    version: Number(row.version),
+    tabOrder: Number(row.tabOrder),
+    paragraphCount: Number(row.paragraphCount),
+    characterCount: Number(row.characterCount),
+  };
+}
+
+export type PluginChapterParagraphRow = {
+  paragraphKey: string;
+  paragraphFingerprint: string;
+  paragraphOrder: number;
+  text: string;
+};
+
+/**
+ * One keyset page of a chapter's paragraphs, pinned to `draftId` - the draft
+ * the caller proved current a moment earlier. If the pack was edited in
+ * between, that draft is no longer the latest version and this returns no
+ * rows (the caller turns that into DRAFT_CONFLICT instead of mixing versions).
+ */
+export async function listPluginChapterParagraphRows(input: {
+  workspaceId: number;
+  chapterId: number;
+  userId: number;
+  draftId: number;
+  afterParagraphOrder: number;
+  limit: number;
+}): Promise<PluginChapterParagraphRow[]> {
+  const db = await requirePluginDb();
+  const rows = await joinLatestDraftChapters(
+    db
+      .select({
+        paragraphKey: workspaceEditorialDraftParagraphs.paragraphKey,
+        paragraphFingerprint: workspaceEditorialDraftParagraphs.paragraphFingerprint,
+        paragraphOrder: workspaceEditorialDraftParagraphs.paragraphOrder,
+        text: workspaceEditorialDraftParagraphs.text,
+      })
+      .from(workspaceEditorialDraftParagraphs)
+      // The tenant chain starts at the chapter tab, not at the paragraph.
+      .innerJoin(
+        workspaceEditorialDraftTabs,
+        eq(workspaceEditorialDraftTabs.id, workspaceEditorialDraftParagraphs.draftTabId)
+      ),
+    input.userId
+  )
+    .where(
+      and(
+        eq(workspaceWorkspaces.id, input.workspaceId),
+        eq(workspaceEditorialDraftTabs.id, input.chapterId),
+        pluginPackCondition(),
+        eq(workspaceEditorialDrafts.version, latestDraftVersionOfTab()),
+        eq(workspaceEditorialDrafts.id, input.draftId),
+        gt(workspaceEditorialDraftParagraphs.paragraphOrder, input.afterParagraphOrder)
+      )
+    )
+    .orderBy(asc(workspaceEditorialDraftParagraphs.paragraphOrder))
+    .limit(input.limit);
+  return rows.map((row: { paragraphOrder: number | string }) => ({
+    ...row,
+    paragraphOrder: Number(row.paragraphOrder),
+  }));
 }

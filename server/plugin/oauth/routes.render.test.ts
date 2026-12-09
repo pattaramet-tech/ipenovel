@@ -1,4 +1,10 @@
 import { describe, expect, it } from "vitest";
+import {
+  PLUGIN_PERMISSION_SCOPES,
+  PLUGIN_SCOPE_CONSENT_COPY,
+  pluginScopeChangesData,
+  type PluginPermissionScope,
+} from "../controlPlane";
 import { escapePluginHtml, toPluginOAuthErrorResponse, pluginOAuthError } from "../errors";
 import { buildPluginAuthorizationServerMetadata, renderPluginConsentPage } from "./routes";
 
@@ -15,7 +21,7 @@ describe("renderPluginConsentPage", () => {
     expect(html).toContain('name="state" value="0123456789abcdefghijklmnop"');
     expect(html).toContain('name="csrfToken" value="csrf-token-value"');
     expect(html).toContain("ChatGPT Connector");
-    expect(html).toContain("identity:read");
+    expect(html).toContain('<code>identity:read</code>');
     expect(html).toContain('action="/api/plugin/oauth/authorize/consent"');
   });
 
@@ -27,6 +33,70 @@ describe("renderPluginConsentPage", () => {
     expect(html).not.toContain("<script>");
     expect(html).toContain("&lt;script&gt;");
     expect(html).toContain("&quot;xss&quot;");
+  });
+});
+
+// IPE-PLUGIN-001E-R1: the consent page must say what the application may read
+// and what it may change, following the capability registry.
+describe("renderPluginConsentPage - read vs change permissions", () => {
+  const base = {
+    clientName: "ChatGPT Connector",
+    state: "0123456789abcdefghijklmnop",
+    csrfToken: "csrf-token-value",
+  };
+  const READ_ONLY_CLAIM = "สิทธิ์เหล่านี้เป็นแบบอ่านอย่างเดียว";
+  const CHANGE_NOTICE = "ไม่ได้มีสิทธิ์แบบอ่านอย่างเดียว";
+
+  const page = (scopes: readonly PluginPermissionScope[]) => renderPluginConsentPage({ ...base, scopes });
+
+  it("a read-only request is presented as read-only, with what each scope reads", () => {
+    const html = page(["identity:read", "chapter:read", "story:read"]);
+    expect(html).toContain("<h2>อ่านข้อมูล</h2>");
+    expect(html).not.toContain("<h2>เปลี่ยนแปลงข้อมูล</h2>");
+    expect(html).toContain(READ_ONLY_CLAIM);
+    expect(html).not.toContain(CHANGE_NOTICE);
+    for (const scope of ["identity:read", "chapter:read", "story:read"] as const) {
+      expect(html).toContain(`<code>${scope}</code>`);
+      expect(html).toContain(PLUGIN_SCOPE_CONSENT_COPY[scope].label);
+      expect(html).toContain(PLUGIN_SCOPE_CONSENT_COPY[scope].detail);
+    }
+  });
+
+  it("a request with a write scope says so under its own heading and never calls itself read-only", () => {
+    const html = page(["identity:read", "draft:write", "story:write", "review:write", "checker:run"]);
+    expect(html).toContain("<h2>อ่านข้อมูล</h2>");
+    expect(html).toContain("<h2>เปลี่ยนแปลงข้อมูล</h2>");
+    expect(html).toContain(CHANGE_NOTICE);
+    expect(html).not.toContain(READ_ONLY_CLAIM);
+    // Every write scope sits in the change section; the read scope stays out of it.
+    const changeSection = html.slice(html.indexOf("<h2>เปลี่ยนแปลงข้อมูล</h2>"));
+    for (const scope of ["draft:write", "story:write", "review:write", "checker:run"] as const) {
+      expect(changeSection).toContain(`<code>${scope}</code>`);
+      expect(changeSection).toContain(PLUGIN_SCOPE_CONSENT_COPY[scope].label);
+    }
+    expect(changeSection).not.toContain("<code>identity:read</code>");
+  });
+
+  it("a write-only request still gets the change notice and no read-only claim", () => {
+    const html = page(["review:write"]);
+    expect(html).not.toContain("<h2>อ่านข้อมูล</h2>");
+    expect(html).toContain("<h2>เปลี่ยนแปลงข้อมูล</h2>");
+    expect(html).toContain(CHANGE_NOTICE);
+    expect(html).not.toContain(READ_ONLY_CLAIM);
+  });
+
+  it("the read/change split follows the capability registry scope by scope", () => {
+    for (const scope of PLUGIN_PERMISSION_SCOPES) {
+      const html = page([scope]);
+      expect(html, scope).toContain(`<code>${scope}</code>`);
+      if (pluginScopeChangesData(scope)) {
+        expect(html, scope).toContain(CHANGE_NOTICE);
+        expect(html, scope).not.toContain(READ_ONLY_CLAIM);
+      } else {
+        expect(html, scope).toContain(READ_ONLY_CLAIM);
+        expect(html, scope).not.toContain(CHANGE_NOTICE);
+      }
+    }
   });
 });
 
@@ -59,7 +129,21 @@ describe("buildPluginAuthorizationServerMetadata", () => {
   it("builds absolute URLs from the configured base only", () => {
     const metadata = buildPluginAuthorizationServerMetadata("https://ipenovel.com") as Record<string, unknown>;
     expect(metadata.issuer).toBe("https://ipenovel.com");
-    expect([...(metadata.scopes_supported as string[])].sort()).toEqual(["chapter:read", "checker:read", "checker:run", "draft:read", "draft:write", "identity:read", "novel:read", "pack:read", "workspace:read"]);
+    expect([...(metadata.scopes_supported as string[])].sort()).toEqual([
+      "chapter:read",
+      "checker:read",
+      "checker:run",
+      "draft:read",
+      "draft:write",
+      "identity:read",
+      "novel:read",
+      "pack:read",
+      "review:read",
+      "review:write",
+      "story:read",
+      "story:write",
+      "workspace:read",
+    ]);
     expect(JSON.stringify(metadata)).not.toContain("undefined");
   });
 });

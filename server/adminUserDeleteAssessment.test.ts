@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getAdminUserDeleteAssessment } from "./db";
+import { ADMIN_USER_DELETE_CHECKS, getAdminUserDeleteAssessment } from "./db";
 import {
   adminUserAuditLogs,
   orders,
@@ -7,6 +7,7 @@ import {
   accountMergeAuditLogs,
   accountMergeFinancialReconciliations,
   accountMergeDataReconciliations,
+  workspaceNovelStoryDocuments,
 } from "../drizzle/schema";
 
 /**
@@ -124,5 +125,36 @@ describe("getAdminUserDeleteAssessment", () => {
         category: "audit_or_actor",
       })
     );
+  });
+
+  it("[IPE-PLUGIN-001E] an account that wrote shared editorial knowledge (here: Novel Memory) is blocked from hard-deletion by the REAL check list", async () => {
+    const fakeDb = fakeCountDatabase(new Map([[workspaceNovelStoryDocuments, 2]]));
+    const result = await getAdminUserDeleteAssessment(2, fakeDb as any);
+
+    expect(result.canDelete).toBe(false);
+    expect(result.blockers).toContainEqual(
+      expect.objectContaining({
+        table: "workspaceNovelStoryDocuments",
+        reference: "Story Standards / Novel Memory Writers",
+        count: 2,
+        category: "audit_or_actor",
+      })
+    );
+  });
+
+  it("[IPE-PLUGIN-001E] every 001E actor column of the deletion classification is mirrored by a check (no silent gap)", () => {
+    const expected: Array<[table: string, reference: string, column: string]> = [
+      ["workspaceNovelStoryDocuments", "Story Standards / Novel Memory Writers", "updatedByUserId"],
+      ["workspaceNovelStoryEntries", "Story Data Entry Creators", "createdByUserId"],
+      ["workspaceNovelStoryEntries", "Story Data Entry Writers", "updatedByUserId"],
+      ["workspaceEditorialReviewIssues", "Editorial Issue Log Authors", "createdByUserId"],
+      ["workspaceEditorialReviewIssues", "Editorial Issue Log Writers", "updatedByUserId"],
+      ["workspaceEditorialReviewCheckpoints", "Review Checkpoint Writers", "updatedByUserId"],
+    ];
+    for (const [table, reference, column] of expected) {
+      expect(ADMIN_USER_DELETE_CHECKS, `${table}.${column}`).toContainEqual(
+        expect.objectContaining({ table, reference, category: "audit_or_actor", coversColumns: [column] })
+      );
+    }
   });
 });

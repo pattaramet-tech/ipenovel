@@ -195,6 +195,11 @@ export async function handleChapterGet(
 //   ANOMALY_CONFIRM_INVALID /
 //   SOURCE_INVALID                    -> invalid
 //   DATABASE_UNAVAILABLE / other      -> server_error (never raw DB text)
+//
+// IPE-PLUGIN-001E extends the same mapping by CODE ONLY for the story
+// context / editorial review services (their *_INVALID codes and the
+// per-novel entry / memory limits are invalid requests, their *_CONFLICT and
+// *_NOT_FOUND codes behave exactly like the 001D ones).
 // ---------------------------------------------------------------------------
 
 export type EditorialServiceError = { code?: string };
@@ -207,7 +212,21 @@ export type EditorialToolStatus<T> =
   | { status: "denied"; reason: string }
   | { status: "server_error" };
 
-function mapEditorialServiceError(error: unknown): EditorialToolStatus<never> {
+/** Request-shaped service errors: the caller asked for something the rules reject. */
+const EDITORIAL_INVALID_ERROR_CODES = new Set([
+  "EDIT_INVALID",
+  "ALLOW_WORD_INVALID",
+  "ANOMALY_CONFIRM_INVALID",
+  "SOURCE_INVALID",
+  "STORY_DOCUMENT_INVALID",
+  "STORY_MEMORY_LIMIT",
+  "STORY_ENTRY_INVALID",
+  "STORY_ENTRY_LIMIT",
+  "ISSUE_INVALID",
+  "CHECKPOINT_INVALID",
+]);
+
+export function mapEditorialServiceError(error: unknown): EditorialToolStatus<never> {
   const code = (error as EditorialServiceError | null)?.code ?? "";
   if (code.endsWith("_NOT_FOUND")) {
     return { status: "not_found" };
@@ -229,12 +248,17 @@ function mapEditorialServiceError(error: unknown): EditorialToolStatus<never> {
   ) {
     return { status: "conflict", code: code || "CONFLICT" };
   }
-  if (
-    code === "EDIT_INVALID" ||
-    code === "ALLOW_WORD_INVALID" ||
-    code === "ANOMALY_CONFIRM_INVALID" ||
-    code === "SOURCE_INVALID"
-  ) {
+  // IPE-PLUGIN-001E-R1: a continuity-scan cursor that names a window or a
+  // findings page the pack does not have. The fixed text tells the agent how
+  // to start over.
+  if (code === "WINDOW_INVALID") {
+    return {
+      status: "invalid",
+      message:
+        "The scan cursor names a window or a findings page this pack does not have. Scan the pack again without a cursor and follow coverage.nextCursor.",
+    };
+  }
+  if (EDITORIAL_INVALID_ERROR_CODES.has(code)) {
     return { status: "invalid", message: "The edit payload was rejected by the editorial service." };
   }
   return { status: "server_error" };

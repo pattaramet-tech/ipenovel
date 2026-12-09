@@ -292,7 +292,7 @@ function structuralFindings(
   };
 }
 
-function headingAndSequenceFindings(document: EditorialDraftDocument) {
+export function headingAndSequenceFindings(document: EditorialDraftDocument) {
   const findings: EditorialFullCheckerFinding[] = [];
   const ordered = document.tabs
     .slice()

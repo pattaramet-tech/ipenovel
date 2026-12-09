@@ -85,6 +85,10 @@ import {
   workspaceEditorialCheckerRuns,
   workspaceEditorialCheckerFindingStates,
   workspaceEditorialCheckerResolutionEvents,
+  workspaceNovelStoryDocuments,
+  workspaceNovelStoryEntries,
+  workspaceEditorialReviewIssues,
+  workspaceEditorialReviewCheckpoints,
   workspaceAuditEvents,
   workspaceKanbanTransitions,
   workspacePublishOwnershipTransitions,
@@ -9802,6 +9806,17 @@ export const ADMIN_USER_DELETE_CHECKS: Array<{
   { table: "workspaceEditorialCheckerRuns", reference: "Workspace Editorial Checker Run Actors", category: "audit_or_actor", from: workspaceEditorialCheckerRuns, condition: (id) => eq(workspaceEditorialCheckerRuns.createdByUserId, id) },
   { table: "workspaceEditorialCheckerFindingStates", reference: "Workspace Editorial Finding State Actors", category: "audit_or_actor", from: workspaceEditorialCheckerFindingStates, condition: (id) => eq(workspaceEditorialCheckerFindingStates.actorUserId, id) },
   { table: "workspaceEditorialCheckerResolutionEvents", reference: "Workspace Editorial Resolution Event Actors", category: "audit_or_actor", from: workspaceEditorialCheckerResolutionEvents, condition: (id) => eq(workspaceEditorialCheckerResolutionEvents.actorUserId, id) },
+  // IPE-PLUGIN-001E (migration 0083) - the per-novel editorial knowledge the
+  // plugin MCP tools write, mirrored from adminUserDeletionClassification.ts
+  // so who wrote shared Story Standards / Novel Memory / story data / issues /
+  // checkpoints stays attributable (their users foreign keys have no ON DELETE,
+  // so the database would refuse the hard delete anyway).
+  { table: "workspaceNovelStoryDocuments", reference: "Story Standards / Novel Memory Writers", category: "audit_or_actor", coversColumns: ["updatedByUserId"], from: workspaceNovelStoryDocuments, condition: (id) => eq(workspaceNovelStoryDocuments.updatedByUserId, id) },
+  { table: "workspaceNovelStoryEntries", reference: "Story Data Entry Creators", category: "audit_or_actor", coversColumns: ["createdByUserId"], from: workspaceNovelStoryEntries, condition: (id) => eq(workspaceNovelStoryEntries.createdByUserId, id) },
+  { table: "workspaceNovelStoryEntries", reference: "Story Data Entry Writers", category: "audit_or_actor", coversColumns: ["updatedByUserId"], from: workspaceNovelStoryEntries, condition: (id) => eq(workspaceNovelStoryEntries.updatedByUserId, id) },
+  { table: "workspaceEditorialReviewIssues", reference: "Editorial Issue Log Authors", category: "audit_or_actor", coversColumns: ["createdByUserId"], from: workspaceEditorialReviewIssues, condition: (id) => eq(workspaceEditorialReviewIssues.createdByUserId, id) },
+  { table: "workspaceEditorialReviewIssues", reference: "Editorial Issue Log Writers", category: "audit_or_actor", coversColumns: ["updatedByUserId"], from: workspaceEditorialReviewIssues, condition: (id) => eq(workspaceEditorialReviewIssues.updatedByUserId, id) },
+  { table: "workspaceEditorialReviewCheckpoints", reference: "Review Checkpoint Writers", category: "audit_or_actor", coversColumns: ["updatedByUserId"], from: workspaceEditorialReviewCheckpoints, condition: (id) => eq(workspaceEditorialReviewCheckpoints.updatedByUserId, id) },
   {
     table: "workspaceAuditEvents",
     reference: "Workspace Audit Actor References",

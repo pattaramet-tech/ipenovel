@@ -5,6 +5,7 @@ import {
   evaluateEditorialStructuralAnomalies,
   isExactAcceptedSourceNote,
   parseEditorialEpisodeRange,
+  type EditorialStructuralAnomaly,
   type EditorialStructuralTabInput,
 } from "./editorialStructuralAnomaly.domain";
 
@@ -246,6 +247,114 @@ describe("Editorial Structural Anomaly domain", () => {
           row.details.rightChapterNumber === "305"
       )
     ).toBe(true);
+  });
+
+  // IPE-PLUGIN-001E-R1: the near-identical comparison is the only quadratic
+  // part of this engine; a caller that cannot afford it on a big pack asks
+  // for "exact" and must be able to rely on getting everything else.
+  it('duplicateContent: "exact" keeps every identical-text and non-duplicate anomaly and drops only the near-identical ones', () => {
+    const shared =
+      "เดิมทีเดรคคิดว่าคุโรกาเนะ อิตารุมาเพียงเพื่อพาอัสคารีกับทาทาระ ยูอิมาเท่านั้น แต่หลังตกลงทุกอย่างเรียบร้อย อีกฝ่ายกลับยังไม่รีบจากไป ชิโนมิยะ คุโรกาเนะเห็นว่าเขามีเรื่องจะพูด จึงถามถึงข่าวก่อนหน้านี้ ".repeat(
+        8
+      );
+    const tabs: EditorialStructuralTabInput[] = [
+      tab({
+        sourceTabId: "304",
+        tabOrder: 0,
+        chapterNumber: "304",
+        paragraphs: ["บทที่ 304", shared + "อาการของชิซึกุหนักไหม", "จบตอน"],
+      }),
+      // Near-identical to 304 (different last sentence).
+      tab({
+        sourceTabId: "305",
+        tabOrder: 1,
+        chapterNumber: "305",
+        paragraphs: ["บทที่ 305", shared + "อาการของชิซึกุเป็นอย่างไร", "จบตอน"],
+      }),
+      // Identical body to 304 under another chapter number.
+      tab({
+        sourceTabId: "306",
+        tabOrder: 2,
+        chapterNumber: "306",
+        paragraphs: ["บทที่ 306", shared + "อาการของชิซึกุหนักไหม", "จบตอน"],
+      }),
+      // An end-only tab that carries no chapter number.
+      tab({ sourceTabId: "307", tabOrder: 3, paragraphs: ["จบตอน"] }),
+    ];
+    const isNear = (anomaly: { anomalyType: string }) => anomaly.anomalyType === "duplicate_content_near";
+    const full = evaluateEditorialStructuralAnomalies({ episodeNumber: "304-307", tabs });
+    const exact = evaluateEditorialStructuralAnomalies({ episodeNumber: "304-307", tabs, duplicateContent: "exact" });
+
+    expect(full.anomalies.filter(isNear).length).toBeGreaterThan(0);
+    expect(exact.anomalies.filter(isNear)).toEqual([]);
+    // Everything else is the same, anomaly for anomaly.
+    expect(exact.anomalies).toEqual(full.anomalies.filter(anomaly => !isNear(anomaly)));
+    expect(
+      exact.anomalies.some(
+        anomaly =>
+          anomaly.anomalyType === "duplicate_content_exact" &&
+          anomaly.details.leftChapterNumber === "304" &&
+          anomaly.details.rightChapterNumber === "306"
+      )
+    ).toBe(true);
+    expect(exact.anomalies.some(anomaly => anomaly.anomalyType === "end_only_tab")).toBe(true);
+    expect(exact.summary.tabCount).toBe(full.summary.tabCount);
+    expect(exact.summary.anomalyCount).toBe(full.summary.anomalyCount - full.anomalies.filter(isNear).length);
+  });
+
+  // IPE-PLUGIN-001E-R1: how the continuity scan splits the quadratic part
+  // over several calls - a call compares some tabs (the pivots) with the tabs
+  // after them, and the pivots of all calls together are every tab.
+  it("nearIdenticalPivots compares near-identical text only for pairs that start at a pivot, and identical text for every pair", () => {
+    const shared =
+      "เดิมทีเดรคคิดว่าคุโรกาเนะ อิตารุมาเพียงเพื่อพาอัสคารีกับทาทาระ ยูอิมาเท่านั้น แต่หลังตกลงทุกอย่างเรียบร้อย อีกฝ่ายกลับยังไม่รีบจากไป ชิโนมิยะ คุโรกาเนะเห็นว่าเขามีเรื่องจะพูด จึงถามถึงข่าวก่อนหน้านี้ ".repeat(
+        8
+      );
+    const tabs: EditorialStructuralTabInput[] = [
+      tab({
+        sourceTabId: "304",
+        tabOrder: 0,
+        chapterNumber: "304",
+        paragraphs: ["บทที่ 304", shared + "อาการของชิซึกุหนักไหม", "จบตอน"],
+      }),
+      tab({
+        sourceTabId: "305",
+        tabOrder: 1,
+        chapterNumber: "305",
+        paragraphs: ["บทที่ 305", shared + "อาการของชิซึกุเป็นอย่างไร", "จบตอน"],
+      }),
+      tab({
+        sourceTabId: "306",
+        tabOrder: 2,
+        chapterNumber: "306",
+        paragraphs: ["บทที่ 306", shared + "อาการของชิซึกุหนักไหม", "จบตอน"],
+      }),
+    ];
+    const isNear = (anomaly: EditorialStructuralAnomaly) => anomaly.anomalyType === "duplicate_content_near";
+    const isExact = (anomaly: EditorialStructuralAnomaly) => anomaly.anomalyType === "duplicate_content_exact";
+    const pairOf = (anomaly: EditorialStructuralAnomaly) => [
+      anomaly.details.leftChapterNumber,
+      anomaly.details.rightChapterNumber,
+    ];
+    const byKey = (left: EditorialStructuralAnomaly, right: EditorialStructuralAnomaly) =>
+      left.anomalyKey.localeCompare(right.anomalyKey);
+    const full = evaluateEditorialStructuralAnomalies({ episodeNumber: "304-306", tabs }).anomalies;
+    const byPivots = (...pivots: string[]) =>
+      evaluateEditorialStructuralAnomalies({ episodeNumber: "304-306", tabs, nearIdenticalPivots: new Set(pivots) }).anomalies;
+
+    expect(full.filter(isNear).map(pairOf)).toEqual([
+      ["304", "305"],
+      ["305", "306"],
+    ]);
+    // Only the pairs that start at a pivot.
+    expect(byPivots("304").filter(isNear).map(pairOf)).toEqual([["304", "305"]]);
+    expect(byPivots("305").filter(isNear).map(pairOf)).toEqual([["305", "306"]]);
+    expect(byPivots("306").filter(isNear)).toEqual([]);
+    // Identical text is compared for every pair whatever the pivots.
+    expect(byPivots("305").filter(isExact)).toEqual(full.filter(isExact));
+    // Nothing else differs, and the windows together are the full comparison.
+    expect([...byPivots("304"), ...byPivots("305")].filter(isNear).sort(byKey)).toEqual(full.filter(isNear).sort(byKey));
+    expect(byPivots("306").filter(anomaly => !isNear(anomaly))).toEqual(full.filter(anomaly => !isNear(anomaly)));
   });
 
   it("detects contained duplicates like 366/367 even when one chapter has substantial extra text", () => {
