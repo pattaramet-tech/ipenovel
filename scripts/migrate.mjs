@@ -127,8 +127,16 @@ export const REQUIRED_TABLES = [
   "authorPayoutReviews",
   "authorPayoutEvents",
   "authorPayoutClaims",
+  "authorAdjustmentEvents",
+  "authorAdjustmentLines",
+  "authorAdjustmentClaims",
+  "authorAdjustmentSettlementEntries",
 ];
 export const REQUIRED_COLUMNS = [
+  ...["id","actorAdminId","kind","policy","requestDigest","planDigest","evidenceSha256","reason","periodStart","recognizedAt","createdAt"].map(column => ({table:"authorAdjustmentEvents",column})),
+  ...["id","eventId","ledgerId","cancelled","cashSatang","authorReversalSatang","websiteReversalSatang","pointReturnHundredths","pointClawbackHundredths"].map(column => ({table:"authorAdjustmentLines",column})),
+  ...["id","eventId","walletTransactionId","pointsTransactionId","kind","amount"].map(column => ({table:"authorAdjustmentClaims",column})),
+  ...["lineId","settlementId"].map(column => ({table:"authorAdjustmentSettlementEntries",column})),
   ...["id","authorUserId","actorAdminId","amountSatang","bankRevision","settlementIds","digest","createdAt"].map(column => ({table:"authorPayoutReviews",column})),
   ...["reviewId","stage","kind","actorAdminId","externalReference","paidAt","createdAt"].map(column => ({table:"authorPayoutEvents",column})),
   ...["settlementId","reviewId"].map(column => ({table:"authorPayoutClaims",column})),
@@ -173,6 +181,8 @@ export const REQUIRED_COLUMNS = [
  * instead of a runtime error for every user who taps "check in".
  */
 export const REQUIRED_NULLABLE_COLUMNS = [
+  { table: "authorAdjustmentClaims", column: "walletTransactionId" },
+  { table: "authorAdjustmentClaims", column: "pointsTransactionId" },
   { table: "dailyCheckins", column: "couponId" },
   { table: "workspaceEditorialWorkItems", column: "saleMode" },
   { table: "workspaceEditorialWorkItems", column: "price" },
@@ -184,11 +194,19 @@ export const REQUIRED_NULLABLE_COLUMNS = [
 ];
 
 export const REQUIRED_INDEXES = [
+  { table: "authorAdjustmentEvents", index: "authorAdjustmentEvents_request_unique" },
+  { table: "authorAdjustmentLines", index: "authorAdjustmentLines_event_ledger_unique" },
+  { table: "authorAdjustmentLines", index: "authorAdjustmentLines_ledger_idx" },
+  { table: "authorAdjustmentClaims", index: "authorAdjustmentClaims_wallet_unique" },
+  { table: "authorAdjustmentClaims", index: "authorAdjustmentClaims_points_unique" },
+  { table: "authorAdjustmentClaims", index: "authorAdjustmentClaims_event_idx" },
+  { table: "authorAdjustmentSettlementEntries", index: "PRIMARY" },
+  { table: "authorAdjustmentSettlementEntries", index: "authorAdjustmentSettlementEntries_settlement_idx" },
   { table: "authorPayoutReviews", index: "authorPayoutReviews_author_idx" },
   { table: "authorPayoutEvents", index: "authorPayoutEvents_reference_unique" },
-  { table: "authorPayoutClaims", index: "authorPayoutClaims_review_idx" },
+  { table: "authorPayoutClaims",index: "authorPayoutClaims_review_idx" },
   { table: "authorPayoutEvents", index: "PRIMARY" },
-  { table: "authorPayoutClaims", index: "PRIMARY" },
+  { table: "authorPayoutClaims",index: "PRIMARY" },
   { table: "authorEarningsReversals", index: "authorEarningsReversals_refund_idx" },
   { table: "authorEarningsReversals", index: "authorEarningsReversals_period_idx" },
   { table: "authorSettlements", index: "authorSettlements_author_period_unique" },

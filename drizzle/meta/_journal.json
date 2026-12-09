@@ -575,6 +575,13 @@
       "when": 1795000010000,
       "tag": "0081_author_payout_records",
       "breakpoints": true
+    },
+    {
+      "idx": 82,
+      "version": "5",
+      "when": 1795000011000,
+      "tag": "0082_author_financial_adjustments",
+      "breakpoints": true
     }
   ]
 }

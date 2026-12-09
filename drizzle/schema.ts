@@ -4210,3 +4210,62 @@ export const authorPayoutClaims=mysqlTable("authorPayoutClaims",{
   reviewFk:foreignKey({name:"authorPayoutClaims_review_fk",columns:[table.reviewId],foreignColumns:[authorPayoutReviews.id]}).onDelete("restrict"),
   reviewIdx:index("authorPayoutClaims_review_idx").on(table.reviewId),
 }));
+
+// AUTHOR-13: signed website adjustments live separately from legacy reversals.
+export const authorAdjustmentEvents=mysqlTable("authorAdjustmentEvents",{
+ id:int("id").autoincrement().primaryKey(),
+ actorAdminId:int("actorAdminId").notNull(),
+ kind:mysqlEnum("kind",["cancel","compensate"]).notNull(),
+ policy:varchar("policy",{length:32}).notNull(),
+ requestDigest:varchar("requestDigest",{length:64}).notNull(),
+ planDigest:varchar("planDigest",{length:64}).notNull(),
+ evidenceSha256:varchar("evidenceSha256",{length:64}).notNull(),
+ reason:varchar("reason",{length:500}).notNull(),
+ periodStart:varchar("periodStart",{length:10}).notNull(),
+ recognizedAt:timestamp("recognizedAt").notNull(),
+ createdAt:timestamp("createdAt").defaultNow().notNull(),
+},t=>({
+ actorFk:foreignKey({name:"authorAdjustmentEvents_actor_fk",columns:[t.actorAdminId],foreignColumns:[users.id]}).onDelete("restrict"),
+ requestUnique:uniqueIndex("authorAdjustmentEvents_request_unique").on(t.requestDigest),
+}));
+export const authorAdjustmentLines=mysqlTable("authorAdjustmentLines",{
+ id:int("id").autoincrement().primaryKey(),
+ eventId:int("eventId").notNull(),
+ ledgerId:int("ledgerId").notNull(),
+ cancelled:boolean("cancelled").notNull(),
+ cashSatang:decimal("cashSatang",{precision:14,scale:0}).notNull(),
+ authorReversalSatang:decimal("authorReversalSatang",{precision:14,scale:0}).notNull(),
+ websiteReversalSatang:decimal("websiteReversalSatang",{precision:14,scale:0}).notNull(),
+ pointReturnHundredths:decimal("pointReturnHundredths",{precision:14,scale:0}).notNull(),
+ pointClawbackHundredths:decimal("pointClawbackHundredths",{precision:14,scale:0}).notNull(),
+},t=>({
+ eventFk:foreignKey({name:"authorAdjustmentLines_event_fk",columns:[t.eventId],foreignColumns:[authorAdjustmentEvents.id]}).onDelete("restrict"),
+ ledgerFk:foreignKey({name:"authorAdjustmentLines_ledger_fk",columns:[t.ledgerId],foreignColumns:[authorEarningsLedger.id]}).onDelete("restrict"),
+ eventLedgerUnique:uniqueIndex("authorAdjustmentLines_event_ledger_unique").on(t.eventId,t.ledgerId),
+ ledgerIdx:index("authorAdjustmentLines_ledger_idx").on(t.ledgerId),
+ valid:check("authorAdjustmentLines_check",sql`${t.cashSatang}>=0 AND ${t.authorReversalSatang}>=0 AND ${t.cashSatang}=${t.authorReversalSatang}+${t.websiteReversalSatang} AND ${t.pointReturnHundredths}>=0 AND ${t.pointClawbackHundredths}>=0 AND (${t.cancelled}=1 OR (${t.cashSatang}>0 AND ${t.authorReversalSatang}=0 AND ${t.pointReturnHundredths}=0 AND ${t.pointClawbackHundredths}=0))`),
+}));
+export const authorAdjustmentClaims=mysqlTable("authorAdjustmentClaims",{
+ id:int("id").autoincrement().primaryKey(),
+ eventId:int("eventId").notNull(),
+ walletTransactionId:int("walletTransactionId"),
+ pointsTransactionId:int("pointsTransactionId"),
+ kind:mysqlEnum("kind",["wallet","points_refund","points_clawback"]).notNull(),
+ amount:decimal("amount",{precision:14,scale:0}).notNull(),
+},t=>({
+ eventFk:foreignKey({name:"authorAdjustmentClaims_event_fk",columns:[t.eventId],foreignColumns:[authorAdjustmentEvents.id]}).onDelete("restrict"),
+ walletFk:foreignKey({name:"authorAdjustmentClaims_wallet_fk",columns:[t.walletTransactionId],foreignColumns:[walletTransactions.id]}).onDelete("restrict"),
+ pointsFk:foreignKey({name:"authorAdjustmentClaims_points_fk",columns:[t.pointsTransactionId],foreignColumns:[pointsTransactions.id]}).onDelete("restrict"),
+ walletUnique:uniqueIndex("authorAdjustmentClaims_wallet_unique").on(t.walletTransactionId),
+ pointsUnique:uniqueIndex("authorAdjustmentClaims_points_unique").on(t.pointsTransactionId),
+ eventIdx:index("authorAdjustmentClaims_event_idx").on(t.eventId),
+ valid:check("authorAdjustmentClaims_check",sql`${t.amount}>0 AND ((${t.kind}='wallet' AND ${t.walletTransactionId} IS NOT NULL AND ${t.pointsTransactionId} IS NULL) OR (${t.kind}<>'wallet' AND ${t.walletTransactionId} IS NULL AND ${t.pointsTransactionId} IS NOT NULL))`),
+}));
+export const authorAdjustmentSettlementEntries=mysqlTable("authorAdjustmentSettlementEntries",{
+ lineId:int("lineId").primaryKey(),
+ settlementId:int("settlementId").notNull(),
+},t=>({
+ lineFk:foreignKey({name:"authorAdjustmentSettlementEntries_line_fk",columns:[t.lineId],foreignColumns:[authorAdjustmentLines.id]}).onDelete("restrict"),
+ settlementFk:foreignKey({name:"authorAdjustmentSettlementEntries_settlement_fk",columns:[t.settlementId],foreignColumns:[authorSettlements.id]}).onDelete("restrict"),
+ settlementIdx:index("authorAdjustmentSettlementEntries_settlement_idx").on(t.settlementId),
+}));

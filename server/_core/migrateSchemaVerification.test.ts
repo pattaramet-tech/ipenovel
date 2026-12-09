@@ -83,11 +83,19 @@ describe("findMissingSchemaObjects - required object lists", () => {
       "authorPayoutReviews",
       "authorPayoutEvents",
       "authorPayoutClaims",
+      "authorAdjustmentEvents",
+      "authorAdjustmentLines",
+      "authorAdjustmentClaims",
+      "authorAdjustmentSettlementEntries",
     ]);
   });
 
   it("requires coupons.maxDiscountAmount/scope/ownerUserId and the daily check-in point-reward columns", () => {
     expect(REQUIRED_COLUMNS).toEqual([
+      ...["id","actorAdminId","kind","policy","requestDigest","planDigest","evidenceSha256","reason","periodStart","recognizedAt","createdAt"].map(column => ({table:"authorAdjustmentEvents",column})),
+      ...["id","eventId","ledgerId","cancelled","cashSatang","authorReversalSatang","websiteReversalSatang","pointReturnHundredths","pointClawbackHundredths"].map(column => ({table:"authorAdjustmentLines",column})),
+      ...["id","eventId","walletTransactionId","pointsTransactionId","kind","amount"].map(column => ({table:"authorAdjustmentClaims",column})),
+      ...["lineId","settlementId"].map(column => ({table:"authorAdjustmentSettlementEntries",column})),
       ...["id","authorUserId","actorAdminId","amountSatang","bankRevision","settlementIds","digest","createdAt"].map(column => ({table:"authorPayoutReviews",column})),
       ...["reviewId","stage","kind","actorAdminId","externalReference","paidAt","createdAt"].map(column => ({table:"authorPayoutEvents",column})),
       ...["settlementId","reviewId"].map(column => ({table:"authorPayoutClaims",column})),
@@ -124,6 +132,8 @@ describe("findMissingSchemaObjects - required object lists", () => {
     // column is NOT NULL and every point claim would fail at INSERT time, so
     // this is verified at boot and fails the deploy closed instead.
     expect(REQUIRED_NULLABLE_COLUMNS).toEqual([
+      { table: "authorAdjustmentClaims", column: "walletTransactionId" },
+      { table: "authorAdjustmentClaims", column: "pointsTransactionId" },
       { table: "dailyCheckins", column: "couponId" },
       { table: "workspaceEditorialWorkItems", column: "saleMode" },
       { table: "workspaceEditorialWorkItems", column: "price" },
@@ -137,6 +147,14 @@ describe("findMissingSchemaObjects - required object lists", () => {
 
   it("requires coupons_ownerUserId_idx plus the dailyCheckins indexes and reward-grant idempotency guards", () => {
     expect(REQUIRED_INDEXES.map((i) => i.index)).toEqual([
+      "authorAdjustmentEvents_request_unique",
+      "authorAdjustmentLines_event_ledger_unique",
+      "authorAdjustmentLines_ledger_idx",
+      "authorAdjustmentClaims_wallet_unique",
+      "authorAdjustmentClaims_points_unique",
+      "authorAdjustmentClaims_event_idx",
+      "PRIMARY",
+      "authorAdjustmentSettlementEntries_settlement_idx",
       "authorPayoutReviews_author_idx",
       "authorPayoutEvents_reference_unique",
       "authorPayoutClaims_review_idx",

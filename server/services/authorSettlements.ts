@@ -1,10 +1,12 @@
 import {and,asc,desc,eq,inArray,isNull,lte,lt,sql} from "drizzle-orm";
 import {TRPCError} from "@trpc/server";
-import {authorEarningsLedger as ledger,authorEarningsReversals,authorSettlements,authorSettlementEntries,episodePurchases,orders,orderItems,payments,walletTransactions} from "../../drizzle/schema";
+import {authorEarningsLedger as ledger,authorEarningsReversals,authorSettlements,authorSettlementEntries,episodePurchases,orders,orderItems,payments,walletTransactions,pointsTransactions,authorPayoutClaims,authorAdjustmentLines,authorAdjustmentSettlementEntries,authorAdjustmentEvents} from "../../drizzle/schema";
 import * as db from "../db";
 import {satang} from "./financialAnalyticsDomain";
-import {earningsPeriod} from "./authorEarningsDomain";
+import {earningsPeriod,allocateEarningsOrder} from "./authorEarningsDomain";
+import {assessRefundEvidence,MAX_REFUND_EVIDENCE,type RefundEvidence} from "./authorRefundEvidenceDomain";
 import {canClosePeriod,digest,MAX_SETTLEMENT_ENTRIES,periodEnd,SETTLEMENT_COVERAGE,settlementTotals} from "./authorSettlementDomain";
+import {adjustmentTotals,effectiveReceipt,unallocatedAdjustments,walletClaimMatch,pointClaimMatch} from "./authorAdjustmentSettlement";
 import {retryEarningsDeadlock} from "./earningsDeadlockRetry";
 
 type Database=NonNullable<Awaited<ReturnType<typeof db.getDb>>>;
@@ -37,14 +39,15 @@ const cutoffSeconds=(end:string)=>new Date(end+"T00:00:00+07:00").getTime()/1000
 async function previewInTx(tx:Transaction,userId:number,periodStart:string,now:Date){
   const end=validPeriod(periodStart);
   const [closed]=await tx.select().from(authorSettlements).where(and(eq(authorSettlements.authorUserId,userId),eq(authorSettlements.periodStart,periodStart))).limit(1);
-  if(closed)return {closed,preview:null,sales:[],reversals:[]};
+  if(closed)return {closed,preview:null,sales:[],reversals:[],adjustments:[]};
   const [last]=await tx.select({periodStart:authorSettlements.periodStart}).from(authorSettlements).where(eq(authorSettlements.authorUserId,userId)).orderBy(desc(authorSettlements.periodStart)).limit(1);
   const [first]=await tx.select({createdAt:ledger.createdAt}).from(ledger).where(eq(ledger.authorUserId,userId)).orderBy(asc(ledger.createdAt),asc(ledger.id)).limit(1);
   // Select only unallocated entries; late commits or imported reversals
   // retain original recognition period but are included in the next close.
   const sales=(await tx.select({sale:ledger}).from(ledger).leftJoin(authorSettlementEntries,eq(authorSettlementEntries.ledgerId,ledger.id)).where(and(eq(ledger.authorUserId,userId),eq(ledger.attribution,"author"),lte(ledger.periodStart,periodStart),isNull(authorSettlementEntries.id))).orderBy(asc(ledger.id)).limit(MAX_SETTLEMENT_ENTRIES+1)).map(r=>r.sale);
   const reversals=(await tx.select({rev:authorEarningsReversals}).from(authorEarningsReversals).innerJoin(ledger,eq(ledger.id,authorEarningsReversals.ledgerId)).leftJoin(authorSettlementEntries,eq(authorSettlementEntries.reversalLedgerId,authorEarningsReversals.ledgerId)).where(and(eq(ledger.authorUserId,userId),eq(ledger.attribution,"author"),lte(authorEarningsReversals.periodStart,periodStart),isNull(authorSettlementEntries.id))).orderBy(asc(authorEarningsReversals.ledgerId)).limit(MAX_SETTLEMENT_ENTRIES+1)).map(r=>r.rev);
-  if(sales.length+reversals.length>MAX_SETTLEMENT_ENTRIES)conflict("SETTLEMENT_BATCH_LIMIT");
+  const adjustments=await unallocatedAdjustments(tx,userId,periodStart,MAX_SETTLEMENT_ENTRIES+1);
+  if(sales.length+reversals.length+adjustments.length>MAX_SETTLEMENT_ENTRIES)conflict("SETTLEMENT_BATCH_LIMIT");
   // Inspect ALL of the author's historical sales, including already settled.
   // Unknown, partial or duplicate wallet refunds remain blockers.
   const [refunds]=((await tx.execute(sql`
@@ -56,31 +59,33 @@ async function previewInTx(tx:Transaction,userId:number,periodStart:string,now:D
       (l.sourceType='order_item' AND r.referenceType='order' AND r.referenceId=l.orderId AND r.userId=COALESCE(d.userId,o.userId))
       OR (l.sourceType='wallet_chapter' AND r.referenceType='episode_purchase' AND r.referenceId=l.episodeId AND r.userId=COALESCE(d.userId,ep.userId)))
     LEFT JOIN authorEarningsReversals rev ON rev.ledgerId=l.id AND rev.refundTransactionId=r.id
-    WHERE l.authorUserId=${userId} AND l.periodStart<=${periodStart} AND r.createdAt<FROM_UNIXTIME(${cutoffSeconds(end)}) AND rev.ledgerId IS NULL
+    WHERE l.authorUserId=${userId} AND l.periodStart<=${periodStart} AND r.createdAt<FROM_UNIXTIME(${cutoffSeconds(end)}) AND rev.ledgerId IS NULL AND ${walletClaimMatch}
   `))[0] as unknown as {count:number|string}[]);
   const [pointRefunds]=((await tx.execute(sql`
     SELECT COUNT(DISTINCT p.id) AS count FROM authorEarningsLedger l
     JOIN orders o ON o.id=l.orderId
-    JOIN pointsTransactions p ON p.userId=o.userId AND p.referenceType='order' AND p.referenceId=o.id AND p.type='refund'
-    WHERE l.authorUserId=${userId} AND l.periodStart<=${periodStart} AND p.createdAt<FROM_UNIXTIME(${cutoffSeconds(end)})
+    JOIN pointsTransactions p ON p.userId=o.userId AND p.referenceType='order' AND p.referenceId=o.id AND (p.type='refund' OR (p.type='adjust' AND p.amount<0))
+    WHERE l.authorUserId=${userId} AND l.periodStart<=${periodStart} AND p.createdAt<FROM_UNIXTIME(${cutoffSeconds(end)}) AND ${pointClaimMatch}
   `))[0] as unknown as {count:number|string}[]);
   const [unresolved]=await tx.select({count:sql<number>`COUNT(*)`}).from(ledger).where(and(inArray(ledger.attribution,["review","unattributed"]),lte(ledger.periodStart,periodStart)));
   const totals=settlementTotals(periodStart,sales,reversals);
   const blockers:string[]=[];
   if(!canClosePeriod(periodStart,now))blockers.push("PERIOD_OPEN");
   if(last&&periodStart<=last.periodStart)blockers.push("PERIOD_OUT_OF_SEQUENCE");
-  if(!first||!sales.length&&!reversals.length)blockers.push("NO_UNALLOCATED_EVIDENCE");
+  if(!first||!sales.length&&!reversals.length&&!adjustments.length)blockers.push("NO_UNALLOCATED_EVIDENCE");
   if(Number(refunds?.count??0)>0)blockers.push("UNRECONCILED_WALLET_REFUND");
   if(Number(pointRefunds?.count??0)>0)blockers.push("UNRECONCILED_POINTS_REFUND");
   const data={authorUserId:userId,periodStart,periodEnd:end,coverage:SETTLEMENT_COVERAGE,firstCapturedAt:first?.createdAt??null,...totals,unresolvedAttributionCount:Number(unresolved?.count??0),unreconciledWalletRefundCount:Number(refunds?.count??0),unreconciledPointsRefundCount:Number(pointRefunds?.count??0),previousPeriod:last?.periodStart??null};
-  return {closed:null,preview:{...data,blockers,digest:digest({data,sales,reversals}),payoutReady:false as const},sales,reversals};
+  const supplement=adjustmentTotals(adjustments.map(a=>a.line));
+  const details={...supplement,effectiveSettledAuthorSatang:String(BigInt(data.settledAuthorSatang)-BigInt(supplement.adjustmentAuthorSatang))};
+  return {closed:null,preview:{...data,...details,blockers,digest:digest(adjustments.length?{data,sales,reversals,adjustments}:{data,sales,reversals}),payoutReady:false as const},sales,reversals,adjustments};
 }
 export async function previewAuthorSettlement(actorAdminId:number,userId:number,periodStart:string){
   const conn=await database();
   return conn.transaction(async tx=>{
     await authorize(tx,actorAdminId,[userId]);
     const p=await previewInTx(tx,userId,periodStart,new Date());
-    return {closed:p.closed,preview:p.preview,payoutReady:false as const};
+    return {closed:p.closed,closedAdjustment:p.closed?await effectiveReceipt(tx,p.closed):null,preview:p.preview,payoutReady:false as const};
   });
 }
 export async function closeAuthorSettlement(actorAdminId:number,input:{userId:number;periodStart:string;expectedDigest:string;confirmed:true;acknowledgeProspective:true;acknowledgeUnattributed:true}){
@@ -92,18 +97,19 @@ export async function closeAuthorSettlement(actorAdminId:number,input:{userId:nu
     const p=await previewInTx(tx,userId,periodStart,new Date());
     if(p.closed){
       if(p.closed.digest!==input.expectedDigest)conflict("PERIOD_ALREADY_CLOSED");
-      return {settlement:p.closed,replayed:true,payoutReady:false as const};
+      return {settlement:p.closed,adjustment:await effectiveReceipt(tx,p.closed),replayed:true,payoutReady:false as const};
     }
     const v=p.preview!;
     if(v.blockers.length)conflict(v.blockers[0]);
     if(v.digest!==input.expectedDigest)conflict("SETTLEMENT_PREVIEW_CHANGED");
     if(!v.firstCapturedAt)conflict("NO_UNALLOCATED_EVIDENCE");
-    const {blockers,payoutReady,previousPeriod,unreconciledWalletRefundCount,unreconciledPointsRefundCount,...receipt}=v;
+    const {blockers,payoutReady,previousPeriod,unreconciledWalletRefundCount,unreconciledPointsRefundCount,adjustmentCount,adjustmentCashSatang,adjustmentAuthorSatang,adjustmentWebsiteSatang,adjustmentPointReturnHundredths,adjustmentPointClawbackHundredths,effectiveSettledAuthorSatang,...receipt}=v;
     const [{id}]=await tx.insert(authorSettlements).values({...receipt,firstCapturedAt:v.firstCapturedAt,actorAdminId}).$returningId();
     const entries=[...p.sales.map(s=>({settlementId:id,ledgerId:s.id,reversalLedgerId:null})),...p.reversals.map(r=>({settlementId:id,ledgerId:null,reversalLedgerId:r.ledgerId}))];
     for(let i=0;i<entries.length;i+=250)await tx.insert(authorSettlementEntries).values(entries.slice(i,i+250));
+    for(let i=0;i<p.adjustments.length;i+=250)await tx.insert(authorAdjustmentSettlementEntries).values(p.adjustments.slice(i,i+250).map(a=>({lineId:a.line.id,settlementId:id})));
     const [saved]=await tx.select().from(authorSettlements).where(eq(authorSettlements.id,id));
-    return {settlement:saved,replayed:false,payoutReady:false as const};
+    return {settlement:saved,adjustment:await effectiveReceipt(tx,saved),replayed:false,payoutReady:false as const};
   }));
 }
 export async function listAuthorSettlements(actorAdminId:number,userId:number,beforeId?:number){
@@ -111,7 +117,7 @@ export async function listAuthorSettlements(actorAdminId:number,userId:number,be
   return conn.transaction(async tx=>{
     await authorize(tx,actorAdminId,[userId]);
     const rows=await tx.select().from(authorSettlements).where(and(eq(authorSettlements.authorUserId,userId),beforeId===undefined?undefined:lt(authorSettlements.id,beforeId))).orderBy(desc(authorSettlements.id)).limit(51);
-    return {rows:rows.slice(0,50),nextCursor:rows.length>50?rows[49].id:null,payoutReady:false as const};
+    return {rows:await Promise.all(rows.slice(0,50).map(r=>effectiveReceipt(tx,r))),nextCursor:rows.length>50?rows[49].id:null,payoutReady:false as const};
   });
 }
 
@@ -131,11 +137,14 @@ async function refundPlan(conn:Database|Transaction,refundTransactionId:number){
   if(d.createdAt>r.createdAt||satang(d.amount)!==amount||satang(d.balanceBefore)-satang(d.balanceAfter)!==amount)conflict("PARTIAL_OR_UNVERIFIED_REFUND");
   const rows=await conn.select().from(ledger).where(eq(ledger.walletTransactionId,d.id)).orderBy(asc(ledger.id)).limit(MAX_SETTLEMENT_ENTRIES+1);
   if(!rows.length||rows.length>MAX_SETTLEMENT_ENTRIES)conflict("REFUND_OUTSIDE_CAPTURED_LEDGER");
+  if((await conn.select({id:authorAdjustmentLines.id}).from(authorAdjustmentLines).where(inArray(authorAdjustmentLines.ledgerId,rows.map(l=>l.id))).limit(1)).length)conflict("ADJUSTMENT_ALREADY_RECORDED");
   if(rows.some(s=>s.recognizedAt>r.createdAt||BigInt(s.couponSatang)!==BigInt(0)||BigInt(s.pointsSatang)!==BigInt(0)||BigInt(s.netSatang)<=BigInt(0)||!["author","platform"].includes(s.attribution)))conflict("REFUND_POLICY_REVIEW_REQUIRED");
   if(r.referenceType==="order"){
     if(rows.some(s=>s.sourceType!=="order_item"||s.orderId!==r.referenceId))conflict("REFUND_SOURCE_MISMATCH");
     const [o]=await conn.select().from(orders).where(eq(orders.id,r.referenceId));
     const [p]=await conn.select().from(payments).where(eq(payments.orderId,r.referenceId));
+    const pointRefunds=await conn.select({id:pointsTransactions.id}).from(pointsTransactions).where(and(eq(pointsTransactions.userId,r.userId),eq(pointsTransactions.referenceType,"order"),eq(pointsTransactions.referenceId,r.referenceId),eq(pointsTransactions.type,"refund"))).limit(1);
+    if(pointRefunds.length)conflict("REFUND_POLICY_REVIEW_REQUIRED");
     const items=await conn.select({id:orderItems.id}).from(orderItems).where(eq(orderItems.orderId,r.referenceId)).limit(MAX_SETTLEMENT_ENTRIES+1);
     if(!o||o.userId!==r.userId||satang(o.totalAmount)!==amount||!p||p.approvalSource!=="wallet"||p.status!=="approved"||rows.some(s=>s.paymentId!==p.id)||items.length!==rows.length||items.some(i=>!rows.some(s=>s.sourceId===i.id)))conflict("REFUND_SOURCE_MISMATCH");
   }else{
@@ -173,12 +182,13 @@ export async function importAuthorRefund(actorAdminId:number,input:{refundTransa
       if(existing.length!==p.rows.length||existing.some(e=>e.refundTransactionId!==p.r.id))conflict("REFUND_ALREADY_ALLOCATED");
       return {replayed:true,count:existing.length,payoutReady:false as const};
     }
-    await tx.insert(authorEarningsReversals).values(p.rows.map(s=>({ledgerId:s.id,refundTransactionId:p.r.id,actorAdminId,periodStart:p.periodStart,recognizedAt:p.r.createdAt,refundSatang:s.netSatang,authorSatang:s.authorSatang,websiteSatang:s.websiteSatang})));
-    return {replayed:false,count:p.rows.length,payoutReady:false as const};
+    // Legacy reversal writes cannot distinguish compensation from cancellation.
+    // Preserve old receipts and exact replay, but all new postings use policy v2.
+    conflict("ADJUSTMENT_V2_REQUIRED");
   }));
 }
 
-export async function readSettlementEntries(actorAdminId:number,input:{userId:number;settlementId:number;beforeId?:number}){
+export async function readSettlementEntries(actorAdminId:number,input:{userId:number;settlementId:number;beforeId?:number;beforeAdjustmentId?:number}){
   const conn=await database();
   return conn.transaction(async tx=>{
     await authorize(tx,actorAdminId,[input.userId]);
@@ -189,6 +199,71 @@ export async function readSettlementEntries(actorAdminId:number,input:{userId:nu
       .innerJoin(ledger,sql`${ledger.id}=COALESCE(${authorSettlementEntries.ledgerId},${authorSettlementEntries.reversalLedgerId})`)
       .where(and(eq(authorSettlementEntries.settlementId,settlement.id),eq(ledger.authorUserId,input.userId),input.beforeId===undefined?undefined:lt(authorSettlementEntries.id,input.beforeId)))
       .orderBy(desc(authorSettlementEntries.id)).limit(51);
-    return {settlement,rows:rows.slice(0,50),nextCursor:rows.length>50?rows[49].entry.id:null,payoutReady:false as const};
+    const adjustmentRows=await tx.select({line:authorAdjustmentLines,event:authorAdjustmentEvents}).from(authorAdjustmentSettlementEntries).innerJoin(authorAdjustmentLines,eq(authorAdjustmentLines.id,authorAdjustmentSettlementEntries.lineId)).innerJoin(authorAdjustmentEvents,eq(authorAdjustmentEvents.id,authorAdjustmentLines.eventId)).innerJoin(ledger,eq(ledger.id,authorAdjustmentLines.ledgerId)).where(and(eq(authorAdjustmentSettlementEntries.settlementId,settlement.id),eq(ledger.authorUserId,input.userId),input.beforeAdjustmentId===undefined?undefined:lt(authorAdjustmentLines.id,input.beforeAdjustmentId))).orderBy(desc(authorAdjustmentLines.id)).limit(51);
+    return {settlement,adjustment:await effectiveReceipt(tx,settlement),adjustmentRows:adjustmentRows.slice(0,50),adjustmentNextCursor:adjustmentRows.length>50?adjustmentRows[49].line.id:null,rows:rows.slice(0,50),nextCursor:rows.length>50?rows[49].entry.id:null,payoutReady:false as const};
+  });
+}
+// AUTHOR-13: inspect refund evidence without recording a new financial adjustment.
+export async function auditAuthorRefund(actorAdminId:number,input:{kind:"wallet"|"points";refundTransactionId:number}){
+  const conn=await database();
+  return conn.transaction(async tx=>{
+    await authorize(tx,actorAdminId,[]);
+    const [event]=input.kind==="wallet"?
+      await tx.select().from(walletTransactions).where(eq(walletTransactions.id,input.refundTransactionId)):
+      await tx.select().from(pointsTransactions).where(eq(pointsTransactions.id,input.refundTransactionId));
+    if(!event||event.type!=="refund"||event.referenceId===null||!(event.referenceType==="order"||input.kind==="wallet"&&event.referenceType==="episode_purchase"))conflict("REFUND_EVIDENCE_UNVERIFIED");
+    const ref=event.referenceId,buyer=event.userId,isOrder=event.referenceType==="order",cap=MAX_REFUND_EVIDENCE+1;
+    const moves=await tx.select().from(walletTransactions).where(and(eq(walletTransactions.userId,buyer),eq(walletTransactions.referenceType,event.referenceType!),eq(walletTransactions.referenceId,ref),inArray(walletTransactions.type,["debit","refund"]))).orderBy(asc(walletTransactions.id)).limit(cap);
+    const pts=isOrder?await tx.select().from(pointsTransactions).where(and(eq(pointsTransactions.userId,buyer),eq(pointsTransactions.referenceType,"order"),eq(pointsTransactions.referenceId,ref),inArray(pointsTransactions.type,["refund","redeem"]))).orderBy(asc(pointsTransactions.id)).limit(cap):[];
+    const debits=moves.filter(m=>m.type==="debit");
+    const refunds=moves.filter(m=>m.type==="refund");
+    const debitValid=(m:typeof moves[number],amount:number)=>satang(m.amount)===amount&&satang(m.balanceBefore)-satang(m.balanceAfter)===amount&&m.createdAt<=event.createdAt;
+    let sourceVerified=false,truncated=moves.length>=cap||pts.length>=cap;
+    let rows:typeof ledger.$inferSelect[]=[];
+    if(isOrder){
+      const [order]=await tx.select().from(orders).where(eq(orders.id,ref));
+      const [payment]=await tx.select().from(payments).where(eq(payments.orderId,ref));
+      const items=await tx.select().from(orderItems).where(eq(orderItems.orderId,ref)).orderBy(asc(orderItems.id)).limit(cap);
+      rows=await tx.select().from(ledger).where(eq(ledger.orderId,ref)).orderBy(asc(ledger.id)).limit(cap);
+      truncated ||= rows.length>=cap||items.length>=cap;
+      if(order&&payment&&order.userId===buyer&&order.status==="approved"&&order.paymentStatus==="approved"&&payment.status==="approved"&&payment.approvedAt!==null&&payment.approvedAt<=event.createdAt&&["wallet","manual","auto"].includes(payment.approvalSource??"")){
+        try{
+          const allocation=allocateEarningsOrder(order,items);
+          const amount=satang(order.totalAmount);
+          const validDebit=payment.approvalSource==="wallet"?(amount===0?debits.length===0||debits.length===1&&debitValid(debits[0],0):debits.length===1&&debitValid(debits[0],amount)):debits.length===0;
+          sourceVerified=validDebit&&rows.length===allocation.length&&rows.every(l=>{
+            const a=allocation.find(x=>x.item.id===l.sourceId);
+            return !!a&&l.sourceType==="order_item"&&l.paymentId===payment.id&&l.walletTransactionId===(debits[0]?.id??null)&&l.novelId===a.item.novelId&&l.episodeId===a.item.episodeId&&l.grossSatang===String(a.grossSatang)&&l.couponSatang===String(a.couponSatang)&&l.pointsSatang===String(a.pointsSatang)&&l.netSatang===String(a.netSatang);
+          });
+        }catch{sourceVerified=false;}
+      }
+    }else{
+      const purchases=await tx.select().from(episodePurchases).where(and(eq(episodePurchases.userId,buyer),eq(episodePurchases.episodeId,ref))).limit(2);
+      if(purchases.length===1){
+        const p=purchases[0];
+        rows=await tx.select().from(ledger).where(and(eq(ledger.sourceType,"wallet_chapter"),eq(ledger.sourceId,p.id))).orderBy(asc(ledger.id)).limit(cap);
+        sourceVerified=debits.length===1&&p.walletTransactionId===debits[0].id&&p.purchasedAt<=event.createdAt&&debitValid(debits[0],satang(p.pricePaid))&&rows.length===1&&rows[0].walletTransactionId===p.walletTransactionId&&rows[0].episodeId===ref&&rows[0].novelId===p.novelId&&rows[0].netSatang===String(satang(p.pricePaid));
+      }
+    }
+    const ids=rows.map(r=>r.id);
+    const reversals=ids.length?await tx.select().from(authorEarningsReversals).where(inArray(authorEarningsReversals.ledgerId,ids)):[];
+    const memberships=ids.length?await tx.select({ledgerId:authorSettlementEntries.ledgerId,settlementId:authorSettlementEntries.settlementId,claimed:authorPayoutClaims.settlementId}).from(authorSettlementEntries).leftJoin(authorPayoutClaims,eq(authorPayoutClaims.settlementId,authorSettlementEntries.settlementId)).where(inArray(authorSettlementEntries.ledgerId,ids)):[];
+    const lines=rows.map(l=>{
+      const r=reversals.find(r=>r.ledgerId===l.id),m=memberships.find(m=>m.ledgerId===l.id);
+      return {id:l.id,authorUserId:l.authorUserId,attribution:l.attribution,grossSatang:l.grossSatang,couponSatang:l.couponSatang,pointsSatang:l.pointsSatang,netSatang:l.netSatang,authorSatang:l.authorSatang,websiteSatang:l.websiteSatang,shareBps:l.shareBps,recognizedAt:l.recognizedAt,
+        reversal:r?{refundTransactionId:r.refundTransactionId,authorSatang:r.authorSatang,refundSatang:r.refundSatang,websiteSatang:r.websiteSatang,actorAdminId:r.actorAdminId,recognizedAt:r.recognizedAt}:null,settlementId:m?.settlementId??null,paid:m?.claimed!=null};
+    });
+    let legacyImport:RefundEvidence["legacyImport"]=null,legacyReason:string|null=null;
+    if(input.kind==="wallet"&&!truncated){
+      try{
+        const p=await refundPlan(tx,input.refundTransactionId);
+        legacyImport={digest:p.digest,rows:p.rows.map(s=>({ledgerId:s.id,authorUserId:s.authorUserId,refundSatang:s.netSatang,authorSatang:s.authorSatang,websiteSatang:s.websiteSatang}))};
+      }catch(e){if(e instanceof TRPCError&&e.code==="CONFLICT")legacyReason=e.message;else throw e;}
+    }
+    return assessRefundEvidence({kind:input.kind,id:event.id,recognizedAt:event.createdAt,lines,sourceVerified,truncated,legacyImport,legacyReason,
+      walletRefunds:refunds.map(m=>({id:m.id,amountSatang:String(satang(m.amount)),createdAt:m.createdAt,valid:satang(m.balanceAfter)-satang(m.balanceBefore)===satang(m.amount)})),
+      pointsRefunds:pts.filter(m=>m.type==="refund").map(m=>({id:m.id,amountSatang:String(satang(m.amount)),createdAt:m.createdAt,valid:satang(m.balanceAfter)>=0})),
+      pointsRedemptions:pts.filter(m=>m.type==="redeem").map(m=>({id:m.id,amountSatang:String(Math.abs(satang(m.amount))),createdAt:m.createdAt,valid:satang(m.balanceAfter)>=0}))
+    },actorAdminId,new Date());
   });
 }

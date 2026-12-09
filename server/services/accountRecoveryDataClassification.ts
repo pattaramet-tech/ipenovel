@@ -70,6 +70,7 @@ export type AccountRecoveryColumnClassification = {
 };
 
 export const ACCOUNT_RECOVERY_USER_DATA_CLASSIFICATION: AccountRecoveryColumnClassification[] = [
+  { table:"authorAdjustmentEvents", column:"actorAdminId", category:"deliberately_ignored", reason:"Immutable adjustment administrator attribution." },
   { table:"authorPayoutReviews", column:"authorUserId", category:"user_owned_hard_block", reason:"Preserve payout review ownership." },
   { table:"authorPayoutReviews", column:"actorAdminId", category:"deliberately_ignored", reason:"Historical reviewer attribution." },
   { table:"authorPayoutEvents", column:"actorAdminId", category:"deliberately_ignored", reason:"Historical decision attribution." },

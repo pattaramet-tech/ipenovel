@@ -20,6 +20,7 @@ import {
   authorBankProfiles,
   authorRevenueRateChanges,
   authorEarningsLedger,
+  authorAdjustmentEvents,
   authorPayoutReviews,
   authorPayoutEvents,
   authorSettlements,
@@ -9643,6 +9644,7 @@ export const ADMIN_USER_DELETE_CHECKS: Array<{
   { table: "adminGiftEntitlements", reference: "Admin Gift Entitlements", category: "economic", from: adminGiftEntitlements, condition: (id) => eq(adminGiftEntitlements.userId, id) },
   { table: "adminGiftWalletAdjustments", reference: "Admin Gift Wallet Adjustments", category: "economic", from: adminGiftWalletAdjustments, condition: (id) => eq(adminGiftWalletAdjustments.targetUserId, id) },
 
+  { table:"authorAdjustmentEvents", reference:"Author Adjustment Administrator", category:"audit_or_actor", from:authorAdjustmentEvents, condition:id=>eq(authorAdjustmentEvents.actorAdminId,id), coversColumns:["actorAdminId"] },
   { table:"authorPayoutReviews", reference:"Author Payout Review", category:"user_owned", from:authorPayoutReviews, condition:id=>eq(authorPayoutReviews.authorUserId,id), coversColumns:["authorUserId"] },
   { table:"authorPayoutReviews", reference:"Author Payout Reviewer", category:"audit_or_actor", from:authorPayoutReviews, condition:id=>eq(authorPayoutReviews.actorAdminId,id), coversColumns:["actorAdminId"] },
   { table:"authorPayoutEvents", reference:"Author Payout Decision Actor", category:"audit_or_actor", from:authorPayoutEvents, condition:id=>eq(authorPayoutEvents.actorAdminId,id), coversColumns:["actorAdminId"] },
