@@ -7,8 +7,9 @@ vi.mock("@/_core/hooks/useAuth",()=>({useAuth:()=>({user:{id:state.id,role:state
 vi.mock("@/components/AdminLayout",()=>({default:({children}:any)=>children}));
 vi.mock("wouter",()=>({Link:({href,children}:any)=>React.createElement("a",{href},children)}));
 vi.mock("@/lib/trpc",()=>({trpc:{
-  useUtils:()=>({authorPayout:{queue:{invalidate:vi.fn()}}}),
+  useUtils:()=>({authorPayout:{queue:{invalidate:vi.fn()},center:{invalidate:vi.fn()}}}),
   authorPayout:{
+    center:{useQuery:()=>({data:{scopeExceeded:false,limit:100,policyEnabled:state.enabled,schedule:{nextPayoutDate:"2026-12-16"},summary:{eligibleCount:1,totals:{accumulated:"10000",eligible:"10000",carryForward:"0",held:"0",negative:"0"}},rows:state.queueState==="empty"?[]:[{userId:21,name:"Fixture Author",penName:null,amountSatang:"10000",unpaidCount:2,status:"eligible",blockers:[],activeStatus:null}]},isFetching:state.queueState==="loading",isError:state.queueState==="error",refetch:vi.fn()})},
     queue:{useQuery:()=>({data:{rows:state.queueState==="empty"?[]:[{userId:21,name:"Fixture Author",penName:null,amountSatang:"10000",unpaidCount:2}],nextCursor:null},isFetching:state.queueState==="loading",isError:state.queueState==="error",refetch:vi.fn()})},
     preview:{useQuery:(input:any)=>{state.preview(input);return {data:{amountSatang:"10000",receipts:[{id:1,periodStart:"2026-11-01",amount:"15000"},{id:2,periodStart:"2026-11-16",amount:"-5000"}],policyEnabled:state.enabled,eligibility:{status:state.blockers.includes("BELOW_MINIMUM_PAYOUT")?"CARRY_FORWARD":state.payoutDay?"READY_FOR_APPROVAL":"WAITING_PAYOUT_DAY",minimumSatang:"10000",nextPayoutDate:"2026-12-16",isPayoutDay:state.payoutDay,businessDate:"2026-12-15"},bank:{bankName:"Test Bank",last4:"5678",revision:2},blockers:state.blockers,digest:"a".repeat(64),active:state.active?{id:3,status:state.active==="reviewed"?"reviewed":"approved",digest:(state.stale?"b":"a").repeat(64),amountSatang:"10000"}:null},isError:false,isFetching:false,refetch:vi.fn()}}},
     history:{useQuery:()=>({data:{rows:[],nextCursor:null},isError:state.historyState==="error",isFetching:state.historyState==="loading",refetch:vi.fn()})},
@@ -72,6 +73,17 @@ describe("payout UI guards",()=>{
   });
   it.each([["empty","ยังไม่มีรายการตรวจสอบการจ่าย"],["loading","กำลังโหลดสถานะ..."],["error","โหลดสถานะไม่สำเร็จ"]])("renders author history %s state", (mode,label)=>{
     state.mineState=mode;render(createElement(AuthorPayoutHistory,{accountId:21}));expect(screen.getByText(label,{exact:false})).toBeTruthy();expect(screen.queryByText("บันทึกการโอนภายนอกแล้ว")).toBeNull();
+  });
+  it("filters dashboard without altering global totals",()=>{
+    render(createElement(AdminAuthorPayoutPage));
+    expect(screen.getByText("ยอดเข้าเกณฑ์รอบจ่าย")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("ค้นหานักเขียน"),{target:{value:"not-found"}});
+    expect(screen.queryByRole("button",{name:"ตรวจรายละเอียด"})).toBeNull();
+    expect(screen.getByText("ยอดเข้าเกณฑ์รอบจ่าย")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("ค้นหานักเขียน"),{target:{value:"21"}});
+    expect(button("ตรวจรายละเอียด")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("สถานะ"),{target:{value:"held"}});
+    expect(screen.queryByRole("button",{name:"ตรวจรายละเอียด"})).toBeNull();
   });
   it("does not show admin tools to authors or render mismatched author history",()=>{
     state.role="author";render(createElement(AdminAuthorPayoutPage));expect(screen.queryByText("ตรวจสอบยอดจ่ายนักเขียน")).toBeNull();expect(state.preview).not.toHaveBeenCalled();

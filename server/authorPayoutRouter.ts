@@ -15,6 +15,7 @@ function bind(ctx:{user:{id:number};res:{setHeader?:(n:string,v:string)=>unknown
 }
 export const authorPayoutRouter=router({
   openingBalancePreview:adminProcedure.input(target.extend({manifest:openingBalanceInput})).mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return previewHistoricalOpeningBalance(ctx.user.id,input.userId,input.manifest);}),
+  center:adminProcedure.input(binding).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return payout.center(ctx.user.id);}),
   queue:adminProcedure.input(binding.extend({afterId:id.optional()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return payout.queue(ctx.user.id,input.afterId);}),
   preview:adminProcedure.input(target).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return payout.preview(ctx.user.id,input.userId);}),
   review:adminProcedure.input(target.extend({expectedDigest,confirmed:z.literal(true),acknowledgeProspective:z.literal(true),acknowledgeExternalReview:z.literal(true),bankVerified:z.literal(true)})).mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return payout.review(ctx.user.id,input);}),

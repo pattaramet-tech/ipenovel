@@ -1,12 +1,12 @@
 import {beforeAll,beforeEach,afterEach,describe,it,expect,vi} from "vitest";
-import {and,eq} from "drizzle-orm";
+import {and,eq,inArray} from "drizzle-orm";
 import {authorPayoutClaims,authorPayoutEvents,authorPayoutReviews,authorSettlements,authorEarningsLedger,novels,users,walletAccounts,walletTransactions,episodePurchases} from "../../drizzle/schema";
 import * as db from "../db";
 import {appRouter} from "../routers";
 import type {TrpcContext} from "../_core/context";
 import {ensureVerifiedTestDb} from "../test-helpers/testDb";
 import {seedLegacyAuthorReversal} from "../test-helpers/legacyAuthorReversalFixture";
-import {createTestUser,createTestNovel,createTestEpisode} from "../test-helpers/fixtures";
+import {createTestUser,createTestNovel,createTestEpisode,uniqueTestTag} from "../test-helpers/fixtures";
 import {purchaseEpisodeWithWallet} from "./episodePurchaseService";
 import {digest,periodEnd} from "./authorSettlementDomain";
 import {payoutSchedule} from "./authorPayoutPolicy";
@@ -66,6 +66,27 @@ describe("AUTHOR-09 payout records on isolated DB",()=>{
   beforeAll(async()=>{await ensureVerifiedTestDb();});
   beforeEach(()=>{const now=new Date();const date=payoutSchedule(now).nextPayoutDate;vi.useFakeTimers({toFake:["Date"]});vi.setSystemTime(new Date(date+"T23:59:59+07:00"));vi.stubEnv("AUTHOR_BANK_PROFILE_ENCRYPTION_KEY",Buffer.alloc(32,19).toString("base64"));vi.stubEnv("AUTHOR_PAYOUT_RECORD_ENABLED","true");});
   afterEach(()=>{vi.useRealTimers();vi.unstubAllEnvs();});
+  it("projects the same preview balances and blockers without changing any records",async()=>{
+    const w=await world();await sale(w,P1,"200.00");await close(w,P1);
+    vi.stubEnv("AUTHOR_PAYOUT_RECORD_ENABLED","false");
+    const p=await w.p.preview(w.base);
+    const before=await w.conn.select().from(authorPayoutReviews);
+    const headers=vi.fn();
+    const api=caller(w.admin,"admin",headers).authorPayout;
+    const start=performance.now(),snapshot=await api.center({expectedAccountId:w.admin});
+    console.log("PAYOUT_CENTER_SAMPLE ms="+Math.round(performance.now()-start)+" authors="+snapshot.rows.length);
+    expect(snapshot.scopeExceeded).toBe(false);expect(snapshot.policyEnabled).toBe(false);
+    expect(snapshot.rows.find(r=>r.userId===w.author)).toMatchObject({amountSatang:p.amountSatang,status:"eligible",blockers:p.blockers});
+    expect(snapshot.rows.find(r=>r.userId===w.author)).not.toHaveProperty("bank");
+    expect(headers).toHaveBeenCalledWith("Cache-Control","private, no-store");
+    expect(await w.conn.select().from(authorPayoutReviews)).toEqual(before);
+    await expect(caller(null).authorPayout.center({expectedAccountId:w.admin})).rejects.toMatchObject({code:"UNAUTHORIZED"});
+    await expect(caller(w.author).authorPayout.center({expectedAccountId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(api.center({expectedAccountId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(api.center({expectedAccountId:w.admin,userId:w.author} as any)).rejects.toMatchObject({code:"BAD_REQUEST"});
+    await w.conn.update(users).set({role:"user"}).where(eq(users.id,w.admin));
+    await expect(api.center({expectedAccountId:w.admin})).rejects.toMatchObject({code:"FORBIDDEN"});
+  });
   it("reconciles all signed receipts and records only once, without moving wallet or ledger",async()=>{
     const w=await world();const l=await sale(w);await sale(w,P1,"200.00");const first=await close(w,P1);
     const refundId=await refund(w,l);
@@ -125,6 +146,8 @@ describe("AUTHOR-09 payout records on isolated DB",()=>{
     expect((await w.p.preview(w.base)).blockers).toContain("UNCLOSED_REVERSALS");
     const negative=await close(w,refundPeriod);expect(negative.settledAuthorSatang).toBe("-10000");
     const balance=await w.p.preview(w.base);expect(balance.amountSatang).toBe("-10000");expect(balance.policyEnabled).toBe(false);
+    const negativeCenter=await w.p.center({expectedAccountId:w.admin});
+    expect(negativeCenter.rows.find(x=>x.userId===w.author)).toMatchObject({status:"negative",amountSatang:"-10000"});
     await sale(w,nextPeriod,"400.00");await close(w,nextPeriod);
     expect((await w.p.preview(w.base)).amountSatang).toBe("10000");
     expect((await w.conn.select().from(authorSettlements).where(eq(authorSettlements.id,first.id)))[0]).toEqual(first);
@@ -134,6 +157,8 @@ describe("AUTHOR-09 payout records on isolated DB",()=>{
   it("rejects stale bank and receipt snapshots, cancels safely, blocks nonpositive balances",async()=>{
     const w=await world();const l=await sale(w,P1,"200.00");await close(w,P1);const r=await review(w);
     await w.owner.save({expectedAccountId:w.author,expectedRevision:1,confirmed:true,bankName:"Fixture Bank",accountHolder:"Fixture Author",accountNumber:"0099999999"});
+    const stale=await w.p.center({expectedAccountId:w.admin});
+    expect(stale.rows.find(x=>x.userId===w.author)).toMatchObject({status:"held",blockers:expect.arrayContaining(["PAYOUT_REVIEW_STALE"])});
     await expect(w.p.approve(decision(w,r))).rejects.toThrow("PAYOUT_REVIEW_STALE");
     expect((await w.p.cancel({...decision(w,r),attestNoTransfer:true})).status).toBe("cancelled");
     const r2=await review(w),a=await w.p.approve(decision(w,r2));
@@ -180,4 +205,35 @@ describe("AUTHOR-09 payout records on isolated DB",()=>{
     await w.conn.update(users).set({role:"user"}).where(eq(users.id,w.admin));
     await expect(w.p.queue({expectedAccountId:w.admin})).rejects.toMatchObject({code:"FORBIDDEN"});
   });
+  it("bounds the whole center at 100 authors and refuses partial receipt totals",async()=>{
+    const w=await world();
+    vi.stubEnv("AUTHOR_PAYOUT_RECORD_ENABLED","false");
+    const current=await w.conn.select({id:users.id}).from(users).where(eq(users.role,"author"));
+    expect(current.length).toBeLessThan(100);
+    const tag=uniqueTestTag("center");
+    const added=await w.conn.insert(users).values(Array.from({length:100-current.length},(_,i)=>({openId:tag+"-"+i,name:"Scale Author "+i,role:"author" as const}))).$returningId();
+    const ids=added.map(r=>r.id);
+    let extra:number|undefined;
+    try{
+      const records=ids.flatMap((authorUserId,i)=>Array.from({length:i===0?1001:10},(_,j)=>{
+        const month=Math.floor(j/2),periodStart=(2000+Math.floor(month/12))+"-"+String(month%12+1).padStart(2,"0")+"-"+(j%2===0?"01":"16");
+        return {authorUserId,actorAdminId:w.admin,periodStart,periodEnd:periodEnd(periodStart),coverage:"prospective_only",digest:digest({authorUserId,j}),firstCapturedAt:at(P1),saleCount:1,reversalCount:0,lateCount:0,unresolvedAttributionCount:0,grossSatang:"20000",couponSatang:"0",pointsSatang:"0",netSatang:"20000",authorSatang:"10000",websiteSatang:"10000",refundSatang:"0",reversedAuthorSatang:"0",reversedWebsiteSatang:"0",settledAuthorSatang:"10000"};
+      }));
+      for(let i=0;i<records.length;i+=200)await w.conn.insert(authorSettlements).values(records.slice(i,i+200));
+      const start=performance.now(),snapshot=await w.p.center({expectedAccountId:w.admin});
+      const ms=Math.round(performance.now()-start);
+      console.log("PAYOUT_CENTER_SCALE authors="+snapshot.rows.length+" receipts="+records.length+" ms="+ms);
+      expect(snapshot.scopeExceeded).toBe(false);expect(snapshot.rows).toHaveLength(100);
+      expect(snapshot.rows.find(r=>r.userId===ids[0])).toMatchObject({amountSatang:null,status:"held",blockers:expect.arrayContaining(["PAYOUT_BATCH_LIMIT"])});
+      expect(snapshot.summary).toMatchObject({totals:null,eligibleCount:null,unknownCount:1});
+      if(ids.length>1)expect(snapshot.rows.find(r=>r.userId===ids[1])).toMatchObject({amountSatang:"100000",status:"held",blockers:expect.arrayContaining(["BANK_NOT_CONFIGURED"])});
+      expect(ms).toBeLessThan(5000);
+      extra=(await createTestUser({role:"author"})).id;
+      expect(await w.p.center({expectedAccountId:w.admin})).toMatchObject({scopeExceeded:true,summary:null,rows:[]});
+    }finally{
+      // Only rows created by this disposable test are removed.
+      await w.conn.delete(authorSettlements).where(inArray(authorSettlements.authorUserId,ids));
+      await w.conn.delete(users).where(inArray(users.id,extra?[...ids,extra]:ids));
+    }
+  },30000);
 });

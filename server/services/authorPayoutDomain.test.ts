@@ -20,3 +20,24 @@ describe("payout exact money and evidence",()=>{
     expect(normalizePayoutEvidence({...p,amountSatang:"0"},"0")).toBeNull();
   });
 });
+
+import {centerStatus,summarizeCenter,filterCenter,type CenterRow} from "../../shared/authorPayoutCenter";
+describe("payout center projections",()=>{
+ const row=(userId:number,amountSatang:string|null,status:CenterRow["status"]):CenterRow=>({userId,name:"Author "+userId,penName:null,amountSatang,status,unpaidCount:1,blockers:[],activeStatus:null});
+ it("uses exact signed integer totals and disjoint buckets",()=>{
+ const rows=[row(1,"10000","eligible"),row(2,"9999","carry_forward"),row(3,"20000","held"),row(4,"-5000","negative"),row(5,"0","empty")];
+ expect(summarizeCenter(rows)).toEqual({authorCount:5,eligibleCount:1,unknownCount:0,totals:{accumulated:"34999",eligible:"10000",carryForward:"9999",held:"20000",negative:"-5000"}});
+ expect(centerStatus("10000","WAITING_PAYOUT_DAY",[])).toBe("eligible");
+ expect(centerStatus("10000","READY_FOR_APPROVAL",["PAYOUT_REVIEW_STALE"])).toBe("held");
+ expect(centerStatus("-1","NON_POSITIVE_BALANCE",["NON_POSITIVE_BALANCE"])).toBe("negative");
+ expect(centerStatus("9999","CARRY_FORWARD",["BELOW_MINIMUM_PAYOUT"])).toBe("carry_forward");
+ expect(centerStatus("0","NON_POSITIVE_BALANCE",["NON_POSITIVE_BALANCE"])).toBe("empty");
+ expect(summarizeCenter([...rows,row(6,null,"held")])).toMatchObject({totals:null,eligibleCount:null,unknownCount:1});
+ });
+ it("searches globally and sorts large signed amounts without Number coercion",()=>{
+ const rows=[row(1,"9007199254740993","eligible"),row(2,"9007199254740992","eligible"),row(3,"-1","negative"),row(4,null,"held")];
+ expect(filterCenter(rows,"","all","amount_desc").map(x=>x.userId)).toEqual([1,2,3,4]);
+ expect(filterCenter(rows,"","all","amount_asc").map(x=>x.userId)).toEqual([3,2,1,4]);
+ expect(filterCenter(rows,"author 2","eligible","name").map(x=>x.userId)).toEqual([2]);
+ });
+});
