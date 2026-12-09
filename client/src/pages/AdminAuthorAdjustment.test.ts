@@ -3,7 +3,7 @@ import React,{createElement} from "react";
 import {render,cleanup,screen,fireEvent} from "@testing-library/react";
 import {beforeEach,afterEach,it,describe,expect,vi} from "vitest";
 const state=vi.hoisted(()=>({preview:{mutate:vi.fn(),reset:vi.fn(),data:null as any,isPending:false,isError:false},record:{mutate:vi.fn(),reset:vi.fn(),data:null as any,isPending:false,isError:false,isSuccess:false}}));
-vi.mock("@/lib/trpc",()=>({trpc:{useUtils:()=>({authorPayout:{queue:{invalidate:vi.fn()},preview:{invalidate:vi.fn()}},authorRegistration:{refundAudit:{invalidate:vi.fn()}}}),authorRegistration:{adjustmentPreview:{useMutation:()=>state.preview},adjustmentRecord:{useMutation:()=>state.record}}}}));
+vi.mock("@/lib/trpc",()=>({trpc:{useUtils:()=>({authorPayout:{queue:{invalidate:vi.fn()},center:{invalidate:vi.fn()},preview:{invalidate:vi.fn()}},authorRegistration:{refundAudit:{invalidate:vi.fn()}}}),authorRegistration:{adjustmentPreview:{useMutation:()=>state.preview},adjustmentRecord:{useMutation:()=>state.record}}}}));
 import AdminAuthorAdjustment from "./AdminAuthorAdjustment";
 const btn=(name:string)=>screen.getByRole("button",{name}) as HTMLButtonElement;
 describe("AUTHOR-13R2 adjustment UI",()=>{

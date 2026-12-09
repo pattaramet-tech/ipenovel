@@ -9,6 +9,8 @@ import {decryptAuthorBankDetails} from "./authorBankProfileCipher";
 import {retryEarningsDeadlock} from "./earningsDeadlockRetry";
 import {MIN_PAYOUT_SATANG,payoutEligibility,payoutSchedule} from "./authorPayoutPolicy";
 
+import {PAYOUT_CENTER_LIMIT,centerStatus,summarizeCenter,type CenterRow} from "../../shared/authorPayoutCenter";
+
 type DB=NonNullable<Awaited<ReturnType<typeof db.getDb>>>;
 type Tx=Parameters<Parameters<DB["transaction"]>[0]>[0];
 type Review=typeof authorPayoutReviews.$inferSelect;
@@ -16,7 +18,7 @@ const MAX=1000;
 const enabled=()=>process.env.AUTHOR_PAYOUT_RECORD_ENABLED==="true";
 function conflict(message:string):never{throw new TRPCError({code:"CONFLICT",message});}
 async function database(){await db.assertDatabaseAvailable();const c=await db.getDb();if(!c)throw new TRPCError({code:"SERVICE_UNAVAILABLE"});return c;}
-async function admin<T>(actor:number,target:number|undefined,run:(tx:Tx)=>Promise<T>){
+async function admin<T>(actor:number,target:number|undefined,run:(tx:Tx)=>Promise<T>,snapshot=false){
   const c=await database();
   return retryEarningsDeadlock(()=>c.transaction(async tx=>{
     await db.lockAdminRoleRows(tx);
@@ -27,14 +29,17 @@ async function admin<T>(actor:number,target:number|undefined,run:(tx:Tx)=>Promis
       await db.assertAccountMergeClassifiedMutationAllowed(userId, tx);
     }
     return run(tx);
-  }));
+  },snapshot?{isolationLevel:"repeatable read"}:undefined));
 }
-type RawCount={count:string|number};
-async function count(tx:Tx,query:ReturnType<typeof sql>){const [r]=(await tx.execute(query))[0] as unknown as RawCount[];return Number(r?.count??0);}
-async function plan(tx:Tx,userId:number){
-  const receipts=await tx.select({id:authorSettlements.id,amount:effectiveSettlementAmount,digest:authorSettlements.digest,coverage:authorSettlements.coverage,periodStart:authorSettlements.periodStart})
-    .from(authorSettlements).leftJoin(authorPayoutClaims,eq(authorPayoutClaims.settlementId,authorSettlements.id))
-    .where(and(eq(authorSettlements.authorUserId,userId),isNull(authorPayoutClaims.settlementId))).orderBy(asc(authorSettlements.id)).limit(MAX+1);
+type Receipt={id:number;amount:string;digest:string;coverage:string;periodStart:string};
+type BankRow=typeof authorBankProfiles.$inferSelect;
+type RawCount={userId:number;count:string|number};
+const idList=(ids:number[])=>sql.join(ids.map(id=>sql`${id}`),sql`,`);
+async function groupedCounts(tx:Tx,query:ReturnType<typeof sql>){
+  const rows=(await tx.execute(query))[0] as unknown as RawCount[];
+  return new Map(rows.map(r=>[Number(r.userId),Number(r.count)]));
+}
+function buildPlan(userId:number,receipts:Receipt[],row:BankRow|undefined,unclosed:number,unclosedAdjustments:number,walletRefunds:number,pointRefunds:number,now:Date){
   const blockers:string[]=[];
   if(receipts.length>MAX)blockers.push("PAYOUT_BATCH_LIMIT");
   const {amountSatang:amount,positive,fits}=payoutBalance(receipts);
@@ -42,30 +47,65 @@ async function plan(tx:Tx,userId:number){
   else if(BigInt(amount)<BigInt(MIN_PAYOUT_SATANG))blockers.push("BELOW_MINIMUM_PAYOUT");
   if(!fits)blockers.push("AMOUNT_OUT_OF_RANGE");
   if(receipts.some(r=>r.coverage!=="prospective_only"))blockers.push("UNKNOWN_COVERAGE");
-  // Do not ignore negative evidence awaiting a subsequent close.
-  const unclosed=await count(tx,sql`SELECT COUNT(*) AS count FROM authorEarningsReversals r JOIN authorEarningsLedger l ON l.id=r.ledgerId LEFT JOIN authorSettlementEntries e ON e.reversalLedgerId=r.ledgerId WHERE l.authorUserId=${userId} AND e.id IS NULL`);
   if(unclosed)blockers.push("UNCLOSED_REVERSALS");
-  const unclosedAdjustments=await count(tx,sql`SELECT COUNT(*) AS count FROM authorAdjustmentLines a JOIN authorEarningsLedger l ON l.id=a.ledgerId LEFT JOIN authorAdjustmentSettlementEntries m ON m.lineId=a.id WHERE l.authorUserId=${userId} AND m.lineId IS NULL`);
   if(unclosedAdjustments)blockers.push("UNCLOSED_ADJUSTMENTS");
-  // Same matching contract as settlement, across all captured periods.
-  const walletRefunds=await count(tx,sql`SELECT COUNT(DISTINCT r.id) AS count FROM authorEarningsLedger l
-    LEFT JOIN orders o ON l.sourceType='order_item' AND o.id=l.orderId
-    LEFT JOIN episodePurchases ep ON l.sourceType='wallet_chapter' AND ep.id=l.sourceId
-    LEFT JOIN walletTransactions d ON d.id=l.walletTransactionId
-    JOIN walletTransactions r ON r.type='refund' AND ((l.sourceType='order_item' AND r.referenceType='order' AND r.referenceId=l.orderId AND r.userId=COALESCE(d.userId,o.userId))
-    OR (l.sourceType='wallet_chapter' AND r.referenceType='episode_purchase' AND r.referenceId=l.episodeId AND r.userId=COALESCE(d.userId,ep.userId)))
-    LEFT JOIN authorEarningsReversals rev ON rev.ledgerId=l.id AND rev.refundTransactionId=r.id
-    WHERE l.authorUserId=${userId} AND rev.ledgerId IS NULL AND ${walletClaimMatch}`);
-  const pointRefunds=await count(tx,sql`SELECT COUNT(DISTINCT p.id) AS count FROM authorEarningsLedger l JOIN orders o ON o.id=l.orderId JOIN pointsTransactions p ON p.userId=o.userId AND p.referenceType='order' AND p.referenceId=o.id AND (p.type='refund' OR (p.type='adjust' AND p.amount<0)) WHERE l.authorUserId=${userId} AND ${pointClaimMatch}`);
   if(walletRefunds)blockers.push("UNRECONCILED_WALLET_REFUND");
   if(pointRefunds)blockers.push("UNRECONCILED_POINTS_REFUND");
-  const [row]=await tx.select().from(authorBankProfiles).where(eq(authorBankProfiles.userId,userId)).limit(1);
   let bank:{bankName:string;last4:string;revision:number}|null=null;
   if(row){try{const b=decryptAuthorBankDetails(row.encryptedDetails,userId,row.revision);bank={bankName:b.bankName,last4:b.accountNumber.slice(-4),revision:row.revision};}catch{blockers.push("BANK_UNAVAILABLE");}}
   else blockers.push("BANK_NOT_CONFIGURED");
   const data={userId,receipts,amountSatang:amount,bankRevision:row?.revision??0,unclosed,walletRefunds,pointRefunds,...(unclosedAdjustments?{unclosedAdjustments}:{})};
-  return {...data,bank,blockers,eligibility:payoutEligibility(amount,blockers,new Date()),digest:digest(data),policyEnabled:enabled(),coverage:"prospective_only" as const,transferSupported:false as const};
+  return {...data,bank,blockers,eligibility:payoutEligibility(amount,blockers,now),digest:digest(data),policyEnabled:enabled(),coverage:"prospective_only" as const,transferSupported:false as const};
 }
+// The same bounded input loader and policy are used by both preview/approval and the center.
+// Grouped queries avoid a network round trip per author. The window retains exactly
+// the first MAX+1 unpaid receipts per author; never count a truncated balance as complete.
+async function plans(tx:Tx,userIds:number[],now:Date){
+  const result=new Map<number,ReturnType<typeof buildPlan>>();
+  if(!userIds.length)return result;
+  const ids=idList(userIds),receiptMap=new Map<number,Receipt[]>();
+  if(userIds.length===1){
+    const userId=userIds[0];
+    receiptMap.set(userId,await tx.select({id:authorSettlements.id,amount:effectiveSettlementAmount,digest:authorSettlements.digest,coverage:authorSettlements.coverage,periodStart:authorSettlements.periodStart})
+      .from(authorSettlements).leftJoin(authorPayoutClaims,eq(authorPayoutClaims.settlementId,authorSettlements.id))
+      .where(and(eq(authorSettlements.authorUserId,userId),isNull(authorPayoutClaims.settlementId))).orderBy(asc(authorSettlements.id)).limit(MAX+1));
+  }else{
+    const rows=(await tx.execute(sql`SELECT userId,id,amount,digest,coverage,periodStart FROM (
+      SELECT authorSettlements.authorUserId AS userId,authorSettlements.id AS id,${effectiveSettlementAmount} AS amount,authorSettlements.digest AS digest,authorSettlements.coverage AS coverage,authorSettlements.periodStart AS periodStart,
+      ROW_NUMBER() OVER (PARTITION BY authorSettlements.authorUserId ORDER BY authorSettlements.id) AS rn
+      FROM authorSettlements LEFT JOIN authorPayoutClaims ON authorPayoutClaims.settlementId=authorSettlements.id
+      WHERE authorSettlements.authorUserId IN (${ids}) AND authorPayoutClaims.settlementId IS NULL
+    ) AS bounded WHERE rn<=${MAX+1} ORDER BY userId,id`))[0] as unknown as (Receipt&{userId:number})[];
+    for(const {userId,...r} of rows){const id=Number(userId),bucket=receiptMap.get(id)??[];bucket.push({...r,id:Number(r.id),amount:String(r.amount)});receiptMap.set(id,bucket);}
+  }
+  const unclosed=await groupedCounts(tx,sql`SELECT l.authorUserId AS userId,COUNT(*) AS count FROM authorEarningsReversals r JOIN authorEarningsLedger l ON l.id=r.ledgerId LEFT JOIN authorSettlementEntries e ON e.reversalLedgerId=r.ledgerId WHERE l.authorUserId IN (${ids}) AND e.id IS NULL GROUP BY l.authorUserId`);
+  const unclosedAdjustments=await groupedCounts(tx,sql`SELECT l.authorUserId AS userId,COUNT(*) AS count FROM authorAdjustmentLines a JOIN authorEarningsLedger l ON l.id=a.ledgerId LEFT JOIN authorAdjustmentSettlementEntries m ON m.lineId=a.id WHERE l.authorUserId IN (${ids}) AND m.lineId IS NULL GROUP BY l.authorUserId`);
+  // Start from actual refunds, not the potentially huge debit x ledger join.
+  // The two disjoint reference types preserve the original ownership fallback
+  // and shared claim match contract; COUNT DISTINCT keeps multi-line refunds exact.
+  const walletRefunds=await groupedCounts(tx,sql`SELECT userId,COUNT(DISTINCT refundId) AS count FROM (
+    SELECT l.authorUserId AS userId,r.id AS refundId FROM walletTransactions r
+    STRAIGHT_JOIN authorEarningsLedger l ON l.sourceType='order_item' AND l.orderId=r.referenceId
+    LEFT JOIN orders o ON o.id=l.orderId
+    LEFT JOIN walletTransactions d ON d.id=l.walletTransactionId
+    LEFT JOIN authorEarningsReversals rev ON rev.ledgerId=l.id AND rev.refundTransactionId=r.id
+    WHERE r.type='refund' AND r.referenceType='order' AND l.authorUserId IN (${ids})
+      AND r.userId=COALESCE(d.userId,o.userId) AND rev.ledgerId IS NULL AND ${walletClaimMatch}
+    UNION ALL
+    SELECT l.authorUserId AS userId,r.id AS refundId FROM walletTransactions r
+    STRAIGHT_JOIN authorEarningsLedger l ON l.sourceType='wallet_chapter' AND l.episodeId=r.referenceId
+    LEFT JOIN episodePurchases ep ON ep.id=l.sourceId
+    LEFT JOIN walletTransactions d ON d.id=l.walletTransactionId
+    LEFT JOIN authorEarningsReversals rev ON rev.ledgerId=l.id AND rev.refundTransactionId=r.id
+    WHERE r.type='refund' AND r.referenceType='episode_purchase' AND l.authorUserId IN (${ids})
+      AND r.userId=COALESCE(d.userId,ep.userId) AND rev.ledgerId IS NULL AND ${walletClaimMatch}
+  ) AS matches GROUP BY userId`);
+  const pointRefunds=await groupedCounts(tx,sql`SELECT l.authorUserId AS userId,COUNT(DISTINCT p.id) AS count FROM authorEarningsLedger l JOIN orders o ON o.id=l.orderId JOIN pointsTransactions p ON p.userId=o.userId AND p.referenceType='order' AND p.referenceId=o.id AND (p.type='refund' OR (p.type='adjust' AND p.amount<0)) WHERE l.authorUserId IN (${ids}) AND ${pointClaimMatch} GROUP BY l.authorUserId`);
+  const banks=new Map((await tx.select().from(authorBankProfiles).where(inArray(authorBankProfiles.userId,userIds))).map(r=>[r.userId,r]));
+  for(const id of userIds)result.set(id,buildPlan(id,receiptMap.get(id)??[],banks.get(id),unclosed.get(id)??0,unclosedAdjustments.get(id)??0,walletRefunds.get(id)??0,pointRefunds.get(id)??0,now));
+  return result;
+}
+async function plan(tx:Tx,userId:number,now=new Date()){return (await plans(tx,[userId],now)).get(userId)!;}
 async function active(tx:Tx,userId:number){
   const rows=await tx.select({id:authorPayoutReviews.id}).from(authorPayoutReviews)
     .leftJoin(authorPayoutEvents,and(eq(authorPayoutEvents.reviewId,authorPayoutReviews.id),eq(authorPayoutEvents.stage,"terminal")))
@@ -173,4 +213,43 @@ export async function ownHistory(userId:number,beforeId?:number){
     // Author receives only own amounts/status/time, no actors, bank revision, digest or evidence reference.
     return {accountId:userId,nextCursor:h.nextCursor,rows:h.rows.map(r=>({id:r.id,amountSatang:r.amountSatang,status:r.status,createdAt:r.createdAt,approvedAt:r.approvedAt,paidAt:r.paidAt,settlementCount:r.settlementCount})),transferSupported:false as const};
   });
+}
+
+export function center(actor:number){
+  return admin(actor,undefined,async tx=>{
+    const now=new Date(),schedule=payoutSchedule(now),policyEnabled=enabled();
+    // Limit the whole snapshot, not the displayed page. Never report truncated totals.
+    const authors=await tx.select({userId:users.id,name:users.name,penName:users.authorName}).from(users).where(eq(users.role,"author")).orderBy(asc(users.id)).limit(PAYOUT_CENTER_LIMIT+1);
+    if(authors.length>PAYOUT_CENTER_LIMIT)return {scopeExceeded:true as const,limit:PAYOUT_CENTER_LIMIT,rows:[] as CenterRow[],summary:null,schedule,policyEnabled};
+    const rows:CenterRow[]=[];
+    const userIds=authors.map(a=>a.userId);
+    if(userIds.length){
+      const ids=idList(userIds);
+      // Current role and merge checks are bounded and batched. Shared user locks
+      // are the same merge contact point used by the delivery guard; no account writes.
+      const current=(await tx.execute(sql`SELECT id FROM users WHERE id IN (${ids}) AND role='author' ORDER BY id LOCK IN SHARE MODE`))[0] as unknown as {id:number}[];
+      if(current.length!==userIds.length)conflict("PAYOUT_CENTER_REFRESH_REQUIRED");
+      const mergeCases=(await tx.execute(sql`SELECT sourceUserId AS userId FROM accountMergeCases WHERE sourceUserId IN (${ids}) LOCK IN SHARE MODE`))[0] as unknown as {userId:number}[];
+      const donors=(await tx.execute(sql`SELECT donorUserId AS userId FROM accountMergeCompensations WHERE donorUserId IN (${ids}) AND status='completed' LOCK IN SHARE MODE`))[0] as unknown as {userId:number}[];
+      const guarded=new Set<number>();
+      for(const id of Array.from(new Set([...mergeCases,...donors].map(r=>Number(r.userId))))){
+        if((await db.readAccountMergeDeliveryBlock(id,tx)).blocked)guarded.add(id);
+      }
+      const all=await plans(tx,userIds,now);
+      const activeRows=(await tx.execute(sql`SELECT r.authorUserId AS userId,COUNT(*) AS count,MIN(r.digest) AS digest,MAX(CASE WHEN approval.reviewId IS NULL THEN 0 ELSE 1 END) AS approved
+        FROM authorPayoutReviews r LEFT JOIN authorPayoutEvents terminal ON terminal.reviewId=r.id AND terminal.stage='terminal'
+        LEFT JOIN authorPayoutEvents approval ON approval.reviewId=r.id AND approval.stage='approval'
+        WHERE r.authorUserId IN (${ids}) AND terminal.reviewId IS NULL GROUP BY r.authorUserId`))[0] as unknown as {userId:number;count:number|string;digest:string;approved:number|string}[];
+      const activeByUser=new Map(activeRows.map(r=>[Number(r.userId),r]));
+      for(const author of authors){
+        const p=all.get(author.userId)!,review=activeByUser.get(author.userId),blockers=[...p.blockers];
+        if(guarded.has(author.userId))blockers.push("ACCOUNT_MERGE_GUARD");
+        if(review&&Number(review.count)>1)blockers.push("MULTIPLE_ACTIVE_REVIEWS");
+        if(review&&review.digest!==p.digest)blockers.push("PAYOUT_REVIEW_STALE");
+        const partial=blockers.includes("PAYOUT_BATCH_LIMIT");
+        rows.push({...author,amountSatang:partial?null:p.amountSatang,unpaidCount:p.receipts.length,status:partial?"held":centerStatus(p.amountSatang,p.eligibility.status,blockers),blockers,activeStatus:review?(Number(review.approved)?"approved":"reviewed"):null});
+      }
+    }
+    return {scopeExceeded:false as const,limit:PAYOUT_CENTER_LIMIT,rows,summary:summarizeCenter(rows),schedule,policyEnabled};
+  },true);
 }
