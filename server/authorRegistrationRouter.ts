@@ -9,9 +9,10 @@ import { getAdminAuthorProfile, revealAdminAuthorBankAccount } from "./services/
 import { getAdminAuthorRate,scheduleAuthorRate } from "./services/authorRevenueRates";
 import {readAdminAuthorEarnings,readAdminEarningsReview} from "./services/authorEarningsLedger";
 
-import {previewAuthorSettlement,closeAuthorSettlement,listAuthorSettlements,previewAuthorRefund,importAuthorRefund,readSettlementEntries,auditAuthorRefund} from "./services/authorSettlements";
+import {previewAuthorSettlement,closeAuthorSettlement,listAuthorSettlements,previewAuthorRefund,importAuthorRefund,readSettlementEntries,auditAuthorRefund,authorSettlementPeriodPage,closeAuthorSettlementBulk} from "./services/authorSettlements";
 import {adjustmentInput} from "./services/authorAdjustmentDomain";
 import {previewAdjustment,recordAdjustment} from "./services/authorAdjustments";
+import {SETTLEMENT_BULK_LIMIT} from "../shared/authorPayoutPeriods";
 const settlementPeriod=z.string().regex(/^\d{4}-(?:0[1-9]|1[0-2])-(?:01|16)$/);
 const receiptDigest=z.string().regex(/^[a-f0-9]{64}$/);
 
@@ -35,6 +36,8 @@ export const authorRegistrationRouter = router({
   scheduleRate:adminProcedure.input(binding.extend({userId:z.number().int().positive(),shareBps:z.number().int().min(0).max(10000),expectedRevision:z.number().int().min(0).max(2147483647),expectedEffectiveDate:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),confirmed:z.literal(true)})).mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return scheduleAuthorRate(ctx.user.id,input);}),
   earningsLedger:adminProcedure.input(binding.extend({userId:z.number().int().positive(),periodStart:z.string().regex(/^\d{4}-(?:0[1-9]|1[0-2])-(?:01|16)$/),beforeId:z.number().int().positive().optional()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return readAdminAuthorEarnings(ctx.user.id,input);}),
   earningsReview:adminProcedure.input(binding.extend({periodStart:z.string().regex(/^\d{4}-(?:0[1-9]|1[0-2])-(?:01|16)$/),beforeId:z.number().int().positive().optional()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return readAdminEarningsReview(ctx.user.id,input);}),
+  settlementPeriodPage:adminProcedure.input(binding.extend({periodStart:settlementPeriod.optional(),afterId:z.number().int().positive().max(2147483647).optional()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return authorSettlementPeriodPage(ctx.user.id,input);}),
+  settlementBulkClose:adminProcedure.input(binding.extend({periodStart:settlementPeriod,items:z.array(z.object({userId:z.number().int().positive().max(2147483647),expectedDigest:receiptDigest}).strict()).min(1).max(SETTLEMENT_BULK_LIMIT),confirmed:z.literal(true),acknowledgeProspective:z.literal(true),acknowledgeUnattributed:z.literal(true)})).mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return closeAuthorSettlementBulk(ctx.user.id,input);}),
   settlementPreview:adminProcedure.input(binding.extend({userId:z.number().int().positive(),periodStart:settlementPeriod})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return previewAuthorSettlement(ctx.user.id,input.userId,input.periodStart);}),
   settlementClose:adminProcedure.input(binding.extend({userId:z.number().int().positive(),periodStart:settlementPeriod,expectedDigest:receiptDigest,confirmed:z.literal(true),acknowledgeProspective:z.literal(true),acknowledgeUnattributed:z.literal(true)})).mutation(({ctx,input})=>{bind(ctx,input.expectedAccountId);return closeAuthorSettlement(ctx.user.id,input);}),
   settlementHistory:adminProcedure.input(binding.extend({userId:z.number().int().positive(),beforeId:z.number().int().positive().optional()})).query(({ctx,input})=>{bind(ctx,input.expectedAccountId);return listAuthorSettlements(ctx.user.id,input.userId,input.beforeId);}),

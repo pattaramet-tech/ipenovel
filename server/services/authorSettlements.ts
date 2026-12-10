@@ -1,12 +1,14 @@
-import {and,asc,desc,eq,inArray,isNull,lte,lt,sql} from "drizzle-orm";
+import {and,asc,desc,eq,inArray,isNull,lte,lt,gt,or,exists,sql} from "drizzle-orm";
 import {TRPCError} from "@trpc/server";
-import {authorEarningsLedger as ledger,authorEarningsReversals,authorSettlements,authorSettlementEntries,episodePurchases,orders,orderItems,payments,walletTransactions,pointsTransactions,authorPayoutClaims,authorAdjustmentLines,authorAdjustmentSettlementEntries,authorAdjustmentEvents} from "../../drizzle/schema";
+import {authorEarningsLedger as ledger,authorEarningsReversals,authorSettlements,authorSettlementEntries,episodePurchases,orders,orderItems,payments,walletTransactions,pointsTransactions,authorPayoutClaims,authorAdjustmentLines,authorAdjustmentSettlementEntries,authorAdjustmentEvents,users} from "../../drizzle/schema";
 import * as db from "../db";
 import {satang} from "./financialAnalyticsDomain";
 import {earningsPeriod,allocateEarningsOrder} from "./authorEarningsDomain";
 import {assessRefundEvidence,MAX_REFUND_EVIDENCE,type RefundEvidence} from "./authorRefundEvidenceDomain";
 import {canClosePeriod,digest,MAX_SETTLEMENT_ENTRIES,periodEnd,SETTLEMENT_COVERAGE,settlementTotals} from "./authorSettlementDomain";
 import {adjustmentTotals,effectiveReceipt,unallocatedAdjustments,walletClaimMatch,pointClaimMatch} from "./authorAdjustmentSettlement";
+import {payoutSchedule} from "./authorPayoutPolicy";
+import {SETTLEMENT_PAGE_SIZE,SETTLEMENT_BULK_LIMIT} from "../../shared/authorPayoutPeriods";
 import {retryEarningsDeadlock} from "./earningsDeadlockRetry";
 
 type Database=NonNullable<Awaited<ReturnType<typeof db.getDb>>>;
@@ -50,16 +52,26 @@ async function previewInTx(tx:Transaction,userId:number,periodStart:string,now:D
   if(sales.length+reversals.length+adjustments.length>MAX_SETTLEMENT_ENTRIES)conflict("SETTLEMENT_BATCH_LIMIT");
   // Inspect ALL of the author's historical sales, including already settled.
   // Unknown, partial or duplicate wallet refunds remain blockers.
+  // Equivalent disjoint reference branches, as in the payout planner.
+  // Start with refund movements instead of joining every debit against every sale.
   const [refunds]=((await tx.execute(sql`
-    SELECT COUNT(DISTINCT r.id) AS count FROM authorEarningsLedger l
-    LEFT JOIN orders o ON l.sourceType='order_item' AND o.id=l.orderId
-    LEFT JOIN episodePurchases ep ON l.sourceType='wallet_chapter' AND ep.id=l.sourceId
-    LEFT JOIN walletTransactions d ON d.id=l.walletTransactionId
-    JOIN walletTransactions r ON r.type='refund' AND (
-      (l.sourceType='order_item' AND r.referenceType='order' AND r.referenceId=l.orderId AND r.userId=COALESCE(d.userId,o.userId))
-      OR (l.sourceType='wallet_chapter' AND r.referenceType='episode_purchase' AND r.referenceId=l.episodeId AND r.userId=COALESCE(d.userId,ep.userId)))
-    LEFT JOIN authorEarningsReversals rev ON rev.ledgerId=l.id AND rev.refundTransactionId=r.id
-    WHERE l.authorUserId=${userId} AND l.periodStart<=${periodStart} AND r.createdAt<FROM_UNIXTIME(${cutoffSeconds(end)}) AND rev.ledgerId IS NULL AND ${walletClaimMatch}
+    SELECT COUNT(DISTINCT refundId) AS count FROM (
+      SELECT r.id AS refundId FROM walletTransactions r
+      STRAIGHT_JOIN authorEarningsLedger l ON l.sourceType='order_item' AND l.orderId=r.referenceId
+      LEFT JOIN orders o ON o.id=l.orderId
+      LEFT JOIN walletTransactions d ON d.id=l.walletTransactionId
+      LEFT JOIN authorEarningsReversals rev ON rev.ledgerId=l.id AND rev.refundTransactionId=r.id
+      WHERE r.type='refund' AND r.referenceType='order' AND r.userId=COALESCE(d.userId,o.userId)
+        AND l.authorUserId=${userId} AND l.periodStart<=${periodStart} AND r.createdAt<FROM_UNIXTIME(${cutoffSeconds(end)}) AND rev.ledgerId IS NULL AND ${walletClaimMatch}
+      UNION ALL
+      SELECT r.id AS refundId FROM walletTransactions r
+      STRAIGHT_JOIN authorEarningsLedger l ON l.sourceType='wallet_chapter' AND l.episodeId=r.referenceId
+      LEFT JOIN episodePurchases ep ON ep.id=l.sourceId
+      LEFT JOIN walletTransactions d ON d.id=l.walletTransactionId
+      LEFT JOIN authorEarningsReversals rev ON rev.ledgerId=l.id AND rev.refundTransactionId=r.id
+      WHERE r.type='refund' AND r.referenceType='episode_purchase' AND r.userId=COALESCE(d.userId,ep.userId)
+        AND l.authorUserId=${userId} AND l.periodStart<=${periodStart} AND r.createdAt<FROM_UNIXTIME(${cutoffSeconds(end)}) AND rev.ledgerId IS NULL AND ${walletClaimMatch}
+    ) AS matches
   `))[0] as unknown as {count:number|string}[]);
   const [pointRefunds]=((await tx.execute(sql`
     SELECT COUNT(DISTINCT p.id) AS count FROM authorEarningsLedger l
@@ -88,20 +100,27 @@ export async function previewAuthorSettlement(actorAdminId:number,userId:number,
     return {closed:p.closed,closedAdjustment:p.closed?await effectiveReceipt(tx,p.closed):null,preview:p.preview,payoutReady:false as const};
   });
 }
-export async function closeAuthorSettlement(actorAdminId:number,input:{userId:number;periodStart:string;expectedDigest:string;confirmed:true;acknowledgeProspective:true;acknowledgeUnattributed:true}){
+type CloseConfirmation={confirmed:true;acknowledgeProspective:true;acknowledgeUnattributed:true};
+type PreparedSettlement=Awaited<ReturnType<typeof previewInTx>>;
+function assertConfirmation(input:CloseConfirmation){
   if(input.confirmed!==true||input.acknowledgeProspective!==true||input.acknowledgeUnattributed!==true)throw new TRPCError({code:"BAD_REQUEST"});
-  const {userId,periodStart}=input;
-  const conn=await database();
-  return retryEarningsDeadlock(()=>conn.transaction(async tx=>{
-    await authorize(tx,actorAdminId,[userId]);
-    const p=await previewInTx(tx,userId,periodStart,new Date());
+}
+function validateClose(p:PreparedSettlement,expectedDigest:string){
+  if(p.closed){
+    if(p.closed.digest!==expectedDigest)conflict("PERIOD_ALREADY_CLOSED");
+    return;
+  }
+  const v=p.preview!;
+  if(v.blockers.length)conflict(v.blockers[0]);
+  if(v.digest!==expectedDigest)conflict("SETTLEMENT_PREVIEW_CHANGED");
+  if(!v.firstCapturedAt)conflict("NO_UNALLOCATED_EVIDENCE");
+}
+async function persistClose(tx:Transaction,actorAdminId:number,p:PreparedSettlement,expectedDigest:string){
+  validateClose(p,expectedDigest);
     if(p.closed){
-      if(p.closed.digest!==input.expectedDigest)conflict("PERIOD_ALREADY_CLOSED");
       return {settlement:p.closed,adjustment:await effectiveReceipt(tx,p.closed),replayed:true,payoutReady:false as const};
     }
     const v=p.preview!;
-    if(v.blockers.length)conflict(v.blockers[0]);
-    if(v.digest!==input.expectedDigest)conflict("SETTLEMENT_PREVIEW_CHANGED");
     if(!v.firstCapturedAt)conflict("NO_UNALLOCATED_EVIDENCE");
     const {blockers,payoutReady,previousPeriod,unreconciledWalletRefundCount,unreconciledPointsRefundCount,adjustmentCount,adjustmentCashSatang,adjustmentAuthorSatang,adjustmentWebsiteSatang,adjustmentPointReturnHundredths,adjustmentPointClawbackHundredths,effectiveSettledAuthorSatang,...receipt}=v;
     const [{id}]=await tx.insert(authorSettlements).values({...receipt,firstCapturedAt:v.firstCapturedAt,actorAdminId}).$returningId();
@@ -110,7 +129,82 @@ export async function closeAuthorSettlement(actorAdminId:number,input:{userId:nu
     for(let i=0;i<p.adjustments.length;i+=250)await tx.insert(authorAdjustmentSettlementEntries).values(p.adjustments.slice(i,i+250).map(a=>({lineId:a.line.id,settlementId:id})));
     const [saved]=await tx.select().from(authorSettlements).where(eq(authorSettlements.id,id));
     return {settlement:saved,adjustment:await effectiveReceipt(tx,saved),replayed:false,payoutReady:false as const};
+}
+export async function closeAuthorSettlement(actorAdminId:number,input:CloseConfirmation&{userId:number;periodStart:string;expectedDigest:string}){
+  assertConfirmation(input);
+  const conn=await database();
+  return retryEarningsDeadlock(()=>conn.transaction(async tx=>{
+    await authorize(tx,actorAdminId,[input.userId]);
+    const p=await previewInTx(tx,input.userId,input.periodStart,new Date());
+    return persistClose(tx,actorAdminId,p,input.expectedDigest);
   }));
+}
+// All-or-nothing batch: same canonical receipt writer, sorted account locks,
+// fresh previews under those locks, and a combined entry budget before writes.
+export async function closeAuthorSettlementBulk(actorAdminId:number,input:CloseConfirmation&{periodStart:string;items:{userId:number;expectedDigest:string}[]}){
+  assertConfirmation(input);
+  validPeriod(input.periodStart);
+  const items=[...input.items].sort((a,b)=>a.userId-b.userId);
+  if(!items.length||items.length>SETTLEMENT_BULK_LIMIT||new Set(items.map(i=>i.userId)).size!==items.length||items.some(i=>!Number.isSafeInteger(i.userId)||i.userId<1||i.userId>2147483647||!/^[a-f0-9]{64}$/.test(i.expectedDigest)))throw new TRPCError({code:"BAD_REQUEST",message:"INVALID_SETTLEMENT_BATCH"});
+  const conn=await database();
+  return retryEarningsDeadlock(()=>conn.transaction(async tx=>{
+    await authorize(tx,actorAdminId,items.map(i=>i.userId));
+    const now=new Date(),prepared:{item:typeof items[number];p:PreparedSettlement}[]=[];
+    let entryCount=0;
+    for(const item of items){
+      const p=await previewInTx(tx,item.userId,input.periodStart,now);
+      validateClose(p,item.expectedDigest);
+      entryCount+=p.sales.length+p.reversals.length+p.adjustments.length;
+      if(entryCount>MAX_SETTLEMENT_ENTRIES)conflict("SETTLEMENT_BULK_ENTRY_LIMIT");
+      prepared.push({item,p});
+    }
+    const rows=[];
+    for(const {item,p} of prepared){
+      const result=await persistClose(tx,actorAdminId,p,item.expectedDigest);
+      rows.push({userId:item.userId,settlementId:result.settlement.id,replayed:result.replayed,amountSatang:result.adjustment.effectiveSettledAuthorSatang});
+    }
+    return {periodStart:input.periodStart,rows,payoutReady:false as const};
+  }));
+}
+export async function authorSettlementPeriodPage(actorAdminId:number,input:{periodStart?:string;afterId?:number}){
+  const now=new Date(),currentPeriod=earningsPeriod(now);
+  const previousPeriod=earningsPeriod(new Date(new Date(currentPeriod+"T00:00:00+07:00").getTime()-1));
+  const periodStart=input.periodStart??previousPeriod,end=validPeriod(periodStart);
+  const conn=await database();
+  // Do not hide historic receipts or former authors simply because their role changed.
+  const candidates=await conn.transaction(async tx=>{
+    await authorize(tx,actorAdminId,[]);
+    return tx.select({userId:users.id,name:users.name,penName:users.authorName}).from(users)
+      .where(and(input.afterId===undefined?undefined:gt(users.id,input.afterId),or(eq(users.role,"author"),
+        exists(tx.select({id:ledger.id}).from(ledger).where(and(eq(ledger.authorUserId,users.id),eq(ledger.attribution,"author")))),
+        exists(tx.select({id:authorSettlements.id}).from(authorSettlements).where(eq(authorSettlements.authorUserId,users.id))))))
+      .orderBy(asc(users.id)).limit(SETTLEMENT_PAGE_SIZE+1);
+  });
+  const visible=candidates.slice(0,SETTLEMENT_PAGE_SIZE);
+  const rows=[];
+  // Each author uses the canonical preview authorization and transaction.
+  // This is a paged inspection, NOT a cross-author accounting snapshot.
+  // Bulk confirmation must revalidate all selected digests atomically.
+  for(const author of visible){
+    try{
+      const p=await retryEarningsDeadlock(()=>previewAuthorSettlement(actorAdminId,author.userId,periodStart));
+      const v=p.closedAdjustment??p.preview;
+      rows.push({...author,settlementId:p.closed?.id??null,
+        status:p.closed?"closed" as const:p.preview!.blockers.length?"held" as const:"ready" as const,
+        grossSatang:v?.grossSatang??null,netSatang:v?.netSatang??null,amountSatang:v?.effectiveSettledAuthorSatang??null,
+        saleCount:v?.saleCount??null,reversalCount:v?.reversalCount??null,adjustmentCount:v?.adjustmentCount??null,
+        unresolvedAttributionCount:v?.unresolvedAttributionCount??null,
+        blockers:p.preview?.blockers??[],expectedDigest:p.closed?null:p.preview?.digest??null});
+    }catch(e){
+      const targetGuard=author.userId!==actorAdminId&&((e instanceof db.AccountMergeWriteGuardError&&e.sourceUserId===author.userId)||(e instanceof db.AccountMergeCompensationDonorGuardError&&e.donorUserId===author.userId));
+      const known=targetGuard?"ACCOUNT_MERGE_GUARD":
+        e instanceof TRPCError&&e.code==="CONFLICT"&&e.message==="SETTLEMENT_BATCH_LIMIT"?e.message:null;
+      if(!known)throw e;
+      // Never turn an unknown/limited amount into zero.
+      rows.push({...author,settlementId:null,status:"held" as const,grossSatang:null,netSatang:null,amountSatang:null,saleCount:null,reversalCount:null,adjustmentCount:null,unresolvedAttributionCount:null,blockers:[known],expectedDigest:null});
+    }
+  }
+  return {periodStart,periodEnd:end,currentPeriod,previousPeriod,canClose:canClosePeriod(periodStart,now),schedule:payoutSchedule(now),rows,nextCursor:candidates.length>SETTLEMENT_PAGE_SIZE?visible[visible.length-1].userId:null,payoutReady:false as const};
 }
 export async function listAuthorSettlements(actorAdminId:number,userId:number,beforeId?:number){
   const conn=await database();

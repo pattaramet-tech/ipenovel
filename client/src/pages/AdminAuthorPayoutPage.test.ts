@@ -2,12 +2,17 @@
 import React,{createElement} from "react";
 import {render,cleanup,screen,fireEvent} from "@testing-library/react";
 import {beforeEach,afterEach,it,describe,expect,vi} from "vitest";
+const periodState=vi.hoisted(()=>({open:false,digest:"a".repeat(64),bulk:vi.fn(),page:vi.fn()}));
 const state=vi.hoisted(()=>({role:"admin",id:9,enabled:false,active:false as boolean|string,stale:false,payoutDay:true,blockers:[] as string[],queueState:"ready",historyState:"ready",mineState:"ready",review:vi.fn(),approve:vi.fn(),cancel:vi.fn(),record:vi.fn(),preview:vi.fn(),mine:vi.fn()}));
 vi.mock("@/_core/hooks/useAuth",()=>({useAuth:()=>({user:{id:state.id,role:state.role},loading:false})}));
 vi.mock("@/components/AdminLayout",()=>({default:({children}:any)=>children}));
 vi.mock("wouter",()=>({Link:({href,children}:any)=>React.createElement("a",{href},children)}));
 vi.mock("@/lib/trpc",()=>({trpc:{
   useUtils:()=>({authorPayout:{queue:{invalidate:vi.fn()},center:{invalidate:vi.fn()}}}),
+  authorRegistration:{
+    settlementPeriodPage:{useQuery:(input:any)=>{periodState.page(input);const periodStart=input.periodStart??"2026-11-16";const canClose=!periodState.open&&periodStart!=="2026-12-01";return {data:{periodStart,periodEnd:"2026-12-01",currentPeriod:"2026-12-01",previousPeriod:"2026-11-16",canClose,schedule:{nextPayoutDate:"2026-12-16"},nextCursor:input.afterId?null:22,rows:input.afterId?[]:[{userId:21,name:"Ready Author",penName:null,status:"ready",settlementId:null,grossSatang:"10000",netSatang:"10000",amountSatang:"5000",saleCount:1,reversalCount:0,adjustmentCount:0,unresolvedAttributionCount:0,blockers:[],expectedDigest:periodState.digest},{userId:22,name:"Held Author",penName:null,status:"held",settlementId:null,grossSatang:"0",netSatang:"0",amountSatang:null,saleCount:null,reversalCount:null,adjustmentCount:null,unresolvedAttributionCount:null,blockers:["SETTLEMENT_BATCH_LIMIT"],expectedDigest:null}]},isFetching:false,isError:false,refetch:vi.fn()}}},
+    settlementBulkClose:{useMutation:()=>({mutate:periodState.bulk,isPending:false})}
+  },
   authorPayout:{
     center:{useQuery:()=>({data:{scopeExceeded:false,limit:100,policyEnabled:state.enabled,schedule:{nextPayoutDate:"2026-12-16"},summary:{eligibleCount:1,totals:{accumulated:"10000",eligible:"10000",carryForward:"0",held:"0",negative:"0"}},rows:state.queueState==="empty"?[]:[{userId:21,name:"Fixture Author",penName:null,amountSatang:"10000",unpaidCount:2,status:"eligible",blockers:[],activeStatus:null}]},isFetching:state.queueState==="loading",isError:state.queueState==="error",refetch:vi.fn()})},
     queue:{useQuery:()=>({data:{rows:state.queueState==="empty"?[]:[{userId:21,name:"Fixture Author",penName:null,amountSatang:"10000",unpaidCount:2}],nextCursor:null},isFetching:state.queueState==="loading",isError:state.queueState==="error",refetch:vi.fn()})},
@@ -91,5 +96,27 @@ describe("payout UI guards",()=>{
     expect(screen.getByText("บันทึกการโอนภายนอกแล้ว")).toBeTruthy();
     view.rerender(createElement(AuthorPayoutHistory,{accountId:22}));
     expect(screen.queryByText("บันทึกการโอนภายนอกแล้ว")).toBeNull();
+  });
+  it("AUTHOR-14B selects only ready rows and binds batch confirmation to period and exact digests",()=>{
+    Object.assign(periodState,{open:false,digest:"a".repeat(64)});periodState.bulk.mockClear();
+    const view=render(createElement(AdminAuthorPayoutPage));
+    fireEvent.click(button("จัดการรอบปิดงวด"));
+    expect(button("ยืนยันปิดงวดที่เลือก").disabled).toBe(true);
+    expect((screen.getByLabelText("เลือกนักเขียน 22") as HTMLInputElement).disabled).toBe(true);
+    fireEvent.click(button("เลือกพร้อมปิดในหน้านี้"));
+    const ack=screen.getByRole("checkbox",{name:/ตรวจ Preview ล่าสุด/});
+    fireEvent.click(ack);expect(button("ยืนยันปิดงวดที่เลือก").disabled).toBe(false);
+    periodState.digest="b".repeat(64);view.rerender(createElement(AdminAuthorPayoutPage));
+    expect(button("ยืนยันปิดงวดที่เลือก").disabled).toBe(true);
+    fireEvent.click(button("เลือกพร้อมปิดในหน้านี้"));
+    fireEvent.click(screen.getByRole("checkbox",{name:/ตรวจ Preview ล่าสุด/}));
+    fireEvent.click(button("ยืนยันปิดงวดที่เลือก"));
+    expect(periodState.bulk).toHaveBeenCalledWith({expectedAccountId:9,periodStart:"2026-11-16",items:[{userId:21,expectedDigest:"b".repeat(64)}],confirmed:true,acknowledgeProspective:true,acknowledgeUnattributed:true});
+    fireEvent.click(button("ถัดไป"));
+    expect(periodState.page).toHaveBeenLastCalledWith(expect.objectContaining({afterId:22}));
+    expect(button("ยืนยันปิดงวดที่เลือก").disabled).toBe(true);
+    fireEvent.click(button("รอบปัจจุบัน"));
+    expect(button("เลือกพร้อมปิดในหน้านี้").disabled).toBe(true);
+    expect(button("ยืนยันปิดงวดที่เลือก").disabled).toBe(true);
   });
 });
