@@ -38,9 +38,12 @@ imports `server/workspace/*` (isolation static test).
 Deny policy mirrors the app's tRPC surface: **out-of-tenant and nonexistent ids
 both answer the fixed in-band NOT_FOUND tool failure** (`isError:true`,
 `structuredContent:null`, text `NOT_FOUND`) — no existence oracle — and are
-audited as `mcp_tool_denied` / reason `TENANT_NOT_FOUND`. Scope/registry denials
-remain protocol-level JSON-RPC `-32000` (`INSUFFICIENT_SCOPE`,
-`UNKNOWN_CAPABILITY`, `CAPABILITY_DISABLED`); malformed args are `-32602`.
+audited as `mcp_tool_denied` / reason `TENANT_NOT_FOUND`. Registry denials
+remain protocol-level JSON-RPC `-32000` (`UNKNOWN_CAPABILITY`,
+`CAPABILITY_DISABLED`); malformed args are `-32602`. *Changed by
+IPE-PLUGIN-002B-R4A:* `INSUFFICIENT_SCOPE` is answered in-band instead - the
+tool is still not run, and the failed tool result carries the authorization
+challenge of the missing scope (`_meta["mcp/www_authenticate"]`).
 Tenant args are strict zod (positive ints, no extra keys) — a client passes
 resource locators, never a userId/authority selector.
 

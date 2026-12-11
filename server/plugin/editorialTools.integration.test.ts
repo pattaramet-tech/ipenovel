@@ -43,6 +43,7 @@ import {
 } from "../../drizzle/schema";
 import { getTestDb } from "../test-helpers/testDb";
 import { createTestNovel, createTestUser, deleteFixtures, uniqueTestTag, type TestUserFixture } from "../test-helpers/fixtures";
+import { readPluginScopeDenial } from "../test-helpers/pluginScopeDenial";
 import { registerPluginFoundationRoutes } from "./oauth/routes";
 import { computePkceS256Challenge, generatePluginOpaqueToken, hashPluginSecret } from "./crypto";
 import { bindPublicationNovel, createWorkspace } from "../workspace/service";
@@ -220,8 +221,15 @@ function readTool(response: { body: Record<string, unknown> | null } | null): To
   if (!result) return { result: null, marker: null, isError: false, errorCode: null };
   const isError = result.isError === true;
   const text = ((result.content as Array<{ text?: string }> | undefined)?.[0]?.text ?? null) as string | null;
+  const structured = (result.structuredContent as Record<string, unknown> | null) ?? null;
+  // R4A: a scope denial is in-band too - a failed tool result whose
+  // structuredContent only names the missing scope. It is reported by
+  // `errorCode`, like the protocol error it replaced, and carries no result.
+  if (isError && structured?.code === "INSUFFICIENT_SCOPE") {
+    return { result: null, marker: null, isError: true, errorCode: "INSUFFICIENT_SCOPE" };
+  }
   return {
-    result: (result.structuredContent as Record<string, unknown> | null) ?? null,
+    result: structured,
     marker: isError ? text : null,
     isError,
     errorCode: isError ? text : null,
@@ -777,7 +785,8 @@ describe("plugin editorial slice (001D)", () => {
       const denied = await callTool(identityOnlyGrant.accessToken, "draft.get", {
         workspaceId: w1.workspaceId, packId: packW1.packId,
       });
-      expect((denied.body!.error as { code: number; data?: { reason?: string } }).data?.reason).toBe("INSUFFICIENT_SCOPE");
+      // R4A: in-band - a failed tool result whose challenge names the missing scope.
+      expect(readPluginScopeDenial(denied.body)).toMatchObject({ code: "INSUFFICIENT_SCOPE", requiredScope: "draft:read" });
       const whoami = readTool(await callTool(identityOnlyGrant.accessToken, "identity.whoami"));
       expect(whoami.result!.userId).toBe(userA.id);
     });
@@ -800,7 +809,7 @@ describe("plugin editorial slice (001D)", () => {
       const run = await callTool(draftReadGrant.accessToken, "checker.run", {
         workspaceId: w1.workspaceId, packId: packW1.packId,
       });
-      expect((run.body!.error as { data?: { reason?: string } }).data?.reason).toBe("INSUFFICIENT_SCOPE");
+      expect(readPluginScopeDenial(run.body)).toMatchObject({ code: "INSUFFICIENT_SCOPE", requiredScope: "checker:run" });
     });
 
     it("revoked token loses every tool immediately (401)", async () => {

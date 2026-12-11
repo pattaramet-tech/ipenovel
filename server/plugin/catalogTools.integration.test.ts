@@ -28,7 +28,11 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 //      pages and refuses a cursor after a change,
 //   9. (R1) the package mapping is read per pair, the sale mode is one rule
 //      for the list, the detail and the scan, and a cut-short inventory is
-//      never reported as complete.
+//      never reported as complete,
+//   10. (R4A) the scope upgrade - a link granted the thirteen scopes of
+//      001B-001E is refused a catalog tool with the challenge of the missing
+//      scope, reaches it again only through a new consent, and the token of
+//      the old link is never widened.
 //
 // Every call goes through the real OAuth flow (authorize -> consent -> token)
 // and the real HTTP transport. Only synthetic rows are used; the describes
@@ -43,6 +47,7 @@ const envSetup = vi.hoisted(() => {
 void envSetup;
 
 import { COOKIE_NAME } from "@shared/const";
+import { ENV } from "../_core/env";
 import { sdk } from "../_core/sdk";
 import {
   categories,
@@ -51,15 +56,23 @@ import {
   novelCategories,
   novels,
   packageChapterMappings,
+  pluginAccessGrants,
   pluginAuditLogs,
   pluginOAuthAuthorizations,
   pluginOAuthClients,
+  pluginRefreshGrants,
   users,
 } from "../../drizzle/schema";
 import { getCategoriesPage, listEpisodeNumberingRows, listPackageChapterMappingPairs } from "../db";
 import { getTestDb } from "../test-helpers/testDb";
 import { createTestUser, deleteFixtures, uniqueTestTag, type TestUserFixture } from "../test-helpers/fixtures";
+import {
+  pluginChallengeParam,
+  pluginScopeDenialChallenge,
+  readPluginScopeDenial,
+} from "../test-helpers/pluginScopeDenial";
 import { episodeEditorRevision } from "../services/episodeEditorRevision";
+import { PLUGIN_CAPABILITIES, type PluginCapability } from "./controlPlane";
 import { registerPluginFoundationRoutes } from "./oauth/routes";
 import { computePkceS256Challenge, generatePluginOpaqueToken, hashPluginSecret } from "./crypto";
 
@@ -151,6 +164,7 @@ type McpBody = Record<string, unknown> & {
     structuredContent?: unknown;
     isError?: boolean;
     tools?: Array<Record<string, unknown>>;
+    _meta?: Record<string, unknown>;
   };
   error?: { code?: number; message?: string; data?: { reason?: string } };
 };
@@ -169,7 +183,10 @@ type ToolRead = {
   result: Record<string, unknown> | null;
   /** In-band failure marker: "NOT_FOUND" | "CONFLICT", or HTTP_<status>. */
   marker: string | null;
-  /** Protocol-level failure reason: "INVALID_PARAMS" | "INSUFFICIENT_SCOPE" | "CATALOG_FORBIDDEN" | ... */
+  /**
+   * Protocol-level failure reason: "INVALID_PARAMS" | "CATALOG_FORBIDDEN" | ...
+   * - and "INSUFFICIENT_SCOPE", which since R4A arrives in-band (see readTool).
+   */
   errorCode: string | null;
   /** The whole JSON-RPC body, for what an answer must not contain. */
   wire: string;
@@ -193,6 +210,12 @@ function readTool(response: { status: number; body: McpBody | null }): ToolRead 
   const isError = result.isError === true;
   const text = (result.content?.[0]?.text ?? null) as string | null;
   const structured = (result.structuredContent as Record<string, unknown> | null) ?? null;
+  // R4A: a scope denial is in-band too - a failed tool result whose
+  // structuredContent only names the missing scope. It is reported by
+  // `errorCode`, like the protocol error it replaced, and carries no result.
+  if (isError && structured?.code === "INSUFFICIENT_SCOPE") {
+    return { result: null, marker: null, errorCode: "INSUFFICIENT_SCOPE", wire };
+  }
   // An in-band failure is reported by `marker` only; `errorCode` stays for
   // protocol-level failures.
   return { result: structured, marker: isError ? text : null, errorCode: null, wire };
@@ -238,12 +261,16 @@ async function beginAuthorize(user: TestUserFixture, client: { clientId: string;
   return { response, verifier, html, error };
 }
 
-/** One real authorize -> consent -> token flow. */
+/**
+ * One real authorize -> consent -> token flow. A declined consent stops at the
+ * redirect (no code to exchange) and returns that redirect's location.
+ */
 async function consent(
   user: TestUserFixture,
   client: { clientId: string; clientSecret: string },
-  scope: string
-): Promise<{ accessToken: string; scope: string; consentHtml: string }> {
+  scope: string,
+  decision: "approve" | "deny" = "approve"
+): Promise<{ accessToken: string; refreshToken: string; scope: string; consentHtml: string; redirect: string }> {
   const state = uniqueTestTag("state");
   const { response, verifier, html } = await beginAuthorize(user, client, scope, state);
   if (response.status !== 200) throw new Error(`authorize answered ${response.status}: ${response.headers.get("location") ?? ""}`);
@@ -254,11 +281,16 @@ async function consent(
       "content-type": "application/x-www-form-urlencoded",
       cookie: `${await sessionCookie(user)}; plugin_oauth_consent_csrf=${csrfToken}`,
     },
-    body: new URLSearchParams({ state, csrfToken, decision: "approve" }).toString(),
+    body: new URLSearchParams({ state, csrfToken, decision }).toString(),
     redirect: "manual",
   });
   expect(consentResponse.status).toBe(302);
-  const code = new URL(consentResponse.headers.get("location") ?? "").searchParams.get("code");
+  const redirect = consentResponse.headers.get("location") ?? "";
+  const code = new URL(redirect).searchParams.get("code");
+  if (decision === "deny") {
+    expect(code).toBeNull();
+    return { accessToken: "", refreshToken: "", scope: "", consentHtml: html, redirect };
+  }
   expect(code).toBeTruthy();
   const tokenResponse = await fetch(`${baseUrl}/api/plugin/oauth/token`, {
     method: "POST",
@@ -270,7 +302,29 @@ async function consent(
   });
   expect(tokenResponse.status).toBe(200);
   const body = (await tokenResponse.json()) as Record<string, unknown>;
-  return { accessToken: String(body.access_token), scope: String(body.scope), consentHtml: html };
+  return {
+    accessToken: String(body.access_token),
+    refreshToken: String(body.refresh_token),
+    scope: String(body.scope),
+    consentHtml: html,
+    redirect,
+  };
+}
+
+/** The token endpoint's refresh grant for one client. */
+async function refresh(
+  client: { clientId: string; clientSecret: string },
+  refreshToken: string
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const response = await fetch(`${baseUrl}/api/plugin/oauth/token`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Basic ${Buffer.from(`${client.clientId}:${client.clientSecret}`).toString("base64")}`,
+    },
+    body: JSON.stringify({ grant_type: "refresh_token", refresh_token: refreshToken }),
+  });
+  return { status: response.status, body: (await response.json()) as Record<string, unknown> };
 }
 
 async function listTools(accessToken: string): Promise<Array<Record<string, unknown>>> {
@@ -664,6 +718,315 @@ describe("002B discovery, consent and scopes", () => {
           expect(read.wire, `${name} with ${held}`).not.toContain(TEXT_SENTINEL);
         }
       }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 1b. (R4A) scope upgrade - a link granted the thirteen scopes of 001B-001E
+//     reaches the catalog tools only through a NEW consent.
+//
+//     Three things could change on an upgrade and only one may: the GRANT of
+//     (user, client) widens when the user consents again; a token keeps the
+//     scope of its own row for as long as it lives, and so does every token
+//     refreshed from it; the client's allowedScopes is never touched (a
+//     client registered with thirteen scopes is refused the three by the
+//     authorize endpoint - see the discovery describe above).
+// ---------------------------------------------------------------------------
+
+/** A scope string in canonical form, so two grants of the same scopes compare equal. */
+function sortedScopes(scope: string): string[] {
+  return scope.split(/\s+/).filter(Boolean).sort();
+}
+
+async function accessTokenScope(token: string): Promise<string | null> {
+  const rows = await getTestDb()
+    .select({ scope: pluginAccessGrants.scope })
+    .from(pluginAccessGrants)
+    .where(eq(pluginAccessGrants.tokenHash, hashPluginSecret(token)));
+  return rows[0]?.scope ?? null;
+}
+
+async function refreshTokenScope(token: string): Promise<string | null> {
+  const rows = await getTestDb()
+    .select({ scope: pluginRefreshGrants.scope })
+    .from(pluginRefreshGrants)
+    .where(eq(pluginRefreshGrants.tokenHash, hashPluginSecret(token)));
+  return rows[0]?.scope ?? null;
+}
+
+async function grantScopeOf(userId: number, clientId: string): Promise<string | null> {
+  const rows = await getTestDb()
+    .select({ scope: pluginOAuthAuthorizations.scope })
+    .from(pluginOAuthAuthorizations)
+    .where(and(eq(pluginOAuthAuthorizations.userId, userId), eq(pluginOAuthAuthorizations.clientId, clientId)));
+  expect(rows).toHaveLength(1);
+  return rows[0]?.scope ?? null;
+}
+
+async function accessTokenCount(clientId: string): Promise<number> {
+  const rows = await getTestDb()
+    .select({ count: sql<number>`count(*)` })
+    .from(pluginAccessGrants)
+    .where(eq(pluginAccessGrants.clientId, clientId));
+  return Number(rows[0]?.count ?? 0);
+}
+
+describe("R4A scope upgrade - thirteen scopes to sixteen, through a new consent only", () => {
+  const PUBLIC_BASE_URL = "https://ipenovel.example";
+  const METADATA_URL = `${PUBLIC_BASE_URL}/.well-known/oauth-protected-resource/api/plugin/mcp`;
+  let configuredBaseUrl = "";
+
+  beforeAll(() => {
+    // The challenges point at the protected-resource document, which exists
+    // only while the deployment's public base URL is configured.
+    configuredBaseUrl = ENV.pluginPublicBaseUrl;
+    ENV.pluginPublicBaseUrl = PUBLIC_BASE_URL;
+  });
+
+  afterAll(() => {
+    ENV.pluginPublicBaseUrl = configuredBaseUrl;
+  });
+
+  const callNovelList = (accessToken: string) => mcp(accessToken, "tools/call", { name: "catalog.novel.list", arguments: {} });
+  const refusedCatalogRead = (body: McpBody | null) => readPluginScopeDenial(body);
+
+  it("a link granted before 002B is refused a catalog tool by a failed tool result that challenges exactly the missing scope", async () => {
+    const client = await createTestPluginClient(ALL_SCOPES);
+    const old = await consent(f.admin, client, OLD_SCOPES);
+    expect(sortedScopes(old.scope)).toEqual(sortedScopes(OLD_SCOPES));
+
+    const response = await callNovelList(old.accessToken);
+    expect(response.status).toBe(200);
+    const denial = refusedCatalogRead(response.body);
+    expect(denial).toMatchObject({ code: "INSUFFICIENT_SCOPE", requiredScope: "catalog:read" });
+    const challenge = pluginScopeDenialChallenge(denial!);
+    expect(challenge.startsWith("Bearer ")).toBe(true);
+    expect(pluginChallengeParam(challenge, "error")).toBe("insufficient_scope");
+    expect(pluginChallengeParam(challenge, "scope")).toBe("catalog:read");
+    expect(pluginChallengeParam(challenge, "resource_metadata")).toBe(METADATA_URL);
+    expect(pluginChallengeParam(challenge, "error_description")).not.toBeNull();
+    // The tool did not run: no JSON-RPC error, no catalog data on the wire.
+    expect(response.body!.error).toBeUndefined();
+    expect(response.body!.result!.structuredContent).toEqual({ code: "INSUFFICIENT_SCOPE", requiredScope: "catalog:read" });
+    expect(JSON.stringify(response.body)).not.toContain(tag);
+  });
+
+  it("the challenged scope and metadata URL are ones this deployment really publishes", async () => {
+    const document = (await (await fetch(`${baseUrl}/.well-known/oauth-protected-resource/api/plugin/mcp`)).json()) as Record<string, unknown>;
+    expect(document.resource).toBe(`${PUBLIC_BASE_URL}/api/plugin/mcp`);
+    expect(document.authorization_servers).toEqual([PUBLIC_BASE_URL]);
+    expect([...(document.scopes_supported as string[])].sort()).toEqual(sortedScopes(ALL_SCOPES));
+    // The listed server is this deployment, and it offers the scope the challenge asked for.
+    const metadata = (await (await fetch(`${baseUrl}/.well-known/oauth-authorization-server`)).json()) as Record<string, unknown>;
+    expect(metadata.issuer).toBe(PUBLIC_BASE_URL);
+    expect([...(metadata.scopes_supported as string[])].sort()).toEqual(sortedScopes(ALL_SCOPES));
+    expect(metadata.code_challenge_methods_supported).toEqual(["S256"]);
+    expect(metadata.grant_types_supported).toEqual(["authorization_code", "refresh_token"]);
+    // ... and the unauthenticated 401 of the same transport names that document.
+    const anonymous = await fetch(`${baseUrl}/api/plugin/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(anonymous.status).toBe(401);
+    expect(anonymous.headers.get("www-authenticate")).toBe(
+      `Bearer realm="ipenovel-plugin", resource_metadata="${METADATA_URL}", scope="identity:read"`
+    );
+  });
+
+  it("the upgrade is a new consent: the user approves the three scopes, a NEW token carries sixteen and calls the tool that was refused", async () => {
+    const client = await createTestPluginClient(ALL_SCOPES);
+    const old = await consent(f.admin, client, OLD_SCOPES);
+    expect(refusedCatalogRead((await callNovelList(old.accessToken)).body)).not.toBeNull();
+
+    const upgraded = await consent(f.admin, client, ALL_SCOPES);
+    expect(sortedScopes(upgraded.scope)).toEqual(sortedScopes(ALL_SCOPES));
+    expect(upgraded.scope.split(" ")).toHaveLength(16);
+    // The consent page put the three new scopes in front of the user.
+    expect(upgraded.consentHtml).toContain("<h2>อ่านข้อมูล</h2>");
+    for (const scope of ["catalog:read", "episode:read", "episode_content:read"]) {
+      expect(upgraded.consentHtml).toContain(`<code>${scope}</code>`);
+    }
+    // A different token pair from the old link's ...
+    expect(upgraded.accessToken).not.toBe(old.accessToken);
+    expect(upgraded.refreshToken).not.toBe(old.refreshToken);
+    // ... that now passes the gate the old one is still refused by ...
+    const result = await ok(upgraded.accessToken, "catalog.novel.list", { search: hex });
+    expect(result.visibleScope).toBe("all");
+    expect(result.total).toBe(3);
+    // ... and lost nothing the link already had.
+    expect((await ok(upgraded.accessToken, "identity.whoami")).userId).toBe(f.admin.id);
+  });
+
+  it("the old token is never widened: its row still says thirteen while the grant says sixteen, and it is still refused", async () => {
+    const client = await createTestPluginClient(ALL_SCOPES);
+    const old = await consent(f.admin, client, OLD_SCOPES);
+    await consent(f.admin, client, ALL_SCOPES);
+
+    // The grant of (user, client) holds sixteen ...
+    expect(sortedScopes((await grantScopeOf(f.admin.id, client.clientId)) ?? "")).toEqual(sortedScopes(ALL_SCOPES));
+    // ... the token issued before the upgrade holds what it was issued with.
+    expect(sortedScopes((await accessTokenScope(old.accessToken)) ?? "")).toEqual(sortedScopes(OLD_SCOPES));
+    expect(sortedScopes((await refreshTokenScope(old.refreshToken)) ?? "")).toEqual(sortedScopes(OLD_SCOPES));
+    // Still refused the catalog tool, by the same challenge as before the upgrade ...
+    expect(refusedCatalogRead((await callNovelList(old.accessToken)).body)).toMatchObject({
+      code: "INSUFFICIENT_SCOPE",
+      requiredScope: "catalog:read",
+    });
+    // ... and still good for what it was issued for.
+    expect((await ok(old.accessToken, "identity.whoami")).userId).toBe(f.admin.id);
+  });
+
+  it("a refresh of the old link inherits that link's thirteen scopes verbatim - never the sixteen of the widened grant", async () => {
+    const client = await createTestPluginClient(ALL_SCOPES);
+    const old = await consent(f.admin, client, OLD_SCOPES);
+    await consent(f.admin, client, ALL_SCOPES);
+    expect(sortedScopes((await grantScopeOf(f.admin.id, client.clientId)) ?? "")).toEqual(sortedScopes(ALL_SCOPES));
+
+    const refreshed = await refresh(client, old.refreshToken);
+    expect(refreshed.status).toBe(200);
+    expect(sortedScopes(String(refreshed.body.scope))).toEqual(sortedScopes(OLD_SCOPES));
+    const token = String(refreshed.body.access_token);
+    expect(token).not.toBe(old.accessToken);
+    expect(sortedScopes((await accessTokenScope(token)) ?? "")).toEqual(sortedScopes(OLD_SCOPES));
+    expect(refusedCatalogRead((await callNovelList(token)).body)).toMatchObject({
+      code: "INSUFFICIENT_SCOPE",
+      requiredScope: "catalog:read",
+    });
+    expect((await ok(token, "identity.whoami")).userId).toBe(f.admin.id);
+  });
+
+  it("a declined upgrade grants nothing: no code, the grant keeps its thirteen scopes, and no token row appears", async () => {
+    const client = await createTestPluginClient(ALL_SCOPES);
+    const old = await consent(f.admin, client, OLD_SCOPES);
+    const tokensBefore = await accessTokenCount(client.clientId);
+
+    const declined = await consent(f.admin, client, ALL_SCOPES, "deny");
+    const location = new URL(declined.redirect);
+    expect(location.searchParams.get("error")).toBe("access_denied");
+    expect(location.searchParams.get("code")).toBeNull();
+
+    expect(sortedScopes((await grantScopeOf(f.admin.id, client.clientId)) ?? "")).toEqual(sortedScopes(OLD_SCOPES));
+    expect(await accessTokenCount(client.clientId)).toBe(tokensBefore);
+    expect(refusedCatalogRead((await callNovelList(old.accessToken)).body)).toMatchObject({
+      code: "INSUFFICIENT_SCOPE",
+      requiredScope: "catalog:read",
+    });
+  });
+
+  it("one account's upgrade never widens another account's link to the same client, and the upgraded token stays its owner's", async () => {
+    const client = await createTestPluginClient(ALL_SCOPES);
+    const adminLink = await consent(f.admin, client, OLD_SCOPES);
+    const authorLink = await consent(f.authorB, client, OLD_SCOPES);
+
+    // Author B upgrades; the admin's link to the same client is what it was.
+    const upgraded = await consent(f.authorB, client, ALL_SCOPES);
+    expect(sortedScopes((await grantScopeOf(f.authorB.id, client.clientId)) ?? "")).toEqual(sortedScopes(ALL_SCOPES));
+    expect(sortedScopes((await grantScopeOf(f.admin.id, client.clientId)) ?? "")).toEqual(sortedScopes(OLD_SCOPES));
+    expect(sortedScopes((await accessTokenScope(adminLink.accessToken)) ?? "")).toEqual(sortedScopes(OLD_SCOPES));
+    expect(refusedCatalogRead((await callNovelList(adminLink.accessToken)).body)).toMatchObject({
+      code: "INSUFFICIENT_SCOPE",
+      requiredScope: "catalog:read",
+    });
+
+    // The widened token is author B's and answers for author B only: it
+    // lists B's novel, not another author's or the admin's whole catalog.
+    expect((await ok(upgraded.accessToken, "identity.whoami")).userId).toBe(f.authorB.id);
+    const listed = await ok(upgraded.accessToken, "catalog.novel.list", {});
+    expect(listed.visibleScope).toBe("owned");
+    expect((listed.novels as Array<{ novelId: number }>).map(novel => novel.novelId)).toEqual([f.novelB]);
+    expect((await callTool(upgraded.accessToken, "catalog.novel.get", { novelId: f.novelA })).marker).toBe("NOT_FOUND");
+    // Author B's older token is untouched too.
+    expect((await ok(authorLink.accessToken, "identity.whoami")).userId).toBe(f.authorB.id);
+    expect(refusedCatalogRead((await callNovelList(authorLink.accessToken)).body)).not.toBeNull();
+  });
+
+  it("the challenge is for a missing scope only - a role denial and a tenant miss carry none", async () => {
+    const forbidden = await callTool(f.grantPlain, "catalog.novel.list", {});
+    expect(forbidden.errorCode).toBe("CATALOG_FORBIDDEN");
+    expect(forbidden.wire).not.toContain("mcp/www_authenticate");
+    const miss = await callTool(f.grantAuthorB, "catalog.novel.get", { novelId: f.novelA });
+    expect(miss.marker).toBe("NOT_FOUND");
+    expect(miss.wire).not.toContain("mcp/www_authenticate");
+  });
+
+  it("tools/list declares the auth policy of all thirty-three tools, each holding exactly its registry scope", async () => {
+    const tools = await listTools(f.grantOldOnly);
+    expect(tools).toHaveLength(33);
+    const declared = new Set<string>();
+    for (const tool of tools) {
+      const requiredScope = PLUGIN_CAPABILITIES[tool.name as PluginCapability].requiredScope;
+      const policy = [{ type: "oauth2", scopes: [requiredScope] }];
+      expect(tool.securitySchemes, String(tool.name)).toEqual(policy);
+      expect(tool._meta, String(tool.name)).toEqual({ securitySchemes: policy });
+      declared.add(requiredScope);
+    }
+    // Together the tools need all sixteen scopes - none is left out, none is invented.
+    expect(Array.from(declared).sort()).toEqual(sortedScopes(ALL_SCOPES));
+  });
+
+  it("the authorize and token endpoints accept the resource parameter the OpenAI host appends to both requests", async () => {
+    const client = await createTestPluginClient(ALL_SCOPES);
+    const verifier = generatePluginOpaqueToken();
+    const state = uniqueTestTag("state");
+    // The identifier the protected-resource document publishes - sent back verbatim.
+    const resource = `${PUBLIC_BASE_URL}/api/plugin/mcp`;
+    const authorize = await fetch(`${baseUrl}/api/plugin/oauth/authorize?${new URLSearchParams({
+      client_id: client.clientId,
+      redirect_uri: REDIRECT_URI,
+      response_type: "code",
+      response_mode: "query",
+      scope: ALL_SCOPES,
+      state,
+      code_challenge: computePkceS256Challenge(verifier),
+      code_challenge_method: "S256",
+      resource,
+    })}`, { headers: { cookie: await sessionCookie(f.admin) }, redirect: "manual" });
+    expect(authorize.status).toBe(200);
+    const csrfToken = /name="csrfToken" value="([^"]+)"/.exec(await authorize.text())?.[1] ?? "";
+    const decision = await fetch(`${baseUrl}/api/plugin/oauth/authorize/consent`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: `${await sessionCookie(f.admin)}; plugin_oauth_consent_csrf=${csrfToken}`,
+      },
+      body: new URLSearchParams({ state, csrfToken, decision: "approve" }).toString(),
+      redirect: "manual",
+    });
+    const code = new URL(decision.headers.get("location") ?? "").searchParams.get("code");
+    expect(code).toBeTruthy();
+    const token = await fetch(`${baseUrl}/api/plugin/oauth/token`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Basic ${Buffer.from(`${client.clientId}:${client.clientSecret}`).toString("base64")}`,
+      },
+      body: JSON.stringify({ grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: REDIRECT_URI, resource }),
+    });
+    expect(token.status).toBe(200);
+    const grant = (await token.json()) as { scope: string; access_token: string };
+    expect(sortedScopes(grant.scope)).toEqual(sortedScopes(ALL_SCOPES));
+    expect((await ok(grant.access_token, "identity.whoami")).userId).toBe(f.admin.id);
+  });
+
+  it("every catalog tool challenges the thirteen-scope link for its own scope", async () => {
+    const needs: Record<string, string> = {
+      "catalog.novel.list": "catalog:read",
+      "catalog.novel.get": "catalog:read",
+      "catalog.category.list": "catalog:read",
+      "catalog.episode.list": "episode:read",
+      "catalog.episode.get": "episode:read",
+      "catalog.episode.scan": "episode:read",
+      "catalog.episode.read": "episode_content:read",
+    };
+    for (const name of CATALOG_TOOLS) {
+      const response = await mcp(f.grantOldOnly, "tools/call", { name, arguments: argumentsFor(name) });
+      const denial = readPluginScopeDenial(response.body);
+      expect(denial, name).toMatchObject({ code: "INSUFFICIENT_SCOPE", requiredScope: needs[name] });
+      expect(pluginChallengeParam(pluginScopeDenialChallenge(denial!), "scope"), name).toBe(needs[name]);
+      expect(pluginChallengeParam(pluginScopeDenialChallenge(denial!), "error"), name).toBe("insufficient_scope");
+      expect(JSON.stringify(response.body), name).not.toContain(TEXT_SENTINEL);
     }
   });
 });

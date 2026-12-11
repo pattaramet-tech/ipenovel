@@ -87,7 +87,9 @@ describe("plugin namespace isolation boundary", () => {
 });
 
 describe("plugin read-only HTTP surface lock", () => {
-  it("exposes exactly the six expected paths", () => {
+  // R4A adds the two URLs of the RFC 9728 protected-resource document: the
+  // path-aware one of the MCP endpoint and the root one.
+  it("exposes exactly the eight expected paths", () => {
     expect([...PLUGIN_ROUTE_PATHS].sort()).toEqual(
       [
         "/api/plugin/oauth/authorize",
@@ -95,6 +97,8 @@ describe("plugin read-only HTTP surface lock", () => {
         "/api/plugin/oauth/token",
         "/api/plugin/oauth/revoke",
         "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/api/plugin/mcp",
         "/api/plugin/mcp",
       ].sort()
     );
@@ -116,12 +120,14 @@ describe("plugin read-only HTTP surface lock", () => {
       "PLUGIN_OAUTH_TOKEN_PATH",
       "PLUGIN_OAUTH_REVOKE_PATH",
       "PLUGIN_WELL_KNOWN_PATH",
+      "PLUGIN_PROTECTED_RESOURCE_WELL_KNOWN_PATH",
+      "PLUGIN_PROTECTED_RESOURCE_MCP_PATH",
       "PLUGIN_MCP_PATH",
     ]);
     for (const name of names) {
       expect(allowedConstants.has(name), `unexpected route constant: ${name}`).toBe(true);
     }
-    expect(names.size).toBe(6);
+    expect(names.size).toBe(8);
   });
 
   it("keeps the capability registry at exactly the thirty-three tools (identity + tenant reads + 001D slice + 001E intelligence + 002B catalog reads)", () => {

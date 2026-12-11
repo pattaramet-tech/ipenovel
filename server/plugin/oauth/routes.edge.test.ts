@@ -4,7 +4,8 @@ import express from "express";
 import { createServer, type Server } from "node:http";
 
 // Flag-ON edge behavior that never needs a database: RFC 8414 metadata
-// shape, the unauthenticated 401+WWW-Authenticate at the MCP edge, and the
+// shape, the RFC 9728 protected-resource document (R4A), the
+// unauthenticated 401+WWW-Authenticate at the MCP edge, and the
 // unauthenticated invalid_client at the token endpoint (client credentials
 // are checked before any DB round trip). These tests intentionally run with
 // no DATABASE_URL - any accidental DB touch fails loudly.
@@ -16,6 +17,8 @@ const envSetup = vi.hoisted(() => {
 });
 void envSetup;
 
+import { ENV } from "../../_core/env";
+import { PLUGIN_PERMISSION_SCOPES } from "../controlPlane";
 import { registerPluginFoundationRoutes } from "./routes";
 
 let server: Server | undefined;
@@ -83,6 +86,72 @@ describe("plugin edge behavior (flag on, no DB)", () => {
     expect(response.status).toBe(401);
     expect(response.headers.get("www-authenticate")).toContain("Bearer");
     expect(response.headers.get("www-authenticate")).toContain('scope="identity:read"');
+  });
+
+  // R4A: the MCP endpoint is an OAuth resource server (RFC 9728). Its
+  // document is served at the path-aware URL of the endpoint and at the root.
+  it.each([
+    "/.well-known/oauth-protected-resource/api/plugin/mcp",
+    "/.well-known/oauth-protected-resource",
+  ])("serves the RFC 9728 protected-resource document at %s", async route => {
+    const response = await fetch(`${baseUrl}${route}`);
+    expect(response.status).toBe(200);
+    const document = (await response.json()) as Record<string, unknown>;
+    // The identifier the client echoes back as `resource`, the authorization
+    // server, and every scope the endpoint can ask for.
+    expect(document.resource).toBe("https://ipenovel.example/api/plugin/mcp");
+    expect(document.authorization_servers).toEqual(["https://ipenovel.example"]);
+    expect(document.bearer_methods_supported).toEqual(["header"]);
+    expect([...(document.scopes_supported as string[])].sort()).toEqual([...PLUGIN_PERMISSION_SCOPES].sort());
+    expect(PLUGIN_PERMISSION_SCOPES).toHaveLength(16);
+    // The listed authorization server is exactly the issuer its own metadata
+    // publishes - a client accepts the list only on that match.
+    const asMetadata = (await (await fetch(`${baseUrl}/.well-known/oauth-authorization-server`)).json()) as {
+      issuer: string;
+      scopes_supported: string[];
+    };
+    expect(document.authorization_servers).toEqual([asMetadata.issuer]);
+    expect(document.scopes_supported).toEqual(asMetadata.scopes_supported);
+  });
+
+  it("the 401 challenge names the protected-resource document and the first scope", async () => {
+    const response = await fetch(`${baseUrl}/api/plugin/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(response.status).toBe(401);
+    expect(response.headers.get("www-authenticate")).toBe(
+      'Bearer realm="ipenovel-plugin", resource_metadata="https://ipenovel.example/.well-known/oauth-protected-resource/api/plugin/mcp", scope="identity:read"'
+    );
+    // ... and that URL is one the server actually serves.
+    expect((await fetch(`${baseUrl}/.well-known/oauth-protected-resource/api/plugin/mcp`)).status).toBe(200);
+  });
+
+  it("without PLUGIN_PUBLIC_BASE_URL there is no document to point at: both well-known URLs 404 and the challenge names no metadata URL", async () => {
+    const configured = ENV.pluginPublicBaseUrl;
+    ENV.pluginPublicBaseUrl = "";
+    try {
+      for (const route of [
+        "/.well-known/oauth-protected-resource/api/plugin/mcp",
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-authorization-server",
+      ]) {
+        expect((await fetch(`${baseUrl}${route}`)).status, route).toBe(404);
+      }
+      const response = await fetch(`${baseUrl}/api/plugin/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      expect(response.status).toBe(401);
+      const challenge = response.headers.get("www-authenticate") ?? "";
+      expect(challenge).not.toContain("resource_metadata");
+      // The scope hint stays, and the challenge is never a bare or malformed value.
+      expect(challenge).toBe('Bearer realm="ipenovel-plugin", scope="identity:read"');
+    } finally {
+      ENV.pluginPublicBaseUrl = configured;
+    }
   });
 
   it("rejects a bearer-less token request with invalid_client before any DB access", async () => {

@@ -286,10 +286,13 @@ export const ENV = {
   // /api/plugin/* route exists until a deployment explicitly opts in.
   pluginFoundationEnabled: resolvePluginFoundationEnabled(process.env.PLUGIN_FOUNDATION_ENABLED),
   // Absolute public base URL of THIS deployment (e.g. "https://ipenovel.com"),
-  // used ONLY to build RFC 8414 authorization-server metadata URLs. Read
-  // verbatim, never derived from request headers (same spoofability reasoning
-  // as googleRedirectUri above). When unset, the well-known metadata endpoint
-  // fails closed to 404 - discovery is unavailable, but the core flows
+  // used ONLY to build the plugin OAuth discovery and challenge URLs: RFC 8414
+  // authorization-server metadata, and (IPE-PLUGIN-002B-R4A) the RFC 9728
+  // protected-resource metadata of the MCP endpoint plus the challenges that
+  // point at it. Read verbatim, never derived from request headers (same
+  // spoofability reasoning as googleRedirectUri above). When unset, both
+  // well-known metadata endpoints fail closed to 404 - discovery is
+  // unavailable and the challenges name no metadata URL, but the core flows
   // (which use per-client registered redirect URIs) keep working.
   pluginPublicBaseUrl: process.env.PLUGIN_PUBLIC_BASE_URL ?? "",
 };

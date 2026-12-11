@@ -55,6 +55,12 @@ import {
 } from "../../drizzle/schema";
 import { getTestDb } from "../test-helpers/testDb";
 import { createTestNovel, createTestUser, deleteFixtures, uniqueTestTag, type TestUserFixture } from "../test-helpers/fixtures";
+import {
+  pluginChallengeParam,
+  pluginScopeDenialChallenge,
+  readPluginScopeDenial,
+} from "../test-helpers/pluginScopeDenial";
+import { PLUGIN_CAPABILITIES } from "./controlPlane";
 import { registerPluginFoundationRoutes } from "./oauth/routes";
 import { computePkceS256Challenge, generatePluginOpaqueToken, hashPluginSecret } from "./crypto";
 import { bindPublicationNovel, createWorkspace } from "../workspace/service";
@@ -146,7 +152,14 @@ function readTool(response: { status: number; body: Record<string, unknown> | nu
   if (!result) return { result: null, marker: null, errorCode: null };
   const isError = result.isError === true;
   const text = ((result.content as Array<{ text?: string }> | undefined)?.[0]?.text ?? null) as string | null;
-  return { result: (result.structuredContent as Record<string, unknown> | null) ?? null, marker: isError ? text : null, errorCode: isError ? text : null };
+  const structured = (result.structuredContent as Record<string, unknown> | null) ?? null;
+  // R4A: a scope denial is in-band too - a failed tool result whose
+  // structuredContent only names the missing scope. It is reported by
+  // `errorCode`, like the protocol error it replaced, and carries no result.
+  if (isError && structured?.code === "INSUFFICIENT_SCOPE") {
+    return { result: null, marker: null, errorCode: "INSUFFICIENT_SCOPE" };
+  }
+  return { result: structured, marker: isError ? text : null, errorCode: isError ? text : null };
 }
 
 /** The error message of a protocol-level failure (invalid arguments carry the failing argument). */
@@ -1397,7 +1410,14 @@ describe("plugin AI Editorial Intelligence (001E)", () => {
       for (const [name, extra] of writes()) {
         const response = await callTool(grantReadOnly, name, { ...target, ...extra });
         expect(readTool(response).errorCode, name).toBe("INSUFFICIENT_SCOPE");
-        expect((response.body!.error as { code: number }).code, name).toBe(-32000);
+        // R4A: the denial is in-band - a failed tool result carrying the
+        // challenge of this tool's own write scope, and no JSON-RPC error.
+        const denial = readPluginScopeDenial(response.body);
+        expect(denial, name).toMatchObject({
+          code: "INSUFFICIENT_SCOPE",
+          requiredScope: PLUGIN_CAPABILITIES[name as keyof typeof PLUGIN_CAPABILITIES].requiredScope,
+        });
+        expect(pluginChallengeParam(pluginScopeDenialChallenge(denial!), "error"), name).toBe("insufficient_scope");
       }
     });
 

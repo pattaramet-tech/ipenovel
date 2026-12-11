@@ -70,8 +70,10 @@ list answers `total`, `page`, `pageSize`, `totalPages` next to its rows.
 
 **Errors.** Unknown or malformed arguments are refused by the strict schema
 (`INVALID_PARAMS`, naming the argument path and the rule it broke; nothing is
-read before that). A grant without the tool's scope is refused at the
-protocol level like every plugin tool. An account without catalog access is
+read before that). A grant without the tool's scope is refused like every
+other plugin tool - since IPE-PLUGIN-002B-R4A in-band, with the authorization
+challenge of the missing scope, and the tool is not run. An account without
+catalog access is
 `denied` with `CATALOG_FORBIDDEN`, before anything is read. A novel that
 does not exist, is outside the caller's scope, or an episode that is not in
 the novel addressed with it, is the same in-band `NOT_FOUND`. A stale cursor

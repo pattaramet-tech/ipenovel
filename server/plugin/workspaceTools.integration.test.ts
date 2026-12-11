@@ -44,6 +44,11 @@ import {
   uniqueTestTag,
   type TestUserFixture,
 } from "../test-helpers/fixtures";
+import {
+  pluginChallengeParam,
+  pluginScopeDenialChallenge,
+  readPluginScopeDenial,
+} from "../test-helpers/pluginScopeDenial";
 import { registerPluginFoundationRoutes } from "./oauth/routes";
 import {
   computePkceS256Challenge,
@@ -754,9 +759,10 @@ describe("plugin tenant boundary (001C)", () => {
     it("identity:read alone grants NONE of the tenant tools", async () => {
       const denied = await callTool(identityOnlyGrant.accessToken, "workspace.list");
       expect(denied.status).toBe(200);
-      const error = denied.body!.error as { code: number; data?: { reason: string } };
-      expect(error.code).toBe(-32000);
-      expect(error.data?.reason).toBe("INSUFFICIENT_SCOPE");
+      // R4A: in-band - a failed tool result whose challenge names the missing scope.
+      const denial = readPluginScopeDenial(denied.body);
+      expect(denial).toMatchObject({ code: "INSUFFICIENT_SCOPE", requiredScope: "workspace:read" });
+      expect(pluginChallengeParam(pluginScopeDenialChallenge(denial!), "error")).toBe("insufficient_scope");
 
       const whoami = toolResult(await callTool(identityOnlyGrant.accessToken, "identity.whoami"));
       expect(whoami.result!.userId).toBe(userA.id);
@@ -771,7 +777,10 @@ describe("plugin tenant boundary (001C)", () => {
       const novelDenied = await callTool(workspaceOnlyGrant.accessToken, "novel.list", {
         workspaceId: w1.workspaceId,
       });
-      expect((novelDenied.body!.error as { data?: { reason?: string } }).data?.reason).toBe("INSUFFICIENT_SCOPE");
+      expect(readPluginScopeDenial(novelDenied.body)).toMatchObject({
+        code: "INSUFFICIENT_SCOPE",
+        requiredScope: "novel:read",
+      });
     });
 
     it("rejects malformed tool arguments with INVALID_PARAMS (never executes)", async () => {
