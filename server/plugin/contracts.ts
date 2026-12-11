@@ -308,6 +308,168 @@ export type PluginChapterSummary = {
   chapterTitle: string | null;
 };
 
+// ---------------------------------------------------------------------------
+// IPE-PLUGIN-002B Website Catalog & Episode Read tools. Seven READ_ONLY
+// results over the WEBSITE catalog (novels / categories / episodes - not the
+// editorial workspace), authorized by the caller's current database role and
+// author ownership (server/authz/catalogAccess.ts): an admin sees every novel,
+// an author only the novels they own, anyone else is denied, and a novel
+// outside that scope is NOT_FOUND. Like every other tool they take ONLY
+// resource locators - never a user, account or owner selector. Nothing here
+// ever carries a file reference or a credential: lists carry content FLAGS,
+// and the text of one episode is the only content, in its own tool.
+// ---------------------------------------------------------------------------
+
+export type PluginCatalogNovelSummary = {
+  novelId: number;
+  title: string;
+  author: string | null;
+  slug: string;
+  publicationStatus: "published" | "archived";
+  storyStatus: "ongoing" | "finished";
+  episodeCount: number;
+  publishedCount: number;
+  draftCount: number;
+  packageCount: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type PluginCatalogEpisodeStats = {
+  episodeCount: number;
+  packageCount: number;
+  chapterCount: number;
+  publishedCount: number;
+  draftCount: number;
+};
+
+export type PluginCatalogNovelDetail = {
+  novelId: number;
+  title: string;
+  author: string | null;
+  slug: string;
+  description: string | null;
+  publicationStatus: "published" | "archived";
+  storyStatus: "ongoing" | "finished";
+  categories: Array<{ categoryId: number; name: string; slug: string }>;
+  stats: PluginCatalogEpisodeStats;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type PluginCatalogCategorySummary = { categoryId: number; name: string; slug: string };
+
+/** A list row says how much text an episode has (bytes, read in SQL) - never the text. */
+export type PluginCatalogEpisodeContentFlags = {
+  hasContent: boolean;
+  contentBytes: number;
+  hasLegacyFile: boolean;
+};
+
+export type PluginCatalogEpisodeSummary = {
+  episodeId: number;
+  novelId: number;
+  episodeNumber: string;
+  title: string;
+  saleMode: "chapter" | "package";
+  isPublished: boolean;
+  isFree: boolean;
+  price: string;
+  publishedAt: string | null;
+  sortOrder: number | null;
+  wordCount: number | null;
+  content: PluginCatalogEpisodeContentFlags;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** One episode's detail: flags measured on the row, plus the revision its text pages are bound to. */
+export type PluginCatalogEpisodeDetail = Omit<PluginCatalogEpisodeSummary, "content"> & {
+  description: string | null;
+  contentFormat: string | null;
+  content: { hasContent: boolean; contentChars: number; hasLegacyFile: boolean };
+  editorRevision: string;
+};
+
+/** One page of an episode's text. Offsets and lengths are UTF-16 code units. */
+export type PluginCatalogEpisodePage = {
+  novelId: number;
+  episodeId: number;
+  editorRevision: string;
+  contentFormat: string | null;
+  /** This page's text. */
+  content: string;
+  /** Where this page starts inside the episode's text. */
+  offset: number;
+  /** Code units in this page. */
+  returned: number;
+  /** Code units of the whole episode text. */
+  totalChars: number;
+  maxChars: number;
+  nextCursor: string | null;
+  hasMore: boolean;
+};
+
+export type PluginCatalogScanFindingKind =
+  | "duplicate_number"
+  | "package_overlap"
+  | "missing_range"
+  | "chapter_in_package_unmapped"
+  | "package_without_range"
+  | "non_numeric_number";
+
+export type PluginCatalogScanFinding = {
+  kind: PluginCatalogScanFindingKind;
+  severity: "error" | "warning" | "info";
+  message: string;
+  episodeIds: number[];
+  episodeNumbers: string[];
+  /** The chapter numbers the finding is about, when it is about a range. */
+  range: { start: number; end: number } | null;
+};
+
+export type PluginCatalogScanCheckName =
+  | "episode_numbers"
+  | "package_ranges"
+  | "published_coverage"
+  | "package_mapping";
+
+export type PluginCatalogScanResult = {
+  novelId: number;
+  /** Whole-novel counts. */
+  counts: {
+    episodes: number;
+    published: number;
+    drafts: number;
+    packages: number;
+    chapters: number;
+    /** Chapter episodes mapped to a package of this novel - the intended package mapping. */
+    mappedChapters: number;
+  };
+  /** How many findings of each kind the whole scan found. */
+  findingCounts: Record<PluginCatalogScanFindingKind, number>;
+  /** This answer's findings: one page of the ordered list, starting at findingsFrom. */
+  findings: PluginCatalogScanFinding[];
+  findingsFrom: number;
+  findingsTruncated: boolean;
+  coverage: {
+    /**
+     * "complete": every check ran over every episode of the novel and this
+     * answer is the last one. "partial": every check ran, but more findings
+     * follow (nextCursor). "incomplete": a size limit stopped a check.
+     */
+    status: "complete" | "partial" | "incomplete";
+    checks: Array<{
+      name: PluginCatalogScanCheckName;
+      /** ran: over every episode. partial: a size limit stopped it. */
+      status: "ran" | "partial";
+      reason: string | null;
+    }>;
+    scannedEpisodes: number;
+    nextCursor: string | null;
+  };
+};
+
 /** JSON-RPC response builders - fixed shapes, no dynamic keys. */
 export function jsonRpcResult(id: JsonRpcId, result: unknown) {
   return { jsonrpc: "2.0" as const, id, result };

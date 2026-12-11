@@ -109,6 +109,32 @@ import {
   type EditorialToolDeps,
   type WorkspaceToolDeps,
 } from "./handlers";
+// IPE-PLUGIN-002B: the Website Catalog & Episode Read schemas and handlers.
+import { CATALOG_TOOL_JSON_SCHEMAS, CATALOG_TOOL_SCHEMAS, type CatalogCapability } from "./catalog";
+import {
+  handleCatalogCategoryList,
+  handleCatalogEpisodeGet,
+  handleCatalogEpisodeList,
+  handleCatalogEpisodeRead,
+  handleCatalogEpisodeScan,
+  handleCatalogNovelGet,
+  handleCatalogNovelList,
+  type CatalogToolDeps,
+} from "./catalogHandlers";
+// IPE-PLUGIN-002B: the REAL catalog queries and the catalog access rule,
+// reused the same way (no catalog logic in the plugin layer).
+import {
+  getAdminEpisodesList,
+  getAdminNovelManagementPage,
+  getCategoriesByNovelId,
+  getCategoriesPage,
+  getEpisodeById,
+  getNovelById,
+  getNovelEpisodeStats,
+  listEpisodeNumberingRows,
+  listPackageChapterMappingPairs,
+} from "../../db";
+import { assertCatalogNovelVisible, resolveCatalogListScope } from "../../authz/catalogAccess";
 
 // Remove the placeholder duplicate import block if the earlier edit left one
 // (getEditorialDraftReadModel etc. were imported from editorialDraft.service
@@ -135,6 +161,8 @@ export type McpDispatchDependencies = {
   editorialTools: EditorialToolDeps;
   /** AI Editorial Intelligence deps (001E) - tenant proof + story context / review services. */
   intelligenceTools: IntelligenceToolDeps;
+  /** Website Catalog & Episode Read deps (002B) - current-role catalog access + the real catalog queries. */
+  catalogTools: CatalogToolDeps;
 };
 
 export type McpDispatchOutcome =
@@ -225,6 +253,32 @@ export function defaultIntelligenceToolDeps(): IntelligenceToolDeps {
     setReviewCheckpoint: input =>
       setReviewCheckpoint({ ...input, accessPolicy: "plugin_edit" }),
     scanContinuity: input => scanNovelContinuity({ ...input, accessPolicy: "plugin_read" }),
+  };
+}
+
+/**
+ * Default Website Catalog deps (002B): the caller's current database role
+ * and author ownership decide what may be read (server/authz/catalogAccess.ts
+ * - the same rule as the author/admin catalog routers), then the REAL catalog
+ * queries run with the owner filter that rule resolved. The role is read from
+ * the database on every call, so a token never keeps the role it was issued
+ * under. Novels are listed newest-first by creation and episodes by chapter
+ * number: both orders have an id tie-break and do not move while rows are
+ * being edited.
+ */
+export function defaultCatalogToolDeps(): CatalogToolDeps {
+  return {
+    resolveCatalogScope: resolveCatalogListScope,
+    assertNovelVisible: assertCatalogNovelVisible,
+    listNovels: input => getAdminNovelManagementPage({ ...input, order: "created_desc" }),
+    getNovel: novelId => getNovelById(novelId, false),
+    getNovelStats: getNovelEpisodeStats,
+    getNovelCategories: getCategoriesByNovelId,
+    listCategories: getCategoriesPage,
+    listEpisodes: input => getAdminEpisodesList({ ...input, sortBy: "episodeNumber", sortOrder: "asc" }),
+    getEpisode: getEpisodeById,
+    listNumberingRows: listEpisodeNumberingRows,
+    listPackageMappings: listPackageChapterMappingPairs,
   };
 }
 
@@ -350,11 +404,15 @@ export function buildPluginToolsList(): Array<{
       intelligenceJsonSchema(schema),
     ])
   ) as Record<IntelligenceCapability, Record<string, unknown>>;
+  // The 002B catalog tools are derived from their zod arguments the same way.
+  const catalogSchemas = CATALOG_TOOL_JSON_SCHEMAS as Record<CatalogCapability, Record<string, unknown>>;
   return PLUGIN_V1_ENABLED_CAPABILITIES.map(capability => ({
     name: capability,
     description: PLUGIN_CAPABILITIES[capability].description,
     inputSchema:
-      schemas[capability] ?? intelligenceSchemas[capability as IntelligenceCapability],
+      schemas[capability] ??
+      intelligenceSchemas[capability as IntelligenceCapability] ??
+      catalogSchemas[capability as CatalogCapability],
   }));
 }
 
@@ -381,6 +439,8 @@ function pluginToolDispatch(
 > {
   const identity = { userId: principal.userId, clientId: principal.clientId, scopes };
   const tenantDeps = deps.workspaceTools;
+  // The catalog handlers bind an episode-text cursor to the caller.
+  const catalogPrincipal = { userId: principal.userId, clientId: principal.clientId };
   return {
     "identity.whoami": {
       argsSchema: WorkspaceListArgsSchema,
@@ -592,6 +652,58 @@ function pluginToolDispatch(
         );
       },
     },
+    // ---- IPE-PLUGIN-002B Website Catalog & Episode Read ----
+    // The catalog handlers get the client id too: an episode-text cursor is
+    // bound to the caller (user + OAuth client).
+    "catalog.novel.list": {
+      argsSchema: CATALOG_TOOL_SCHEMAS["catalog.novel.list"],
+      run: async args => {
+        const parsed = CATALOG_TOOL_SCHEMAS["catalog.novel.list"].parse(args);
+        return toToolOutcome(await handleCatalogNovelList(catalogPrincipal, parsed, deps.catalogTools));
+      },
+    },
+    "catalog.novel.get": {
+      argsSchema: CATALOG_TOOL_SCHEMAS["catalog.novel.get"],
+      run: async args => {
+        const parsed = CATALOG_TOOL_SCHEMAS["catalog.novel.get"].parse(args);
+        return toToolOutcome(await handleCatalogNovelGet(catalogPrincipal, parsed, deps.catalogTools));
+      },
+    },
+    "catalog.category.list": {
+      argsSchema: CATALOG_TOOL_SCHEMAS["catalog.category.list"],
+      run: async args => {
+        const parsed = CATALOG_TOOL_SCHEMAS["catalog.category.list"].parse(args);
+        return toToolOutcome(await handleCatalogCategoryList(catalogPrincipal, parsed, deps.catalogTools));
+      },
+    },
+    "catalog.episode.list": {
+      argsSchema: CATALOG_TOOL_SCHEMAS["catalog.episode.list"],
+      run: async args => {
+        const parsed = CATALOG_TOOL_SCHEMAS["catalog.episode.list"].parse(args);
+        return toToolOutcome(await handleCatalogEpisodeList(catalogPrincipal, parsed, deps.catalogTools));
+      },
+    },
+    "catalog.episode.get": {
+      argsSchema: CATALOG_TOOL_SCHEMAS["catalog.episode.get"],
+      run: async args => {
+        const parsed = CATALOG_TOOL_SCHEMAS["catalog.episode.get"].parse(args);
+        return toToolOutcome(await handleCatalogEpisodeGet(catalogPrincipal, parsed, deps.catalogTools));
+      },
+    },
+    "catalog.episode.read": {
+      argsSchema: CATALOG_TOOL_SCHEMAS["catalog.episode.read"],
+      run: async args => {
+        const parsed = CATALOG_TOOL_SCHEMAS["catalog.episode.read"].parse(args);
+        return toToolOutcome(await handleCatalogEpisodeRead(catalogPrincipal, parsed, deps.catalogTools));
+      },
+    },
+    "catalog.episode.scan": {
+      argsSchema: CATALOG_TOOL_SCHEMAS["catalog.episode.scan"],
+      run: async args => {
+        const parsed = CATALOG_TOOL_SCHEMAS["catalog.episode.scan"].parse(args);
+        return toToolOutcome(await handleCatalogEpisodeScan(catalogPrincipal, parsed, deps.catalogTools));
+      },
+    },
   };
 }
 
@@ -616,12 +728,15 @@ function toToolOutcome(status: import("./handlers").EditorialToolStatus<Record<s
 /**
  * The 001B-001D tools keep the fixed text. The 001E tools carry nested
  * payloads (a standards document, a discriminated story entry, an issue with
- * an anchor), so their failures also name WHICH argument broke WHICH rule -
- * the argument path and the schema's own message, nothing else (no stored
- * data is read before this point, so none can leak).
+ * an anchor) and the 002B catalog tools carry cursors and page bounds, so
+ * their failures also name WHICH argument broke WHICH rule - the argument
+ * path and the schema's own message, nothing else (no stored data is read
+ * before this point, so none can leak).
  */
 function argumentValidationMessage(capability: string, error: { issues: ReadonlyArray<{ path: PropertyKey[]; message: string }> }): string {
-  if (!(capability in INTELLIGENCE_TOOL_SCHEMAS)) return "Tool arguments failed validation.";
+  if (!(capability in INTELLIGENCE_TOOL_SCHEMAS) && !(capability in CATALOG_TOOL_SCHEMAS)) {
+    return "Tool arguments failed validation.";
+  }
   const issues = error.issues
     .slice(0, 5)
     .map(issue => `${issue.path.map(String).join(".") || "(root)"}: ${issue.message}`.slice(0, 200));

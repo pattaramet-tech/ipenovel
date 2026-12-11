@@ -53,12 +53,16 @@ describe("plugin edge behavior (flag on, no DB)", () => {
     expect(metadata.response_types_supported).toEqual(["code"]);
     expect(metadata.grant_types_supported).toEqual(["authorization_code", "refresh_token"]);
     expect(metadata.code_challenge_methods_supported).toEqual(["S256"]);
+    // IPE-PLUGIN-002B: the thirteen scopes of 001B-001E plus the three catalog read scopes.
     expect([...(metadata.scopes_supported as string[])].sort()).toEqual([
+      "catalog:read",
       "chapter:read",
       "checker:read",
       "checker:run",
       "draft:read",
       "draft:write",
+      "episode:read",
+      "episode_content:read",
       "identity:read",
       "novel:read",
       "pack:read",

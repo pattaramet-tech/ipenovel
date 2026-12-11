@@ -90,6 +90,32 @@ export async function assertCatalogNovelsVisible(actorUserId: number, novelIds: 
   }
 }
 
+/** What a caller may see of the catalog when there is no single novel to prove yet. */
+export type CatalogListScope =
+  /** Every novel, archived ones included. */
+  | { kind: "all" }
+  /** Only the novels this author owns. */
+  | { kind: "owned"; ownerUserId: number }
+  /** No catalog access at all. */
+  | { kind: "none" };
+
+/**
+ * The catalog LIST scope of a caller, by the role the database holds NOW -
+ * the list counterpart of assertCatalogNovelVisible, decided by the same
+ * rule (decideCatalogNovelAccess): an admin lists every novel, an author only
+ * their own, and any other account (or a deleted one) lists nothing. The
+ * owner id comes from the database row, never from the caller.
+ */
+export async function resolveCatalogListScope(actorUserId: number): Promise<CatalogListScope> {
+  const actor = await readActor(actorUserId);
+  if (!actor) return { kind: "none" };
+  if (decideCatalogNovelAccess(actor, null) === "allow") return { kind: "all" };
+  // Only an author is narrowed to their own novels; any other role has no
+  // catalog access (the same admin-or-author gate as the catalog routers).
+  if (actor.role === "author") return { kind: "owned", ownerUserId: actor.id };
+  return { kind: "none" };
+}
+
 type NovelLockRow = { id: number; authorUserId: number | null };
 
 /**
