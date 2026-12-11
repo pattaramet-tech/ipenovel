@@ -56,15 +56,17 @@ describe("plugin edge behavior (flag on, no DB)", () => {
     expect(metadata.response_types_supported).toEqual(["code"]);
     expect(metadata.grant_types_supported).toEqual(["authorization_code", "refresh_token"]);
     expect(metadata.code_challenge_methods_supported).toEqual(["S256"]);
-    // IPE-PLUGIN-002B: the thirteen scopes of 001B-001E plus the three catalog read scopes.
+    // IPE-PLUGIN-002B/002C: the thirteen scopes of 001B-001E, the three catalog read scopes and the two catalog write scopes.
     expect([...(metadata.scopes_supported as string[])].sort()).toEqual([
       "catalog:read",
+      "catalog:write",
       "chapter:read",
       "checker:read",
       "checker:run",
       "draft:read",
       "draft:write",
       "episode:read",
+      "episode:write",
       "episode_content:read",
       "identity:read",
       "novel:read",
@@ -103,7 +105,7 @@ describe("plugin edge behavior (flag on, no DB)", () => {
     expect(document.authorization_servers).toEqual(["https://ipenovel.example"]);
     expect(document.bearer_methods_supported).toEqual(["header"]);
     expect([...(document.scopes_supported as string[])].sort()).toEqual([...PLUGIN_PERMISSION_SCOPES].sort());
-    expect(PLUGIN_PERMISSION_SCOPES).toHaveLength(16);
+    expect(PLUGIN_PERMISSION_SCOPES).toHaveLength(18);
     // The listed authorization server is exactly the issuer its own metadata
     // publishes - a client accepts the list only on that match.
     const asMetadata = (await (await fetch(`${baseUrl}/.well-known/oauth-authorization-server`)).json()) as {

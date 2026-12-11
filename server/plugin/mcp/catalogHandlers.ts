@@ -313,6 +313,8 @@ export async function handleCatalogNovelGet(
       stats: episodeStats,
       createdAt: instant(novel.createdAt) ?? "",
       updatedAt: instant(novel.updatedAt) ?? "",
+      // IPE-PLUGIN-002C: the hash of the whole row as read, for catalog.novel.update's expectedRevision.
+      revision: episodeEditorRevision(novel),
     };
   });
 }

@@ -31,6 +31,14 @@
 // every novel, an author only the novels they own, anyone else is denied, and
 // a novel outside that scope is NOT_FOUND. They change nothing: the mutation
 // surface is still draft.edit + checker.run + the six 001E knowledge writes.
+//
+// 002C (Catalog Draft Management) adds five MUTATION tools over the same
+// catalog behind two new scopes: catalog.novel.create / catalog.novel.update
+// (catalog:write) and catalog.episode.create / catalog.episode.update /
+// catalog.episode.batchCreate (episode:write). Same authorization as the 002B
+// reads, on locked rows. They only ever create or change DRAFTS: an episode
+// that is published, or ever was, is refused, and nothing here publishes,
+// unpublishes or deletes - publishing stays on the website.
 
 export const PLUGIN_PERMISSION_SCOPES = [
   "identity:read",
@@ -50,6 +58,9 @@ export const PLUGIN_PERMISSION_SCOPES = [
   "catalog:read",
   "episode:read",
   "episode_content:read",
+  // ---- IPE-PLUGIN-002C Catalog Draft Management ----
+  "catalog:write",
+  "episode:write",
 ] as const;
 
 export type PluginPermissionScope = (typeof PLUGIN_PERMISSION_SCOPES)[number];
@@ -57,7 +68,7 @@ export type PluginPermissionScope = (typeof PLUGIN_PERMISSION_SCOPES)[number];
 export type PluginCapabilityDefinition = {
   /** The OAuth scope a token must carry for this capability. */
   requiredScope: PluginPermissionScope;
-  /** READ_ONLY surfaces data; MUTATION changes editorial state (the bounded 001D slice and the 001E per-novel knowledge writes only). */
+  /** READ_ONLY surfaces data; MUTATION changes state (the bounded 001D slice, the 001E per-novel knowledge writes and the 002C catalog drafts only). */
   effect: "READ_ONLY" | "MUTATION";
   description: string;
 };
@@ -261,6 +272,42 @@ export const PLUGIN_CAPABILITIES = {
     description:
       "Check one catalog novel's episode numbering without reading any text and without changing anything: a chapter number held by more than one chapter (aliases such as 005 and 5 count as the same number), ranges of chapters that no published episode covers, packages whose ranges overlap, chapters that lie inside a package range which that package does not open (the reader opens a chapter through a package only through a mapping row of exactly that pair: the chapter is mapped to no package, or only to another one), packages without a parsable range and numbers that are not numeric. A chapter the package opens through its own mapping row is the intended package mapping and is never reported - a package mapped to its own chapters produces no finding. coverage.status is 'complete' only when every check ran over every episode of the novel and this answer is the last one, 'partial' when more findings follow (coverage.nextCursor), and 'incomplete' when a size limit stopped a check - such an answer carries only findings the rows it did read prove, and the check says what it left out; a check that did not cover everything is never reported as complete. CONFLICT SCAN_CONFLICT: the novel's episodes changed between two pages of findings - scan it again without a cursor.",
   },
+
+  // ---- IPE-PLUGIN-002C Catalog Draft Management ----
+  // Five writes over the same catalog, behind catalog:write / episode:write.
+  // Authorization is the 002B rule decided on locked rows; a write happens at
+  // most once per idempotencyKey, only against the revision the caller read,
+  // and only while its target has never been published.
+  "catalog.novel.create": {
+    requiredScope: "catalog:write",
+    effect: "MUTATION",
+    description:
+      "Create a novel in the WEBSITE CATALOG as an unpublished draft (publicationStatus 'archived': readers do not see it until it is published on the website). Fields: title, description, storyStatus. The novel belongs to the calling account, which must be an admin or an author (the byline is the account's own author name). Nothing else changes and nothing is published. The answer names the novel (novelId, slug) and gives its revision, which catalog.novel.update needs. idempotencyKey: a retry with the same key and the same arguments returns the first answer instead of creating a second novel; the same key with different arguments is CONFLICT IDEMPOTENCY_CONFLICT.",
+  },
+  "catalog.novel.update": {
+    requiredScope: "catalog:write",
+    effect: "MUTATION",
+    description:
+      "Change the title, description or storyStatus of ONE catalog novel while it is not published (publicationStatus 'archived'). An admin may change any novel, an author only the novels they own; anyone else, or a novel outside that scope, is refused or NOT_FOUND. CONFLICT NOVEL_NOT_DRAFT: the novel is published - this tool never publishes, unpublishes, or changes a published novel. Send expectedRevision, the revision of catalog.novel.get or of the last write: CONFLICT REVISION_CONFLICT means the novel changed since it was read - read it again. A new title gives the novel a new slug. idempotencyKey as in catalog.novel.create.",
+  },
+  "catalog.episode.create": {
+    requiredScope: "episode:write",
+    effect: "MUTATION",
+    description:
+      "Create ONE episode of a catalog novel as an unpublished draft: episodeNumber, title, description, content (plain_text, markdown or html - default plain_text), isFree and price, sortOrder. A plugin draft is always a single chapter (saleMode 'chapter') and is never published - publishing stays on the website. Access to the novel as catalog.novel.update. The number must be free in the novel, aliases counting as the same number (1 and 001): CONFLICT EPISODE_NUMBER_CONFLICT. The answer names the episode and gives its revision. idempotencyKey as in catalog.novel.create.",
+  },
+  "catalog.episode.update": {
+    requiredScope: "episode:write",
+    effect: "MUTATION",
+    description:
+      "Change ONE catalog episode's number, title, description, content, contentFormat, free flag / price or sortOrder - only while the episode has NEVER been published. CONFLICT EPISODE_NOT_DRAFT: it is published, or it was published and later set back to draft; no revision makes that editable here. Access to its novel as catalog.novel.update. Send expectedRevision, the editorRevision of catalog.episode.get or the revision of the last write: CONFLICT REVISION_CONFLICT means the episode changed since it was read - read it again. A new number must be free in the novel: CONFLICT EPISODE_NUMBER_CONFLICT. idempotencyKey as in catalog.novel.create.",
+  },
+  "catalog.episode.batchCreate": {
+    requiredScope: "episode:write",
+    effect: "MUTATION",
+    description:
+      "Create several draft episodes of ONE catalog novel in a single write - all of them or none. episodes holds 1 to 20 items with the fields of catalog.episode.create (no novelId), at most 1,000,000 code units of text in total. Every number must be free in the novel, also against the other items of the same batch: CONFLICT EPISODE_NUMBER_CONFLICT and the whole batch is not written. Access to the novel as catalog.novel.update. One idempotencyKey covers the whole batch. The answer lists the episodes in the order given, each with its revision.",
+  },
 } as const satisfies Record<string, PluginCapabilityDefinition>;
 
 export type PluginCapability = keyof typeof PLUGIN_CAPABILITIES;
@@ -339,6 +386,16 @@ export const PLUGIN_SCOPE_CONSENT_COPY = {
     label: "เนื้อหาตอน",
     detail: "อ่านเนื้อความของตอนและแพ็กตอนบนเว็บ รวมถึงตอนที่มีค่าใช้จ่าย โดยไม่แก้ไขอะไร",
   },
+  // IPE-PLUGIN-002C: the two write scopes. Only drafts - nothing here
+  // publishes, unpublishes or deletes.
+  "catalog:write": {
+    label: "นิยายฉบับร่าง",
+    detail: "สร้างนิยายใหม่ที่ยังไม่เผยแพร่ และแก้ไขชื่อ คำโปรย์ หรือสถานะเรื่องของนิยายที่ยังไม่เผยแพร่ ตามสิทธิ์ของบัญชีคุณ (ผู้ดูแลระบบทุกนิยาย นักเขียนเฉพาะนิยายของตนเอง) ไม่สามารถเผยแพร่หรือเลิกเผยแพร่ได้",
+  },
+  "episode:write": {
+    label: "ตอนฉบับร่าง",
+    detail: "สร้างตอนใหม่ และแก้ไขตอนที่ยังไม่เคยเผยแพร่ ทั้งเลขตอน ชื่อ คำโปรย์ เนื้อหา และราคา ในนิยายที่คุณมีสิทธิ์แก้ไข ไม่สามารถแก้ไขตอนที่เคยเผยแพร่แล้ว และไม่สามารถเผยแพร่หรือเลิกเผยแพร่ได้",
+  },
 } as const satisfies Record<PluginPermissionScope, { label: string; detail: string }>;
 
 /** True when a MUTATION capability sits behind the scope - such a scope is never presented as read-only. */
@@ -387,6 +444,11 @@ export const PLUGIN_V1_ENABLED_CAPABILITIES = [
   "catalog.episode.get",
   "catalog.episode.read",
   "catalog.episode.scan",
+  "catalog.novel.create",
+  "catalog.novel.update",
+  "catalog.episode.create",
+  "catalog.episode.update",
+  "catalog.episode.batchCreate",
 ] as const satisfies readonly PluginCapability[];
 
 /** The bounded 001D mutation allowlist - the ONLY edit commands a plugin may carry. */

@@ -123,6 +123,7 @@ import {
   pluginOAuthAuthorizations,
   pluginOAuthConsentAttempts,
   pluginRefreshGrants,
+  pluginCatalogWriteRequests,
 } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import { resolveNovelDisplayUpdatedAt } from "./novelDisplayTimestamp";
@@ -1463,6 +1464,7 @@ export async function createEpisode(data: {
   description?: string;
   isPublished?: boolean;
   publishedAt?: Date;
+  firstPublishedAt?: Date | null;
   sortOrder?: number;
 }, tx?: any) {
   const db = tx ?? (await getDb());
@@ -1473,6 +1475,11 @@ export async function createEpisode(data: {
 
   // Auto-calculate wordCount if content provided
   const wordCount = data.content ? Math.round(data.content.split(/\s+/).length) : null;
+  // IPE-PLUGIN-002C: a row born published (the column default) has been
+  // published. The marker is the server's time, never a supplied publishedAt.
+  const firstPublishedAt = data.firstPublishedAt !== undefined
+    ? data.firstPublishedAt
+    : data.isPublished !== false ? new Date() : null;
 
   const result = await db.insert(episodes).values({
     novelId: data.novelId,
@@ -1487,6 +1494,7 @@ export async function createEpisode(data: {
     description: data.description || null,
     isPublished: data.isPublished !== false,
     publishedAt: data.publishedAt || null,
+    firstPublishedAt,
     sortOrder: data.sortOrder || null,
     wordCount: wordCount,
   });
@@ -1514,6 +1522,14 @@ export async function updateEpisode(episodeId: number, data: any, tx?: any) {
   // Auto-calculate wordCount if content is being updated
   if (data.content !== undefined) {
     data.wordCount = data.content ? Math.round(data.content.split(/\s+/).length) : null;
+  }
+  // IPE-PLUGIN-002C: a write that publishes the episode, or stamps a
+  // publishedAt, means it has been published. The marker keeps its first
+  // value (an unpublish never clears it) and is never a supplied date. It
+  // comes from the database clock: a JS Date inside a raw SQL fragment is
+  // formatted in the HOST's time zone, not mapped like a column value.
+  if (data.firstPublishedAt === undefined && (data.isPublished === true || data.publishedAt instanceof Date)) {
+    data.firstPublishedAt = sql`coalesce(${episodes.firstPublishedAt}, NOW())`;
   }
 
   await db.update(episodes).set(data).where(eq(episodes.id, episodeId));
@@ -3445,16 +3461,18 @@ export async function createAuthorOwnedNovel(
   return createAuthorOwnedNovelWithDb(db, userId, data);
 }
 
+type AuthorOwnedNovelData = {
+  title: string;
+  description?: string;
+  coverImageUrl?: string;
+  publicationStatus?: "published" | "archived";
+  storyStatus?: "ongoing" | "finished";
+};
+
 export async function createAuthorOwnedNovelWithDb(
   db: any,
   userId: number,
-  data: {
-    title: string;
-    description?: string;
-    coverImageUrl?: string;
-    publicationStatus?: "published" | "archived";
-    storyStatus?: "ongoing" | "finished";
-  }
+  data: AuthorOwnedNovelData
 ) {
   // IPE-063R5 (P1): `db` here is the top-level POOLED client, NOT a
   // transaction executor. Passing it as the guard's second argument made
@@ -3463,60 +3481,74 @@ export async function createAuthorOwnedNovelWithDb(
   // transaction is now opened EXPLICITLY here and the real tx is handed to
   // the guard, giving ONE transaction around: users-row lock → merge-state
   // inspection → Author identity resolution → novel insert → commit.
-  return db.transaction(async (tx: any) => {
-    await assertAccountMergeClassifiedMutationAllowed(userId, tx);
-    const actor = await lockUserRowForUpdate(userId, tx);
-    if (!actor || (actor.role !== "admin" && actor.role !== "author")) {
-      throw Object.assign(new Error("Catalog access is no longer valid"), { statusCode: 403 });
-    }
-    const profile = await resolveEffectiveAuthorNameWithDb(tx, userId);
-    if (!profile) {
-      throw Object.assign(
-        new Error("กรุณาตั้งชื่อบัญชีแอดมินหรือชื่อ Author ก่อนสร้างนิยาย"),
-        { statusCode: 400 }
-      );
-    }
-    const slug = await generateUniqueSlug(data.title, undefined, tx);
-    const result = await tx.insert(novels).values({
-      title: data.title,
-      author: profile.effectiveAuthorName,
-      authorUserId: userId,
-      description: data.description || "",
-      coverImageUrl: data.coverImageUrl || "",
-      slug,
-      publicationStatus: data.publicationStatus || "published",
-      storyStatus: data.storyStatus || "ongoing",
-    });
-    let insertedId: number | undefined;
-    if (typeof result === "object" && result !== null) {
-      insertedId = (result as any).insertId;
-      if (!insertedId && Array.isArray(result) && result[0]) {
-        insertedId = (result[0] as any).insertId;
-      }
-      if (!insertedId && (result as any).meta) {
-        insertedId = (result as any).meta.insertId;
-      }
-    }
-    if (!insertedId) {
-      throw new Error("Failed to extract inserted novel ID from database result");
-    }
-    // IPE-NOTIFICATIONS P1: a novel born "published" inside this very
-    // transaction is provably first-public (the row cannot predate its own
-    // creation). Gated by NOTIFICATIONS_ENABLED AND
-    // NOTIFICATIONS_CATALOG_FANOUT_ENABLED; disabled = zero notification SQL.
-    if ((data.publicationStatus || "published") !== "archived") {
-      await recordNovelFirstPublicationIfEnabled(tx, {
-        novelId: insertedId,
-        flags: NOTIFICATION_RUNTIME_FLAGS,
-        env: process.env,
-      });
-    }
-    return {
-      id: insertedId,
-      author: profile.effectiveAuthorName,
-      authorUserId: userId,
-    } as any;
+  return db.transaction(async (tx: any) => createAuthorOwnedNovelInTransaction(tx, userId, data));
+}
+
+/**
+ * The body of createAuthorOwnedNovelWithDb, for a caller that already holds
+ * the transaction (IPE-PLUGIN-002C: the plugin's draft-novel create runs it
+ * inside the transaction that also records its idempotency ledger row). The
+ * order and the checks are the same, so there is one implementation of how an
+ * author-owned novel comes to exist: merge-state inspection → users-row lock
+ * → Author identity resolution → novel insert.
+ */
+export async function createAuthorOwnedNovelInTransaction(
+  tx: any,
+  userId: number,
+  data: AuthorOwnedNovelData
+) {
+  await assertAccountMergeClassifiedMutationAllowed(userId, tx);
+  const actor = await lockUserRowForUpdate(userId, tx);
+  if (!actor || (actor.role !== "admin" && actor.role !== "author")) {
+    throw Object.assign(new Error("Catalog access is no longer valid"), { statusCode: 403 });
+  }
+  const profile = await resolveEffectiveAuthorNameWithDb(tx, userId);
+  if (!profile) {
+    throw Object.assign(
+      new Error("กรุณาตั้งชื่อบัญชีแอดมินหรือชื่อ Author ก่อนสร้างนิยาย"),
+      { statusCode: 400 }
+    );
+  }
+  const slug = await generateUniqueSlug(data.title, undefined, tx);
+  const result = await tx.insert(novels).values({
+    title: data.title,
+    author: profile.effectiveAuthorName,
+    authorUserId: userId,
+    description: data.description || "",
+    coverImageUrl: data.coverImageUrl || "",
+    slug,
+    publicationStatus: data.publicationStatus || "published",
+    storyStatus: data.storyStatus || "ongoing",
   });
+  let insertedId: number | undefined;
+  if (typeof result === "object" && result !== null) {
+    insertedId = (result as any).insertId;
+    if (!insertedId && Array.isArray(result) && result[0]) {
+      insertedId = (result[0] as any).insertId;
+    }
+    if (!insertedId && (result as any).meta) {
+      insertedId = (result as any).meta.insertId;
+    }
+  }
+  if (!insertedId) {
+    throw new Error("Failed to extract inserted novel ID from database result");
+  }
+  // IPE-NOTIFICATIONS P1: a novel born "published" inside this very
+  // transaction is provably first-public (the row cannot predate its own
+  // creation). Gated by NOTIFICATIONS_ENABLED AND
+  // NOTIFICATIONS_CATALOG_FANOUT_ENABLED; disabled = zero notification SQL.
+  if ((data.publicationStatus || "published") !== "archived") {
+    await recordNovelFirstPublicationIfEnabled(tx, {
+      novelId: insertedId,
+      flags: NOTIFICATION_RUNTIME_FLAGS,
+      env: process.env,
+    });
+  }
+  return {
+    id: insertedId,
+    author: profile.effectiveAuthorName,
+    authorUserId: userId,
+  } as any;
 }
 
 /**
@@ -3717,10 +3749,15 @@ async function insertCatalogEpisode(
   if (actorUserId == null) {
     const database = await getDb();
     if (!database) throw new Error("Database not available");
-    return database.insert(episodes).values(values);
+    return database.insert(episodes).values(bornPublished(values));
   }
   const { withCatalogNovelWrite } = await import("./authz/catalogAccess");
-  return withCatalogNovelWrite(actorUserId, novelId, async (tx) => tx.insert(episodes).values(values));
+  return withCatalogNovelWrite(actorUserId, novelId, async (tx) => tx.insert(episodes).values(bornPublished(values)));
+}
+
+/** These rows carry no isPublished, so the column default publishes them: they have been published. */
+function bornPublished<T extends object>(values: T) {
+  return { ...values, firstPublishedAt: new Date() };
 }
 
 /**
@@ -8829,6 +8866,9 @@ const ACCOUNT_RECOVERY_USER_OWNED_DATA_CHECKS: Array<{
   { table: "pluginOAuthAuthorizationCodes", check: async (userId, db) => (await db.select({ id: pluginOAuthAuthorizationCodes.id }).from(pluginOAuthAuthorizationCodes).where(eq(pluginOAuthAuthorizationCodes.userId, userId)).limit(1)).length },
   { table: "pluginAccessGrants", check: async (userId, db) => (await db.select({ id: pluginAccessGrants.id }).from(pluginAccessGrants).where(eq(pluginAccessGrants.userId, userId)).limit(1)).length },
   { table: "pluginRefreshGrants", check: async (userId, db) => (await db.select({ id: pluginRefreshGrants.id }).from(pluginRefreshGrants).where(eq(pluginRefreshGrants.userId, userId)).limit(1)).length },
+  // IPE-PLUGIN-002C (migration 0084) - the catalog draft write tools'
+  // idempotency ledger is keyed by the acting account.
+  { table: "pluginCatalogWriteRequests", check: async (userId, db) => (await db.select({ id: pluginCatalogWriteRequests.id }).from(pluginCatalogWriteRequests).where(eq(pluginCatalogWriteRequests.actorUserId, userId)).limit(1)).length },
   // IPE-NOTIFICATIONS (PAT-15–30) - the account's own notification
   // inbox/settings/operations (see accountRecoveryDataClassification.ts;
   // entries mirrored here so the no-drift cross-check stays exact).
@@ -9266,6 +9306,16 @@ const ACCOUNT_MERGE_TABLE_CHECKS: AccountMergeTableCheck[] = [
     category: "user_owned",
     userIdColumnName: "userId",
     countFor: plainUserIdCount(pluginRefreshGrants, pluginRefreshGrants.userId),
+  },
+  // IPE-PLUGIN-002C (migration 0084) - the catalog draft write tools'
+  // idempotency ledger. The conflict key is the real UNIQUE constraint minus
+  // the user column.
+  {
+    table: "pluginCatalogWriteRequests",
+    category: "user_owned",
+    userIdColumnName: "actorUserId",
+    countFor: plainUserIdCount(pluginCatalogWriteRequests, pluginCatalogWriteRequests.actorUserId),
+    conflictKeyColumns: ["clientId", "capability", "idempotencyKey"],
   },
 
   // ---- indirect (no direct userId column - counted via a join to the

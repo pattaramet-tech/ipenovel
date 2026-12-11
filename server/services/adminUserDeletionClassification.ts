@@ -175,6 +175,8 @@ export const ADMIN_USER_DELETION_CLASSIFICATION: AdminUserDeletionColumnClassifi
   { table: "pluginAccessGrants", column: "userId", category: "user_owned", reference: "Plugin Access Tokens", reason: "Plugin access tokens are bound to the consented user and must not be orphaned by hard deletion." },
   { table: "pluginRefreshGrants", column: "userId", category: "user_owned", reference: "Plugin Refresh Tokens", reason: "Plugin refresh tokens are bound to the consented user and must not be orphaned by hard deletion." },
   { table: "pluginAuditLogs", column: "actorUserId", category: "audit_or_actor", reference: "Plugin Audit Actor References", reason: "The actor recorded on an append-only plugin audit row is durable provenance that must remain attributable." },
+  // IPE-PLUGIN-002C (migration 0084): the catalog draft write tools' idempotency ledger is keyed by the acting account - its own retry tokens and replay answers.
+  { table: "pluginCatalogWriteRequests", column: "actorUserId", category: "user_owned", reference: "Plugin Catalog Write Requests", reason: "The account's own plugin catalog-write retry tokens and stored replay answers are per-user operational state." },
   // IPE-PLUGIN-001E (migration 0083): the per-novel editorial knowledge
   // written through the plugin MCP tools. These columns record who wrote or
   // last changed shared editorial state on a Workspace novel binding, so a

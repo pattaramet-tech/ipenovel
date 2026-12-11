@@ -334,6 +334,8 @@ export async function repairHistoricalPublishedPack(input: {
       isFree: sale.isFree,
       isPublished: true,
       publishedAt: firstPublishedAt,
+      // The package row is born published, so it has been published (IPE-PLUGIN-002C).
+      firstPublishedAt: new Date(),
       wordCount,
       sortOrder: sortOrders.length ? Math.min(...sortOrders) : null,
     });

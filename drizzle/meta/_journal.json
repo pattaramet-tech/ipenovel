@@ -589,6 +589,13 @@
       "when": 1795000012000,
       "tag": "0083_plugin_editorial_intelligence",
       "breakpoints": true
+    },
+    {
+      "idx": 84,
+      "version": "5",
+      "when": 1795000013000,
+      "tag": "0084_plugin_catalog_draft",
+      "breakpoints": true
     }
   ]
 }

@@ -240,7 +240,7 @@ export async function publishPackageSplitChapters(input: {
       // novelId + saleMode + isPublished (defense-in-depth).
       const result: any = await tx
         .update(episodes)
-        .set({ isPublished: true, publishedAt: now })
+        .set({ isPublished: true, publishedAt: now, firstPublishedAt: sql`coalesce(${episodes.firstPublishedAt}, NOW())` })
         .where(
           and(
             inArray(episodes.id, publishable),

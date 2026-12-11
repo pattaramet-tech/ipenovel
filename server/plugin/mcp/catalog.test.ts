@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { z } from "zod";
 import { PLUGIN_CAPABILITIES, PLUGIN_PERMISSION_SCOPES, PLUGIN_V1_ENABLED_CAPABILITIES } from "../controlPlane";
+import { CATALOG_DRAFT_TOOL_SCHEMAS } from "./catalogDraft";
 import {
   CATALOG_TOOL_JSON_SCHEMAS,
   CATALOG_TOOL_SCHEMAS,
@@ -93,9 +94,16 @@ function kindsOf(input: CatalogNumberingRow[], mappings: Mappings = NONE) {
 
 describe("002B argument schemas", () => {
   it("every 002B tool has a schema, and the registry has no tool without one", () => {
-    const catalogCapabilities = Object.keys(PLUGIN_CAPABILITIES).filter(name => name.startsWith("catalog."));
+    // The catalog.* tools of 002B are its seven reads; the five 002C draft writes have their own schemas.
+    const catalogCapabilities = Object.keys(PLUGIN_CAPABILITIES).filter(
+      name => name.startsWith("catalog.") && PLUGIN_CAPABILITIES[name as keyof typeof PLUGIN_CAPABILITIES].effect === "READ_ONLY"
+    );
     expect(Object.keys(CATALOG_TOOL_SCHEMAS).sort()).toEqual(catalogCapabilities.sort());
     expect(Object.keys(CATALOG_TOOL_JSON_SCHEMAS).sort()).toEqual(catalogCapabilities.sort());
+    const everyCatalogTool = Object.keys(PLUGIN_CAPABILITIES).filter(name => name.startsWith("catalog."));
+    expect([...Object.keys(CATALOG_TOOL_SCHEMAS), ...Object.keys(CATALOG_DRAFT_TOOL_SCHEMAS)].sort()).toEqual(
+      everyCatalogTool.sort()
+    );
     for (const name of catalogCapabilities) {
       expect(PLUGIN_V1_ENABLED_CAPABILITIES as readonly string[], name).toContain(name);
     }
@@ -208,9 +216,11 @@ describe("002B tools/list inputSchema", () => {
   });
 
   it("names the three catalog scopes in the registry, after the thirteen existing ones", () => {
-    expect(PLUGIN_PERMISSION_SCOPES.slice(13)).toEqual(["catalog:read", "episode:read", "episode_content:read"]);
-    expect(PLUGIN_PERMISSION_SCOPES).toHaveLength(16);
-    expect(Object.keys(PLUGIN_CAPABILITIES)).toHaveLength(33);
+    expect(PLUGIN_PERMISSION_SCOPES.slice(13, 16)).toEqual(["catalog:read", "episode:read", "episode_content:read"]);
+    // 002C appends its two write scopes after the 002B reads.
+    expect(PLUGIN_PERMISSION_SCOPES.slice(16)).toEqual(["catalog:write", "episode:write"]);
+    expect(PLUGIN_PERMISSION_SCOPES).toHaveLength(18);
+    expect(Object.keys(PLUGIN_CAPABILITIES)).toHaveLength(38);
   });
 });
 

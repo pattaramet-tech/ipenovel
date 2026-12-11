@@ -91,19 +91,21 @@ describe("IPE-PLUGIN-001E migration 0083", () => {
     expect(migration).toContain("`idempotencyKey` varchar(255) NOT NULL");
   });
 
-  it("is the last entry of the migration journal, after every earlier one", () => {
+  it("is entry 83 of the migration journal, once, after every earlier one", () => {
     const journal = JSON.parse(source("drizzle/meta/_journal.json")) as {
       entries: Array<{ idx: number; when: number; tag: string }>;
     };
     const tags = journal.entries.map(entry => entry.tag);
     expect(tags.filter(tag => tag === "0083_plugin_editorial_intelligence")).toHaveLength(1);
-    expect(tags.at(-1)).toBe("0083_plugin_editorial_intelligence");
+    // It was the last entry when 001E landed; IPE-PLUGIN-002C appended 0084,
+    // so what stays pinned is its place in the journal, not the journal's end.
+    expect(tags[83]).toBe("0083_plugin_editorial_intelligence");
     for (let index = 1; index < journal.entries.length; index += 1) {
       expect(journal.entries[index]!.when, journal.entries[index]!.tag).toBeGreaterThan(
         journal.entries[index - 1]!.when
       );
     }
-    expect(journal.entries.at(-1)?.idx).toBe(83);
+    expect(journal.entries[83]?.idx).toBe(83);
   });
 
   it("lists the four tables and their identity indexes in the migration runner's verification", () => {

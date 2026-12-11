@@ -167,6 +167,14 @@ const productionGuardEvidence: Record<string, string[]> = {
     "assertAccountMergeClassifiedMutationAllowed(input.userId, db)",
     ".insert(pluginRefreshGrants)",
   ],
+  // IPE-PLUGIN-002C: the catalog draft write tools' idempotency ledger. The
+  // plugin store is its one writer (insertPluginCatalogWriteRequest), and it
+  // takes the classified-mutation guard for the acting account before the
+  // insert, inside the same transaction as the catalog write itself.
+  pluginCatalogWriteRequests: [
+    "assertAccountMergeClassifiedMutationAllowed(userId, tx)",
+    "tx.insert(pluginCatalogWriteRequests)",
+  ],
   // P3: the whole upgrade execution (order creation + wallet debit +
   // entitlement finalization + credit-ledger writes) runs under ONE
   // classified-mutation guard inside the wallet branch of

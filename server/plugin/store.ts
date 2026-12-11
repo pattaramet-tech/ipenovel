@@ -1,8 +1,10 @@
 import { and, asc, eq, gt, isNull, lt, or, sql } from "drizzle-orm";
 import {
+  episodes,
   novels,
   pluginAccessGrants,
   pluginAuditLogs,
+  pluginCatalogWriteRequests,
   pluginOAuthAuthorizationCodes,
   pluginOAuthAuthorizations,
   pluginOAuthClients,
@@ -19,6 +21,9 @@ import {
   workspaceMembers,
   workspaceNovels,
   workspaceWorkspaces,
+  type Episode,
+  type Novel,
+  type PluginCatalogWriteRequest,
   type PluginOAuthAuthorization,
   type PluginOAuthClient,
   type PluginRefreshGrant,
@@ -1136,4 +1141,85 @@ export async function listPluginChapterParagraphRows(input: {
     ...row,
     paragraphOrder: Number(row.paragraphOrder),
   }));
+}
+
+// ---------------------------------------------------------------------------
+// IPE-PLUGIN-002C catalog draft writes. Every helper takes the transaction the
+// write runs in. The caller opens it through the catalog write helpers
+// (server/authz/catalogAccess), which lock the actor row and the novel row, so
+// two writers of one novel - or two retries of one request - are serialized.
+// The idempotency ledger row commits in the SAME transaction as the write it
+// stands for, or not at all.
+// ---------------------------------------------------------------------------
+
+/** One whole catalog novel row, locked - the revision is a hash of every column. */
+export async function lockPluginCatalogNovel(
+  tx: PluginDbExecutor,
+  novelId: number
+): Promise<Novel | null> {
+  const rows = await tx.select().from(novels).where(eq(novels.id, novelId)).limit(1).for("update");
+  return rows[0] ?? null;
+}
+
+/** One whole episode row, locked - taken AFTER the novel row, never before. */
+export async function lockPluginCatalogEpisode(
+  tx: PluginDbExecutor,
+  episodeId: number
+): Promise<Episode | null> {
+  const rows = await tx.select().from(episodes).where(eq(episodes.id, episodeId)).limit(1).for("update");
+  return rows[0] ?? null;
+}
+
+/** The namespace of one idempotency key: the account, the client, the tool. */
+export type PluginCatalogWriteKey = {
+  actorUserId: number;
+  clientId: string;
+  capability: string;
+  idempotencyKey: string;
+};
+
+/**
+ * The ledger row of a key - i.e. the write already happened. A plain read:
+ * the caller holds the lock that serializes the key's namespace.
+ */
+export async function findPluginCatalogWriteRequest(
+  tx: PluginDbExecutor,
+  key: PluginCatalogWriteKey
+): Promise<PluginCatalogWriteRequest | null> {
+  const rows = await tx
+    .select()
+    .from(pluginCatalogWriteRequests)
+    .where(
+      and(
+        eq(pluginCatalogWriteRequests.actorUserId, key.actorUserId),
+        eq(pluginCatalogWriteRequests.clientId, key.clientId),
+        eq(pluginCatalogWriteRequests.capability, key.capability),
+        eq(pluginCatalogWriteRequests.idempotencyKey, key.idempotencyKey)
+      )
+    )
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+/**
+ * Records an accepted write on its ledger. The account is a classified
+ * mutation subject (the row is keyed by it), so the guard runs first; a
+ * duplicate here means the same key was written concurrently, and the failed
+ * statement rolls the whole transaction - the write included - back.
+ */
+export async function insertPluginCatalogWriteRequest(
+  tx: PluginDbExecutor,
+  input: {
+    actorUserId: number;
+    clientId: string;
+    capability: string;
+    idempotencyKey: string;
+    payloadSha256: string;
+    novelId: number;
+    responseJson: string;
+  }
+): Promise<void> {
+  const userId = input.actorUserId;
+  await assertAccountMergeClassifiedMutationAllowed(userId, tx);
+  await tx.insert(pluginCatalogWriteRequests).values(input);
 }

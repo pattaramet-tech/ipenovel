@@ -1015,6 +1015,7 @@ export async function applyPackageSplitInTx(
       saleMode: "chapter",
       isPublished: publish,
       publishedAt: publish ? now : null,
+      firstPublishedAt: publish ? now : null,
       sortOrder: row.chapterNumber,
     });
     const insertId = Number((Array.isArray(result) ? result[0] : result)?.insertId);

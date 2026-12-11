@@ -539,9 +539,9 @@ describe("plugin AI Editorial Intelligence (001E)", () => {
     expect(changeSection).not.toContain("<code>chapter:read</code>");
   });
 
-  it("tools/list advertises 33 tools - the 13 original ones unchanged + the 13 intelligence tools + the 7 catalog tools, as closed objects", async () => {
+  it("tools/list advertises 38 tools - the 13 original ones unchanged + the 13 intelligence tools + the 7 catalog tools + the 5 catalog draft writes, as closed objects", async () => {
     const tools = await listTools(grantOwner);
-    expect(tools).toHaveLength(33);
+    expect(tools).toHaveLength(38);
     const byName = Object.fromEntries(tools.map(tool => [tool.name, tool]));
     for (const name of [
       "chapter.read", "continuity.scan", "story_standards.get", "story_standards.set", "novel_memory.get",

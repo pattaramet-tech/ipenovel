@@ -101,7 +101,7 @@ export interface TestEpisodeFixture {
 
 export async function createTestEpisode(
   novelId: number,
-  overrides: Partial<{ price: string; isFree: boolean; isPublished: boolean; title: string }> = {}
+  overrides: Partial<{ price: string; isFree: boolean; isPublished: boolean; title: string; publishedAt: Date | null; firstPublishedAt: Date | null }> = {}
 ): Promise<TestEpisodeFixture> {
   const db = getTestDb();
   const tag = uniqueTestTag("ep");
@@ -113,6 +113,11 @@ export async function createTestEpisode(
     price: overrides.price ?? "100.00",
     isFree: overrides.isFree ?? false,
     isPublished: overrides.isPublished ?? true,
+    // A published row has been published, so it carries the first-publication marker like a real one.
+    publishedAt: overrides.publishedAt,
+    firstPublishedAt: overrides.firstPublishedAt !== undefined
+      ? overrides.firstPublishedAt
+      : overrides.isPublished === false ? null : new Date(),
     saleMode: "chapter",
   });
   return { id: extractInsertId(result), episodeNumber };

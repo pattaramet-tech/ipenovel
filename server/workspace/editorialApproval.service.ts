@@ -1505,6 +1505,7 @@ export async function stageEditorialEpisodeDraft(input: {
               isFree,
               isPublished: false,
               publishedAt: null,
+              firstPublishedAt: null,
               wordCount: plan.wordCount,
             })
           );

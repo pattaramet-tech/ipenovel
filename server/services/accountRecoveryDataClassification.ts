@@ -262,6 +262,17 @@ export const ACCOUNT_RECOVERY_USER_DATA_CLASSIFICATION: AccountRecoveryColumnCla
     category: "deliberately_ignored",
     reason: "Plugin audit actor provenance is append-only historical evidence, not mutable account-owned state.",
   },
+  // IPE-PLUGIN-002C (migration 0084): the catalog draft write tools' durable
+  // idempotency ledger is keyed by the acting account - its rows are that
+  // account's own retry tokens and stored replay answers, so they are
+  // user-owned state exactly like engagementIdempotencyRecords, not an actor
+  // stamp on a row that belongs to something else.
+  {
+    table: "pluginCatalogWriteRequests",
+    column: "actorUserId",
+    category: "user_owned_hard_block",
+    reason: "The account's own plugin catalog-write retry tokens (idempotency fingerprints + stored replay answers) - per-user operational state.",
+  },
 
   // ---- IPE-PLUGIN-001E (migration 0083): the per-novel editorial knowledge
   // written through the plugin MCP tools (Story Standards, Novel Memory,

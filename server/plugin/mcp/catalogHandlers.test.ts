@@ -304,7 +304,8 @@ describe("002B handlers - who may read what", () => {
 
 describe("catalog.novel.get", () => {
   it("returns the novel's metadata, categories and statistics - archived ones included - and nothing else", async () => {
-    const deps = fakeDeps({ getNovel: vi.fn(async () => novelRow({ publicationStatus: "archived" })) });
+    const row = novelRow({ publicationStatus: "archived" });
+    const deps = fakeDeps({ getNovel: vi.fn(async () => row) });
     const outcome = await handleCatalogNovelGet(PRINCIPAL, { novelId: NOVEL }, deps);
     expect(outcome).toEqual({
       status: "ok",
@@ -320,6 +321,8 @@ describe("catalog.novel.get", () => {
         stats: STATS,
         createdAt: "2026-12-01T00:00:00.000Z",
         updatedAt: "2026-12-02T03:04:05.000Z",
+        // IPE-PLUGIN-002C: the hash of the whole row as read - the expectedRevision of catalog.novel.update.
+        revision: episodeEditorRevision(row),
       },
     });
     const text = serialized(outcome);
@@ -1001,6 +1004,7 @@ function dispatchDeps(catalog: CatalogToolDeps, audit = new InMemoryPluginAuditS
     editorialTools: new Proxy({}, { get: () => unused }) as never,
     intelligenceTools: new Proxy({}, { get: () => unused }) as never,
     catalogTools: catalog,
+    catalogDraftTools: new Proxy({}, { get: () => unused }) as never,
   };
 }
 
