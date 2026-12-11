@@ -71,6 +71,8 @@ import {
 } from "../../workspace/editorialReview.service";
 import { scanNovelContinuity } from "../../workspace/continuityScan.service";
 import { newPluginCorrelationId } from "../audit";
+// IPE-PLUGIN-002B-R4A: the in-band authorization challenge of a scope denial.
+import { buildPluginInsufficientScopeToolResult } from "../oauth/challenge";
 import {
   INTELLIGENCE_TOOL_SCHEMAS,
   intelligenceJsonSchema,
@@ -147,6 +149,10 @@ import { assertCatalogNovelVisible, resolveCatalogListScope } from "../../authz/
 // capabilities are simply not advertised. All security decisions already
 // happened at the transport edge (bearer validation + scope authorization
 // below); the JSON-RPC layer only routes.
+//
+// IPE-PLUGIN-002B-R4A: the one thing it answers in-band on its own is a
+// scope denial - as a failed tool result that carries the authorization
+// challenge (see oauth/challenge.ts). The tool itself is never run.
 
 export const PLUGIN_MCP_PROTOCOL_VERSION = "2025-06-18";
 export const PLUGIN_MCP_SERVER_NAME = "ipenovel-plugin";
@@ -163,6 +169,12 @@ export type McpDispatchDependencies = {
   intelligenceTools: IntelligenceToolDeps;
   /** Website Catalog & Episode Read deps (002B) - current-role catalog access + the real catalog queries. */
   catalogTools: CatalogToolDeps;
+  /**
+   * R4A: URL of the Protected Resource Metadata document the scope challenge
+   * points the client at. Absent when no public base URL is configured - the
+   * challenge then names the scope without a metadata URL.
+   */
+  resourceMetadataUrl?: string;
 };
 
 export type McpDispatchOutcome =
@@ -361,11 +373,27 @@ function draftEditCommandJsonSchema(): Record<string, unknown> {
   };
 }
 
+/**
+ * The auth policy of one tool, declared PER TOOL for the OpenAI host (the
+ * `securitySchemes` array of the Apps SDK authentication documentation):
+ * every tool needs an OAuth 2.0 access token holding exactly its registry
+ * scope. None is `noauth` - the transport asks for a bearer on every request.
+ * The declaration only describes the policy; it enforces nothing. What
+ * enforces it is authorizePluginCapability() at tools/call.
+ */
+export type PluginToolSecurityScheme = { type: "oauth2"; scopes: [PluginPermissionScope] };
+
+function toolSecuritySchemes(scope: PluginPermissionScope): PluginToolSecurityScheme[] {
+  return [{ type: "oauth2", scopes: [scope] }];
+}
+
 /** tools/list is derived from the registry + enable allowlist - never hand-written. */
 export function buildPluginToolsList(): Array<{
   name: string;
   description: string;
   inputSchema: ToolJsonSchema | EditorCommandJsonSchema | Record<string, unknown>;
+  securitySchemes: PluginToolSecurityScheme[];
+  _meta: { securitySchemes: PluginToolSecurityScheme[] };
 }> {
   // The 001B-001D tools keep their hand-written schemas byte for byte.
   const schemas: Partial<Record<PluginCapability, ToolJsonSchema | EditorCommandJsonSchema>> = {
@@ -406,14 +434,22 @@ export function buildPluginToolsList(): Array<{
   ) as Record<IntelligenceCapability, Record<string, unknown>>;
   // The 002B catalog tools are derived from their zod arguments the same way.
   const catalogSchemas = CATALOG_TOOL_JSON_SCHEMAS as Record<CatalogCapability, Record<string, unknown>>;
-  return PLUGIN_V1_ENABLED_CAPABILITIES.map(capability => ({
-    name: capability,
-    description: PLUGIN_CAPABILITIES[capability].description,
-    inputSchema:
-      schemas[capability] ??
-      intelligenceSchemas[capability as IntelligenceCapability] ??
-      catalogSchemas[capability as CatalogCapability],
-  }));
+  return PLUGIN_V1_ENABLED_CAPABILITIES.map(capability => {
+    const requiredScope = PLUGIN_CAPABILITIES[capability].requiredScope;
+    return {
+      name: capability,
+      description: PLUGIN_CAPABILITIES[capability].description,
+      inputSchema:
+        schemas[capability] ??
+        intelligenceSchemas[capability as IntelligenceCapability] ??
+        catalogSchemas[capability as CatalogCapability],
+      // R4A: the policy sits where the documentation shows it - on the tool,
+      // and mirrored under its _meta. Separate arrays: nothing is shared
+      // between tools on the wire.
+      securitySchemes: toolSecuritySchemes(requiredScope),
+      _meta: { securitySchemes: toolSecuritySchemes(requiredScope) },
+    };
+  });
 }
 
 type ToolOutcome =
@@ -422,6 +458,8 @@ type ToolOutcome =
   | { kind: "not_found" }
   | { kind: "conflict"; code: string }
   | { kind: "denied"; reason: string }
+  /** R4A: a known, enabled tool called without its scope - answered with the challenge. */
+  | { kind: "insufficient_scope"; requiredScope: PluginPermissionScope }
   | { kind: "server_error" };
 
 /**
@@ -776,6 +814,9 @@ async function executeAuthorizedTool(
 
   if (!decision.allowed) {
     await audit("mcp_tool_denied", decision.reason);
+    if (decision.reason === "INSUFFICIENT_SCOPE" && decision.requiredScope) {
+      return { kind: "insufficient_scope", requiredScope: decision.requiredScope };
+    }
     return { kind: "denied", reason: decision.reason };
   }
 
@@ -877,8 +918,26 @@ async function handleMessage(
         };
       }
       const outcome = await executeAuthorizedTool(params.data.name, params.data.arguments, principal, scopes, deps);
+      if (outcome.kind === "insufficient_scope") {
+        // R4A: answered IN-BAND, as a failed tool result that carries the
+        // authorization challenge (`_meta["mcp/www_authenticate"]`). The
+        // challenge names the one scope this call needs; whether to ask the
+        // user for it is the client's step. The tool was not run.
+        return {
+          kind: "response",
+          status: 200,
+          body: jsonRpcResult(
+            id,
+            buildPluginInsufficientScopeToolResult({
+              requiredScope: outcome.requiredScope,
+              resourceMetadataUrl: deps.resourceMetadataUrl,
+            })
+          ),
+        };
+      }
       if (outcome.kind === "denied") {
-        // Registry/scope-level denial - protocol-level error, never in-band.
+        // Registry-level denial (unknown or disabled capability) - a
+        // protocol-level error, never in-band and never a challenge.
         return {
           kind: "response",
           status: 200,

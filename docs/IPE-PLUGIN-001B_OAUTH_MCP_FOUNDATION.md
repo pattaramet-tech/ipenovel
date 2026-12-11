@@ -36,6 +36,7 @@ as sha256 hashes** - no ciphertext, no key-management surface at all.
 | `/api/plugin/oauth/token` | POST | `client_secret_basic` or `client_secret_post` | `authorization_code` (single-use, atomic claim, PKCE verified) and `refresh_token` (rotation + reuse detection) |
 | `/api/plugin/oauth/revoke` | POST | same | RFC 7009; refresh revocation kills the whole grant family |
 | `/.well-known/oauth-authorization-server` | GET | none | RFC 8414 metadata (404 unless `PLUGIN_PUBLIC_BASE_URL` set) |
+| `/.well-known/oauth-protected-resource/api/plugin/mcp` and `/.well-known/oauth-protected-resource` | GET | none | RFC 9728 Protected Resource Metadata of the MCP endpoint (added by IPE-PLUGIN-002B-R4A; same document at both URLs; 404 unless `PLUGIN_PUBLIC_BASE_URL` set) |
 | `/api/plugin/mcp` | POST | `Authorization: Bearer` | JSON-RPC 2.0 MCP transport skeleton: `initialize`, `tools/list`, `tools/call` (only `identity.whoami`), `notifications/initialized` → 202 |
 
 **All of it 404s unless `PLUGIN_FOUNDATION_ENABLED` is exactly `"true"`** — the
@@ -53,7 +54,13 @@ runs with no database at all).
   self-signed wrong-issuer JWT, expired access token, revoked (RFC 7009),
   disabled client, insufficient scope, unknown capability, unknown MCP method —
   every one rejected (401 at the edge, or JSON-RPC `-32000` with a fixed
-  `data.reason`).
+  `data.reason`). *Changed by IPE-PLUGIN-002B-R4A:* an insufficient scope is
+  now rejected **in-band**, as a failed tool result (`isError: true`,
+  `structuredContent.code = "INSUFFICIENT_SCOPE"`) whose
+  `_meta["mcp/www_authenticate"]` carries the `error="insufficient_scope"`
+  challenge of the one missing scope - the tool is still never run. The 401
+  at the edge names the Protected Resource Metadata URL through
+  `resource_metadata`.
 - **PKCE**: S256 only (`plain` rejected at authorize); verifier checked
   constant-time at exchange against the RFC 7636 Appendix B vector in unit tests.
 - **Single-use**: codes are claimed by a conditional `UPDATE ... WHERE consumedAt IS NULL`
@@ -84,7 +91,7 @@ unique-indexed, FKs to `users` cascade, FK `pluginOAuthClients.clientId` unique.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PLUGIN_FOUNDATION_ENABLED` | off | Exact-literal `"true"` enables `/api/plugin/*` + well-known |
-| `PLUGIN_PUBLIC_BASE_URL` | unset | Absolute base URL for RFC 8414 metadata only; unset → well-known 404s |
+| `PLUGIN_PUBLIC_BASE_URL` | unset | Absolute base URL for the RFC 8414 metadata and (R4A) the RFC 9728 metadata and the challenges that point at it; unset → both well-known URLs 404 and the challenges name no metadata URL |
 | `PLUGIN_TOKEN_SWEEPER_ENABLED` | off | Exact-literal `"true"` starts the sweeper worker |
 | `PLUGIN_TOKEN_SWEEPER_POLL_MS` | `60000` | 1000–3600000, strictly validated |
 

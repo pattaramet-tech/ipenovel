@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, type Mock } from "vitest";
-import { InMemoryPluginAuditSink } from "../controlPlane";
+import { InMemoryPluginAuditSink, PLUGIN_CAPABILITIES } from "../controlPlane";
 import type { EditorialToolStatus } from "./handlers";
 import { dispatchPluginMcpRequest, type McpDispatchDependencies, type McpDispatchOutcome } from "./protocol";
 import {
@@ -529,7 +529,7 @@ async function call(name: string, args: unknown, scopes: string[], intelligence:
 function resultOf(outcome: McpDispatchOutcome) {
   if (outcome.kind !== "response") throw new Error("expected a JSON-RPC response");
   const body = outcome.body as {
-    result?: { structuredContent: unknown; isError: boolean };
+    result?: { structuredContent: unknown; isError: boolean; _meta?: Record<string, unknown> };
     error?: { code: number; message: string; data?: unknown };
   };
   return { result: body.result, error: body.error };
@@ -558,7 +558,7 @@ describe("001E tools over the MCP protocol (deps faked)", () => {
     for (const record of audit.records) expect(record.safeMetadata).not.toContain("pointOfView");
   });
 
-  it("a 001E write held with only its read scope is denied at the protocol level (the service is never called)", async () => {
+  it("a 001E write held with only its read scope is denied before the service runs, naming its own registry scope", async () => {
     for (const [name, args] of [
       ["story_standards.set", { workspaceId: 5, novelId: 9, document: { language: "ไทย" } }],
       ["novel_memory.set", { workspaceId: 5, novelId: 9, upsert: [{ key: "a", content: "b" }] }],
@@ -569,7 +569,19 @@ describe("001E tools over the MCP protocol (deps faked)", () => {
     ] as const) {
       const deps = fakeDeps();
       const outcome = await call(name, args, ["identity:read", "story:read", "review:read"], deps);
-      expect(resultOf(outcome)).toMatchObject({ error: { message: "Tool call denied.", data: { reason: "INSUFFICIENT_SCOPE" } } });
+      // R4A: in-band, as a failed tool result whose challenge names exactly
+      // the scope the registry puts behind this tool.
+      const requiredScope = PLUGIN_CAPABILITIES[name].requiredScope;
+      expect(resultOf(outcome).result, name).toMatchObject({
+        isError: true,
+        structuredContent: { code: "INSUFFICIENT_SCOPE", requiredScope },
+        _meta: {
+          "mcp/www_authenticate": [
+            `'Bearer error="insufficient_scope", scope="${requiredScope}", error_description="Additional scope ${requiredScope} is required to use this tool"'`,
+          ],
+        },
+      });
+      expect(resultOf(outcome).error, name).toBeUndefined();
       expect(serviceCalls(deps), name).toBe(0);
     }
   });
@@ -577,7 +589,11 @@ describe("001E tools over the MCP protocol (deps faked)", () => {
   it("identity:read alone reaches none of the 001E tools", async () => {
     const deps = fakeDeps();
     const outcome = await call("issue.list", { workspaceId: 5, novelId: 9 }, ["identity:read"], deps);
-    expect(resultOf(outcome)).toMatchObject({ error: { data: { reason: "INSUFFICIENT_SCOPE" } } });
+    expect(resultOf(outcome).result).toMatchObject({
+      isError: true,
+      structuredContent: { code: "INSUFFICIENT_SCOPE", requiredScope: PLUGIN_CAPABILITIES["issue.list"].requiredScope },
+    });
+    expect(resultOf(outcome).error).toBeUndefined();
     expect(serviceCalls(deps)).toBe(0);
     expect(deps.findVisibleWorkspace).not.toHaveBeenCalled();
   });

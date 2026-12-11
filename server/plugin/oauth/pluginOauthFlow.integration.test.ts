@@ -48,6 +48,11 @@ import {
 } from "../../../drizzle/schema";
 import { getTestDb } from "../../test-helpers/testDb";
 import {
+  pluginChallengeParam,
+  pluginScopeDenialChallenge,
+  readPluginScopeDenial,
+} from "../../test-helpers/pluginScopeDenial";
+import {
   createTestUser,
   deleteFixtures,
   uniqueTestTag,
@@ -551,9 +556,13 @@ describe("credentials that must fail closed", () => {
       params: { name: "identity.whoami", arguments: {} },
     });
     expect(status).toBe(200);
-    const error = body!.error as { code: number; message: string; data?: { reason: string } };
-    expect(error.code).toBe(-32000);
-    expect(error.data?.reason).toBe("INSUFFICIENT_SCOPE");
+    // R4A: in-band - a failed tool result whose challenge names the missing
+    // scope, never a JSON-RPC error and never an answer.
+    const denial = readPluginScopeDenial(body);
+    expect(denial).toMatchObject({ code: "INSUFFICIENT_SCOPE", requiredScope: "identity:read", text: expect.any(String) });
+    expect(pluginChallengeParam(pluginScopeDenialChallenge(denial!), "error")).toBe("insufficient_scope");
+    expect(pluginChallengeParam(pluginScopeDenialChallenge(denial!), "scope")).toBe("identity:read");
+    expect(JSON.stringify(body)).not.toContain(user.openId);
   });
 
   it("rejects unknown MCP methods and tool names", async () => {

@@ -50,9 +50,12 @@ describe("plugin routes with the foundation flag off", () => {
     "/api/plugin/oauth/revoke",
     "/api/plugin/oauth/authorize/consent",
     "/.well-known/oauth-authorization-server",
+    // R4A: the RFC 9728 document, at both of its URLs.
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-protected-resource/api/plugin/mcp",
     "/api/plugin/mcp",
   ])("answers 404 for %s", async route => {
-    const method = route === "/api/plugin/oauth/authorize" || route === "/.well-known/oauth-authorization-server" ? "GET" : "POST";
+    const method = route.startsWith("/.well-known/") || route === "/api/plugin/oauth/authorize" ? "GET" : "POST";
     const response = await fetch(`${baseUrl}${route}`, { method });
     expect(response.status).toBe(404);
   });

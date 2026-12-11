@@ -1022,7 +1022,7 @@ async function call(name: string, args: unknown, scopes: string[], deps: Catalog
   );
   if (outcome.kind !== "response") throw new Error("expected a JSON-RPC response");
   return outcome.body as {
-    result?: { content?: Array<{ text?: string }>; structuredContent: unknown; isError: boolean };
+    result?: { content?: Array<{ text?: string }>; structuredContent: unknown; isError: boolean; _meta?: Record<string, unknown> };
     error?: { code: number; message: string; data?: unknown };
   };
 }
@@ -1053,7 +1053,20 @@ describe("002B tools over the MCP protocol (deps faked)", () => {
       for (const granted of [["identity:read"], others]) {
         const deps = fakeDeps();
         const body = await call(name, args, granted as string[], deps);
-        expect(body, name).toMatchObject({ error: { message: "Tool call denied.", data: { reason: "INSUFFICIENT_SCOPE" } } });
+        // R4A: the denial is in-band - a failed tool result that carries the
+        // challenge of exactly the scope this tool needs, never a JSON-RPC error.
+        expect(body, name).toMatchObject({
+          result: {
+            isError: true,
+            structuredContent: { code: "INSUFFICIENT_SCOPE", requiredScope: scope },
+            _meta: {
+              "mcp/www_authenticate": [
+                `'Bearer error="insufficient_scope", scope="${scope}", error_description="Additional scope ${scope} is required to use this tool"'`,
+              ],
+            },
+          },
+        });
+        expect(body.error, name).toBeUndefined();
         expect(serviceCalls(deps), name).toBe(0);
       }
       // ... and the thirteen scopes of 001B-001E reach none of them.
@@ -1064,7 +1077,10 @@ describe("002B tools over the MCP protocol (deps faked)", () => {
         ["identity:read", "workspace:read", "novel:read", "pack:read", "chapter:read", "draft:read", "draft:write", "checker:read", "checker:run", "story:read", "story:write", "review:read", "review:write"],
         deps
       );
-      expect(body, name).toMatchObject({ error: { data: { reason: "INSUFFICIENT_SCOPE" } } });
+      expect(body, name).toMatchObject({
+        result: { isError: true, structuredContent: { code: "INSUFFICIENT_SCOPE", requiredScope: scope } },
+      });
+      expect(body.error, name).toBeUndefined();
       expect(serviceCalls(deps), name).toBe(0);
     }
   });

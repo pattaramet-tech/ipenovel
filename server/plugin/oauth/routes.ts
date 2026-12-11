@@ -13,6 +13,16 @@ import {
 } from "../controlPlane";
 import { createDbPluginAuditSink, newPluginCorrelationId } from "../audit";
 import { escapePluginHtml, sendPluginOAuthError } from "../errors";
+// IPE-PLUGIN-002B-R4A: the resource-server half of the OAuth surface (the
+// metadata document of the MCP endpoint and the challenges that point at it).
+import {
+  PLUGIN_MCP_PATH,
+  PLUGIN_PROTECTED_RESOURCE_MCP_PATH,
+  PLUGIN_PROTECTED_RESOURCE_WELL_KNOWN_PATH,
+  buildPluginProtectedResourceMetadata,
+  buildPluginUnauthorizedChallenge,
+  pluginProtectedResourceMetadataUrl,
+} from "./challenge";
 import {
   defaultCatalogToolDeps,
   defaultEditorialToolDeps,
@@ -31,7 +41,8 @@ import {
   revokePluginToken,
 } from "./service";
 
-// IPE-PLUGIN-001B HTTP surface - /api/plugin/*.
+// IPE-PLUGIN-001B HTTP surface - /api/plugin/*, plus the two well-known
+// discovery documents of that surface (RFC 8414 and, since R4A, RFC 9728).
 //
 // Every route fails closed: unless PLUGIN_FOUNDATION_ENABLED is exactly
 // "true" (see server/_core/env.ts), each handler answers a plain 404 and
@@ -46,7 +57,6 @@ const PLUGIN_OAUTH_CONSENT_PATH = "/api/plugin/oauth/authorize/consent";
 const PLUGIN_OAUTH_TOKEN_PATH = "/api/plugin/oauth/token";
 const PLUGIN_OAUTH_REVOKE_PATH = "/api/plugin/oauth/revoke";
 const PLUGIN_WELL_KNOWN_PATH = "/.well-known/oauth-authorization-server";
-const PLUGIN_MCP_PATH = "/api/plugin/mcp";
 
 /** Exact route path inventory - asserted by the static surface tests. */
 export const PLUGIN_ROUTE_PATHS = [
@@ -55,6 +65,8 @@ export const PLUGIN_ROUTE_PATHS = [
   PLUGIN_OAUTH_TOKEN_PATH,
   PLUGIN_OAUTH_REVOKE_PATH,
   PLUGIN_WELL_KNOWN_PATH,
+  PLUGIN_PROTECTED_RESOURCE_WELL_KNOWN_PATH,
+  PLUGIN_PROTECTED_RESOURCE_MCP_PATH,
   PLUGIN_MCP_PATH,
 ] as const;
 
@@ -87,6 +99,16 @@ function bodyParam(body: unknown, key: string): unknown {
 
 function notFound(res: Response): void {
   res.status(404).end();
+}
+
+/**
+ * URL of the Protected Resource Metadata document, for the challenges.
+ * Undefined unless PLUGIN_PUBLIC_BASE_URL is configured (see
+ * server/_core/env.ts): a challenge must never carry a relative or guessed
+ * URL, so it then names the scope without one.
+ */
+function pluginResourceMetadataUrl(): string | undefined {
+  return ENV.pluginPublicBaseUrl ? pluginProtectedResourceMetadataUrl(ENV.pluginPublicBaseUrl) : undefined;
 }
 
 /**
@@ -305,6 +327,21 @@ export function registerPluginFoundationRoutes(app: Express) {
   });
 
   // ------------------------------------------------------------------
+  // GET /.well-known/oauth-protected-resource[/api/plugin/mcp] - RFC 9728
+  // Protected Resource Metadata: the MCP endpoint's resource identifier, its
+  // authorization server and its scopes. Served at the path-aware URL of the
+  // endpoint (RFC 9728 section 3.1) and at the root, same document; same
+  // fail-closed rule as the authorization-server metadata above.
+  // ------------------------------------------------------------------
+  const sendProtectedResourceMetadata = (_req: Request, res: Response) => {
+    if (!isPluginFoundationActive()) return notFound(res);
+    if (!ENV.pluginPublicBaseUrl) return notFound(res);
+    res.status(200).json(buildPluginProtectedResourceMetadata(ENV.pluginPublicBaseUrl));
+  };
+  app.get(PLUGIN_PROTECTED_RESOURCE_MCP_PATH, sendProtectedResourceMetadata);
+  app.get(PLUGIN_PROTECTED_RESOURCE_WELL_KNOWN_PATH, sendProtectedResourceMetadata);
+
+  // ------------------------------------------------------------------
   // POST /api/plugin/mcp - JSON-RPC 2.0 transport skeleton (bearer-gated).
   // ------------------------------------------------------------------
   app.post(PLUGIN_MCP_PATH, (req: Request, res: Response) => {
@@ -313,12 +350,15 @@ export function registerPluginFoundationRoutes(app: Express) {
       try {
         const principal = await authenticatePluginBearer(req.headers.authorization, new Date());
         if (!principal) {
-          res.setHeader("WWW-Authenticate", 'Bearer realm="ipenovel-plugin", scope="identity:read"');
+          // The challenge carries the metadata URL, so a client that has
+          // never seen this server can still find the authorization server.
+          res.setHeader("WWW-Authenticate", buildPluginUnauthorizedChallenge(pluginResourceMetadataUrl()));
           res.status(401).json({ error: "unauthorized" });
           return;
         }
 
         const outcome = await dispatchPluginMcpRequest(req.body, principal, principal.scopes, {
+          resourceMetadataUrl: pluginResourceMetadataUrl(),
           auditSink,
           now: () => new Date(),
           loadUserDisplay: defaultLoadUserDisplay,
