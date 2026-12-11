@@ -11,6 +11,8 @@ import AdminAuthorRefundAudit from "./AdminAuthorRefundAudit";
 import AdminAuthorAdjustment from "./AdminAuthorAdjustment";
 import AdminPayoutCenter from "./AdminPayoutCenter";
 import AdminPayoutPeriods from "./AdminPayoutPeriods";
+import AdminPayoutResolution from "./AdminPayoutResolution";
+import {type ResolutionAction,type ResolutionReason,resolutionReasonInfo} from "@shared/authorPayoutResolution";
 import {bahtInputToSatang} from "@shared/authorPayoutDomain";
 const options={gcTime:0,staleTime:0,retry:false,refetchOnMount:"always" as const};
 const labels={reviewed:"ตรวจสอบแล้ว",approved:"อนุมัติบันทึก",recorded:"บันทึกการโอนภายนอกแล้ว",cancelled:"ยกเลิก"};
@@ -45,7 +47,7 @@ function Detail({accountId,userId}:{accountId:number;userId:number}){
       {!data.policyEnabled&&<p role="status" className="rounded border p-3">นโยบายการจ่ายยังไม่เปิดใช้งาน — ตรวจสอบได้ แต่ไม่สามารถอนุมัติหรือบันทึกจ่าย</p>}
       <p>{data.bank?data.bank.bankName+" •••• "+data.bank.last4+" (revision "+data.bank.revision+")":"ไม่มีบัญชีที่ตรวจสอบได้"}</p>
       <Link href="/admin/author-registrations" className="underline text-sm">ตรวจข้อมูลบัญชีผ่านหน้าจัดการนักเขียน (มี Audit เมื่อเปิดเลขบัญชี)</Link>
-      {data.blockers.map(b=><p role="alert" key={b}>{blockers[b]??b}</p>)}
+      {data.blockers.map(b=><p role="alert" key={b}>{blockers[b]??resolutionReasonInfo[b as ResolutionReason]?.label??"ข้อมูลหรือเงื่อนไขอื่นยังไม่พร้อม"}</p>)}
       {data.receipts.length>0&&<details><summary>ใบปิดงวดที่ใช้คำนวณ</summary><div className="max-h-60 overflow-auto space-y-1">{data.receipts.map(r=><p key={r.id} className="text-sm">#{r.id} · {r.periodStart} · {formatAuthorMoney(r.amount)}</p>)}</div></details>}
       {!active?<><label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={checked===data.digest} onChange={e=>setChecked(e.target.checked?data.digest:null)}/>ตรวจบัญชีตรง revision นี้แล้ว ตรวจยอดย้อนหลังและรายการคืนเงินภายนอกแล้ว และรับทราบขอบเขต prospective-only</label><Button disabled={busy||!fresh||checked!==data.digest} onClick={()=>{if(window.confirm("บันทึกผลตรวจสอบยอดนี้ (ไม่ใช่อนุมัติการโอน)?"))review.mutate({...base,expectedDigest:data.digest,confirmed:true,acknowledgeProspective:true,acknowledgeExternalReview:true,bankVerified:true});}}>บันทึกผลตรวจสอบ</Button></>:<>
         <p className="font-semibold">รายการ #{active.id} · {labels[active.status]} · {formatAuthorMoney(active.amountSatang)}</p>
@@ -63,16 +65,46 @@ function Detail({accountId,userId}:{accountId:number;userId:number}){
   </Card>;
 }
 function Manager({accountId}:{accountId:number}){
-  const [periods,setPeriods]=useState(false);
+  const [view,setView]=useState<"center"|"periods"|"resolution">("center");
   const [opening,setOpening]=useState(false);
   const [refundAudit,setRefundAudit]=useState(false);
+  const [refundKind,setRefundKind]=useState<"wallet"|"points">("wallet");
   const [adjustment,setAdjustment]=useState(false);
   const [selected,setSelected]=useState<number|null>(null),[afterId,setAfterId]=useState<number|undefined>();
+  const [resolutionTarget,setResolutionTarget]=useState<number|null>(null);
   const [fallback,setFallback]=useState(false);
-  const q=trpc.authorPayout.queue.useQuery({expectedAccountId:accountId,afterId},{...options,enabled:fallback&&!periods});
-  return <div className="space-y-4"><h1 className="text-2xl font-bold">ตรวจสอบยอดจ่ายนักเขียน</h1><p className="text-sm">ระบบบันทึกและตรวจสอบหลักฐานเท่านั้น ไม่มีการโอนเงินอัตโนมัติ</p><Button variant="outline" onClick={()=>{setSelected(null);setOpening(false);setRefundAudit(false);setAdjustment(false);setPeriods(v=>!v)}}>{periods?"กลับภาพรวมยอดจ่าย":"จัดการรอบปิดงวด"}</Button>{periods?<AdminPayoutPeriods accountId={accountId}/>:<><Button variant="outline" onClick={()=>setOpening(v=>!v)}>กระทบยอดย้อนหลัง</Button>{opening&&<AdminAuthorOpeningBalance key={accountId} accountId={accountId}/>}<Button variant="outline" onClick={()=>setRefundAudit(v=>!v)}>ตรวจหลักฐานคืนเงิน</Button>{refundAudit&&<AdminAuthorRefundAudit key={accountId} accountId={accountId}/>}<Button variant="outline" onClick={()=>setAdjustment(v=>!v)}>ปรับยอดตามหลักฐาน</Button>{adjustment&&<AdminAuthorAdjustment key={accountId} accountId={accountId}/>}{!fallback?<AdminPayoutCenter accountId={accountId} onSelect={setSelected} onFallback={()=>{setSelected(null);setFallback(true)}}/>:<><Button variant="outline" onClick={()=>{setSelected(null);setFallback(false)}}>กลับภาพรวม</Button>{q.isError?<p role="alert">โหลดรายการไม่สำเร็จ <Button onClick={()=>void q.refetch()}>ลองใหม่</Button></p>:q.isFetching?<p role="status">กำลังโหลด...</p>:q.data?.rows.length===0?<Card className="p-4">ไม่มีนักเขียนในคิวตรวจสอบยอดจ่าย</Card>:<div className="grid gap-3 sm:grid-cols-2">{q.data?.rows.map(r=><Card className="p-4 min-w-0 space-y-2" key={r.userId}><p className="font-semibold break-words">#{r.userId} {r.penName??r.name??"ไม่มีชื่อ"}</p><p className="break-all">{formatAuthorMoney(r.amountSatang)} · {r.unpaidCount} ใบ</p><Button variant="outline" onClick={()=>setSelected(r.userId)}>ตรวจรายละเอียด</Button></Card>)}</div>}
-    <div className="flex gap-2"><Button variant="outline" disabled={!afterId} onClick={()=>{setAfterId(undefined);setSelected(null);}}>หน้าแรก</Button><Button variant="outline" disabled={!q.data?.nextCursor} onClick={()=>{setAfterId(q.data?.nextCursor??undefined);setSelected(null);}}>ถัดไป</Button></div></>}
-    {selected!==null&&<Detail key={accountId+":"+selected} accountId={accountId} userId={selected}/>}</>}
+  const q=trpc.authorPayout.queue.useQuery({expectedAccountId:accountId,afterId},{...options,enabled:fallback&&view==="center"});
+  const navigate=(next:typeof view)=>{setView(next);setSelected(null);setOpening(false);setRefundAudit(false);setAdjustment(false);setResolutionTarget(null)};
+  const resolve=(action:ResolutionAction,userId:number,reason:ResolutionReason)=>{
+    navigate(action==="periods"?"periods":"center");setFallback(false);setResolutionTarget(userId);
+    if(action==="detail")setSelected(userId);
+    if(action==="refund"){setRefundKind(reason==="UNRECONCILED_POINTS_REFUND"?"points":"wallet");setRefundAudit(true);}
+    if(action==="adjustment")setAdjustment(true);
+  };
+  return <div className="space-y-4">
+    <h1 className="text-2xl font-bold">ตรวจสอบยอดจ่ายนักเขียน</h1>
+    <p className="text-sm">ระบบบันทึกและตรวจสอบหลักฐานเท่านั้น ไม่มีการโอนเงินอัตโนมัติ</p>
+    <div className="flex flex-wrap gap-2">
+      {view!=="center"&&<Button variant="outline" onClick={()=>navigate("center")}>กลับภาพรวมยอดจ่าย</Button>}
+      {view!=="periods"&&<Button variant="outline" onClick={()=>navigate("periods")}>จัดการรอบปิดงวด</Button>}
+      {view!=="resolution"&&<Button variant="outline" onClick={()=>navigate("resolution")}>จัดการยอดพักจ่าย</Button>}
+    </div>
+    {resolutionTarget!==null&&<Card className="p-3 space-y-2"><p className="text-sm">กำลังตรวจสอบสาเหตุของนักเขียน #{resolutionTarget} · ตรวจรหัสและหลักฐานก่อนบันทึก</p><Button variant="outline" onClick={()=>navigate("resolution")}>กลับไปตรวจสถานะล่าสุด</Button></Card>}
+    {view==="resolution"?<AdminPayoutResolution accountId={accountId} onAction={resolve}/>:view==="periods"?<AdminPayoutPeriods accountId={accountId}/>:<>
+      <Button variant="outline" onClick={()=>setOpening(v=>!v)}>กระทบยอดย้อนหลัง</Button>
+      {opening&&<AdminAuthorOpeningBalance key={accountId} accountId={accountId}/>}
+      <Button variant="outline" onClick={()=>{setRefundKind("wallet");setRefundAudit(v=>!v)}}>ตรวจหลักฐานคืนเงิน</Button>
+      {refundAudit&&<AdminAuthorRefundAudit key={accountId+":"+refundKind} accountId={accountId} initialKind={refundKind}/>}
+      <Button variant="outline" onClick={()=>setAdjustment(v=>!v)}>ปรับยอดตามหลักฐาน</Button>
+      {adjustment&&<AdminAuthorAdjustment key={accountId} accountId={accountId}/>}
+      {!fallback?<AdminPayoutCenter accountId={accountId} onSelect={setSelected} onFallback={()=>{setSelected(null);setFallback(true)}}/>:<>
+        <Button variant="outline" onClick={()=>{setSelected(null);setFallback(false)}}>กลับภาพรวม</Button>
+        {q.isError?<p role="alert">โหลดรายการไม่สำเร็จ <Button onClick={()=>void q.refetch()}>ลองใหม่</Button></p>:q.isFetching?<p role="status">กำลังโหลด...</p>:q.data?.rows.length===0?<Card className="p-4">ไม่มีนักเขียนในคิวตรวจสอบยอดจ่าย</Card>:<div className="grid gap-3 sm:grid-cols-2">{q.data?.rows.map(r=><Card className="p-4 min-w-0 space-y-2" key={r.userId}><p className="font-semibold break-words">#{r.userId} {r.penName??r.name??"ไม่มีชื่อ"}</p><p className="break-all">{formatAuthorMoney(r.amountSatang)} · {r.unpaidCount} ใบ</p><Button variant="outline" onClick={()=>setSelected(r.userId)}>ตรวจรายละเอียด</Button></Card>)}</div>}
+        <div className="flex gap-2"><Button variant="outline" disabled={!afterId} onClick={()=>{setAfterId(undefined);setSelected(null);}}>หน้าแรก</Button><Button variant="outline" disabled={!q.data?.nextCursor} onClick={()=>{setAfterId(q.data?.nextCursor??undefined);setSelected(null);}}>ถัดไป</Button></div>
+      </>}
+      {selected!==null&&<Detail key={accountId+":"+selected} accountId={accountId} userId={selected}/>}
+    </>}
   </div>;
 }
+
 export default function AdminAuthorPayoutPage(){const {user,loading}=useAuth();return <AdminLayout>{!loading&&user?.role==="admin"?<Manager key={user.id} accountId={user.id}/>:null}</AdminLayout>;}

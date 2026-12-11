@@ -1,0 +1,12 @@
+# AUTHOR-14C — Held balance and resolution
+
+The existing admin-only, expected-account-bound, private/no-store payout center now includes a read-only resolution projection. No new mutation, schema, payout formula, or permission. No bank details are included in the center response.
+
+- Each row has one primary reason and all applicable secondary reasons, derived from the existing plan, merge guard and review state. Negative signed balances have their own primary bucket; any actionable blockers remain visible/filterable. For other balances, genuine blockers take precedence over normal accumulation or calendar waiting. The existing dashboard totals and payment eligibility remain unchanged.
+- A grouped query counts attributed sales from completed Bangkok periods that have not been allocated to a settlement. This is an informational diagnostic, not a new payout blocker, and is not included in the unpaid receipt amount or digest. Current-period sales are excluded; late evidence may belong in a later close.
+- Each account contributes once to its primary-reason summary. Signed satang are summed exactly. Secondary reason filtering is deliberately inclusive; filtering does not change the summary. A receipt-limited group has unknown amount, and the overall total is suppressed if any amount is unknown.
+- Existing snapshot limit of 100 authors and 1,000 unpaid receipts per author is preserved. An exceeded author scope is not presented as complete. UI pagination is 20 rows, search and sort cover the full bounded snapshot.
+- Remediation opens existing profile (audited, masked by default), settlement periods, refund evidence, adjustment, review or account-recovery workflow. Refund evidence must still be identified and verified in the existing workflow; author ID is context, not authorization. Closing a profile, returning to resolution, or pressing refresh reloads the planner. No "release hold" action or direct bank override. All existing mutation checks remain authoritative.
+- Held rows may have a zero balance; this means an issue needing attention, not money available for transfer. The calendar date is not a promise of payment. Policy remains disabled outside isolated test fixtures.
+
+Qualification uses existing author payout domain, payout integration and admin UI suites (wired into both CI engines), financial/settlement/writer regressions, typecheck/build, and local Chromium mocked-data layout QA. No live financial records are modified.
