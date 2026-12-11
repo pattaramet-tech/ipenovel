@@ -9,7 +9,9 @@ import {decryptAuthorBankDetails} from "./authorBankProfileCipher";
 import {retryEarningsDeadlock} from "./earningsDeadlockRetry";
 import {MIN_PAYOUT_SATANG,payoutEligibility,payoutSchedule} from "./authorPayoutPolicy";
 
-import {PAYOUT_CENTER_LIMIT,centerStatus,summarizeCenter,type CenterRow} from "../../shared/authorPayoutCenter";
+import {PAYOUT_CENTER_LIMIT,centerStatus,summarizeCenter} from "../../shared/authorPayoutCenter";
+import {resolvePayoutRow,type ResolutionRow} from "../../shared/authorPayoutResolution";
+import {earningsPeriod} from "./authorEarningsDomain";
 
 type DB=NonNullable<Awaited<ReturnType<typeof db.getDb>>>;
 type Tx=Parameters<Parameters<DB["transaction"]>[0]>[0];
@@ -220,8 +222,8 @@ export function center(actor:number){
     const now=new Date(),schedule=payoutSchedule(now),policyEnabled=enabled();
     // Limit the whole snapshot, not the displayed page. Never report truncated totals.
     const authors=await tx.select({userId:users.id,name:users.name,penName:users.authorName}).from(users).where(eq(users.role,"author")).orderBy(asc(users.id)).limit(PAYOUT_CENTER_LIMIT+1);
-    if(authors.length>PAYOUT_CENTER_LIMIT)return {scopeExceeded:true as const,limit:PAYOUT_CENTER_LIMIT,rows:[] as CenterRow[],summary:null,schedule,policyEnabled};
-    const rows:CenterRow[]=[];
+    if(authors.length>PAYOUT_CENTER_LIMIT)return {scopeExceeded:true as const,limit:PAYOUT_CENTER_LIMIT,rows:[] as ResolutionRow[],summary:null,schedule,policyEnabled};
+    const rows:ResolutionRow[]=[];
     const userIds=authors.map(a=>a.userId);
     if(userIds.length){
       const ids=idList(userIds);
@@ -236,6 +238,9 @@ export function center(actor:number){
         if((await db.readAccountMergeDeliveryBlock(id,tx)).blocked)guarded.add(id);
       }
       const all=await plans(tx,userIds,now);
+      // Read-only diagnostic, independent of the payout digest/eligibility.
+      // Only completed-period unallocated attributed sales, never current-period revenue.
+      const unsettled=await groupedCounts(tx,sql`SELECT l.authorUserId AS userId,COUNT(*) AS count FROM authorEarningsLedger l LEFT JOIN authorSettlementEntries e ON e.ledgerId=l.id WHERE l.authorUserId IN (${ids}) AND l.attribution='author' AND l.periodStart<${earningsPeriod(now)} AND e.id IS NULL GROUP BY l.authorUserId`);
       const activeRows=(await tx.execute(sql`SELECT r.authorUserId AS userId,COUNT(*) AS count,MIN(r.digest) AS digest,MAX(CASE WHEN approval.reviewId IS NULL THEN 0 ELSE 1 END) AS approved
         FROM authorPayoutReviews r LEFT JOIN authorPayoutEvents terminal ON terminal.reviewId=r.id AND terminal.stage='terminal'
         LEFT JOIN authorPayoutEvents approval ON approval.reviewId=r.id AND approval.stage='approval'
@@ -247,7 +252,7 @@ export function center(actor:number){
         if(review&&Number(review.count)>1)blockers.push("MULTIPLE_ACTIVE_REVIEWS");
         if(review&&review.digest!==p.digest)blockers.push("PAYOUT_REVIEW_STALE");
         const partial=blockers.includes("PAYOUT_BATCH_LIMIT");
-        rows.push({...author,amountSatang:partial?null:p.amountSatang,unpaidCount:p.receipts.length,status:partial?"held":centerStatus(p.amountSatang,p.eligibility.status,blockers),blockers,activeStatus:review?(Number(review.approved)?"approved":"reviewed"):null});
+        rows.push(resolvePayoutRow({...author,amountSatang:partial?null:p.amountSatang,unpaidCount:p.receipts.length,status:partial?"held":centerStatus(p.amountSatang,p.eligibility.status,blockers),blockers,activeStatus:review?(Number(review.approved)?"approved":"reviewed"):null},p.eligibility.status,unsettled.get(author.userId)??0));
       }
     }
     return {scopeExceeded:false as const,limit:PAYOUT_CENTER_LIMIT,rows,summary:summarizeCenter(rows),schedule,policyEnabled};

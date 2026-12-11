@@ -1,6 +1,6 @@
 import {beforeAll,beforeEach,afterEach,describe,it,expect,vi} from "vitest";
 import {and,eq,inArray} from "drizzle-orm";
-import {authorPayoutClaims,authorPayoutEvents,authorPayoutReviews,authorSettlements,authorEarningsLedger,novels,users,walletAccounts,walletTransactions,episodePurchases} from "../../drizzle/schema";
+import {accountMergeCases,authorBankProfiles,authorPayoutClaims,authorPayoutEvents,authorPayoutReviews,authorSettlements,authorEarningsLedger,novels,users,walletAccounts,walletTransactions,episodePurchases} from "../../drizzle/schema";
 import * as db from "../db";
 import {appRouter} from "../routers";
 import type {TrpcContext} from "../_core/context";
@@ -10,6 +10,8 @@ import {createTestUser,createTestNovel,createTestEpisode,uniqueTestTag} from "..
 import {purchaseEpisodeWithWallet} from "./episodePurchaseService";
 import {digest,periodEnd} from "./authorSettlementDomain";
 import {payoutSchedule} from "./authorPayoutPolicy";
+import {earningsPeriod} from "./authorEarningsDomain";
+import {summarizeResolution} from "../../shared/authorPayoutResolution";
 const P1="2001-01-01",P2="2001-01-16",P3="2001-02-01";
 const at=(period:string)=>new Date(period+"T12:00:00+07:00");
 function caller(id:number|null,role:"user"|"author"|"admin"="author",setHeader=vi.fn()){
@@ -147,7 +149,7 @@ describe("AUTHOR-09 payout records on isolated DB",()=>{
     const negative=await close(w,refundPeriod);expect(negative.settledAuthorSatang).toBe("-10000");
     const balance=await w.p.preview(w.base);expect(balance.amountSatang).toBe("-10000");expect(balance.policyEnabled).toBe(false);
     const negativeCenter=await w.p.center({expectedAccountId:w.admin});
-    expect(negativeCenter.rows.find(x=>x.userId===w.author)).toMatchObject({status:"negative",amountSatang:"-10000"});
+    expect(negativeCenter.rows.find(x=>x.userId===w.author)).toMatchObject({status:"negative",amountSatang:"-10000",resolution:{status:"negative",primaryReason:"NEGATIVE_BALANCE"}});
     await sale(w,nextPeriod,"400.00");await close(w,nextPeriod);
     expect((await w.p.preview(w.base)).amountSatang).toBe("10000");
     expect((await w.conn.select().from(authorSettlements).where(eq(authorSettlements.id,first.id)))[0]).toEqual(first);
@@ -158,7 +160,7 @@ describe("AUTHOR-09 payout records on isolated DB",()=>{
     const w=await world();const l=await sale(w,P1,"200.00");await close(w,P1);const r=await review(w);
     await w.owner.save({expectedAccountId:w.author,expectedRevision:1,confirmed:true,bankName:"Fixture Bank",accountHolder:"Fixture Author",accountNumber:"0099999999"});
     const stale=await w.p.center({expectedAccountId:w.admin});
-    expect(stale.rows.find(x=>x.userId===w.author)).toMatchObject({status:"held",blockers:expect.arrayContaining(["PAYOUT_REVIEW_STALE"])});
+    expect(stale.rows.find(x=>x.userId===w.author)).toMatchObject({status:"held",blockers:expect.arrayContaining(["PAYOUT_REVIEW_STALE"]),resolution:{status:"held",primaryReason:"PAYOUT_REVIEW_STALE"}});
     await expect(w.p.approve(decision(w,r))).rejects.toThrow("PAYOUT_REVIEW_STALE");
     expect((await w.p.cancel({...decision(w,r),attestNoTransfer:true})).status).toBe("cancelled");
     const r2=await review(w),a=await w.p.approve(decision(w,r2));
@@ -205,6 +207,44 @@ describe("AUTHOR-09 payout records on isolated DB",()=>{
     await w.conn.update(users).set({role:"user"}).where(eq(users.id,w.admin));
     await expect(w.p.queue({expectedAccountId:w.admin})).rejects.toMatchObject({code:"FORBIDDEN"});
   });
+  it("AUTHOR-14C projects actionable reasons from live planner data and refreshes without bypassing financial guards",async()=>{
+    const w=await world();vi.stubEnv("AUTHOR_PAYOUT_RECORD_ENABLED","false");
+    const l=await sale(w,P1,"100.00");
+    const get=async()=>{const c=await w.p.center({expectedAccountId:w.admin});return c.rows.find(r=>r.userId===w.author)!;};
+    expect(await get()).toMatchObject({amountSatang:"0",resolution:{status:"unsettled",primaryReason:"UNSETTLED_SALES",unsettledSaleCount:1}});
+    await close(w,P1);
+    expect(await get()).toMatchObject({amountSatang:"5000",resolution:{status:"carry_forward",primaryReason:"BELOW_MINIMUM_PAYOUT",unsettledSaleCount:0}});
+    await sale(w,earningsPeriod(new Date()),"200.00");
+    expect((await get()).resolution.unsettledSaleCount).toBe(0);
+    await w.conn.delete(authorBankProfiles).where(eq(authorBankProfiles.userId,w.author));
+    expect(await get()).toMatchObject({resolution:{status:"held",primaryReason:"BANK_NOT_CONFIGURED",reasons:["BANK_NOT_CONFIGURED","BELOW_MINIMUM_PAYOUT"]}});
+    const refundId=await refund(w,l,P2);
+    const held=await get();
+    expect(held.resolution).toMatchObject({primaryReason:"UNRECONCILED_WALLET_REFUND",reasons:expect.arrayContaining(["BANK_NOT_CONFIGURED","BELOW_MINIMUM_PAYOUT"])});
+    expect(summarizeResolution([held])).toMatchObject({authorCount:1,amountSatang:"5000",groups:[{reason:"UNRECONCILED_WALLET_REFUND",count:1,unknownCount:0,amountSatang:"5000"}]});
+    for(const key of ["bank","bankRevision","bankAccount","encryptedDetails","accountNumber","digest","receipts"])expect(held).not.toHaveProperty(key);
+    const before=await Promise.all([w.conn.select().from(authorSettlements),w.conn.select().from(authorPayoutReviews),w.conn.select().from(authorPayoutEvents),w.conn.select().from(authorPayoutClaims),w.conn.select().from(walletAccounts)]);
+    await Promise.all([get(),get()]);
+    expect(await Promise.all([w.conn.select().from(authorSettlements),w.conn.select().from(authorPayoutReviews),w.conn.select().from(authorPayoutEvents),w.conn.select().from(authorPayoutClaims),w.conn.select().from(walletAccounts)])).toEqual(before);
+    await importRefund(w,refundId);
+    expect((await get()).resolution.primaryReason).toBe("UNCLOSED_REVERSALS");
+    await close(w,P2);
+    expect(await get()).toMatchObject({amountSatang:"0",resolution:{primaryReason:"BANK_NOT_CONFIGURED"}});
+    await w.owner.save({expectedAccountId:w.author,expectedRevision:0,confirmed:true,bankName:"Fixture Bank",accountHolder:"Fixture Author",accountNumber:"0012345678"});
+    expect((await get()).resolution.status).toBe("empty");
+    const [{id}]=await w.conn.insert(accountMergeCases).values({originAccountRecoveryRequestId:123458,sourceUserId:w.author,targetUserId:w.buyer,status:"pending",createdByAdminId:w.admin}).$returningId();
+    try{
+      expect((await get()).resolution).toMatchObject({status:"held",primaryReason:"ACCOUNT_MERGE_GUARD"});
+      await expect(w.p.preview(w.base)).rejects.toThrow();
+    }finally{await w.conn.delete(accountMergeCases).where(eq(accountMergeCases.id,id));}
+    expect((await get()).resolution.status).toBe("empty");
+    const [{id:adminGuard}]=await w.conn.insert(accountMergeCases).values({originAccountRecoveryRequestId:123459,sourceUserId:w.admin,targetUserId:w.buyer,status:"pending",createdByAdminId:w.admin}).$returningId();
+    try{await expect(get()).rejects.toThrow();}
+    finally{await w.conn.delete(accountMergeCases).where(eq(accountMergeCases.id,adminGuard));}
+    await expect(caller(null).authorPayout.center({expectedAccountId:w.admin})).rejects.toMatchObject({code:"UNAUTHORIZED"});
+    await expect(caller(w.author).authorPayout.center({expectedAccountId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(w.p.center({expectedAccountId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
+  });
   it("bounds the whole center at 100 authors and refuses partial receipt totals",async()=>{
     const w=await world();
     vi.stubEnv("AUTHOR_PAYOUT_RECORD_ENABLED","false");
@@ -224,8 +264,9 @@ describe("AUTHOR-09 payout records on isolated DB",()=>{
       const ms=Math.round(performance.now()-start);
       console.log("PAYOUT_CENTER_SCALE authors="+snapshot.rows.length+" receipts="+records.length+" ms="+ms);
       expect(snapshot.scopeExceeded).toBe(false);expect(snapshot.rows).toHaveLength(100);
-      expect(snapshot.rows.find(r=>r.userId===ids[0])).toMatchObject({amountSatang:null,status:"held",blockers:expect.arrayContaining(["PAYOUT_BATCH_LIMIT"])});
+      expect(snapshot.rows.find(r=>r.userId===ids[0])).toMatchObject({amountSatang:null,status:"held",blockers:expect.arrayContaining(["PAYOUT_BATCH_LIMIT"]),resolution:{status:"held",primaryReason:"PAYOUT_BATCH_LIMIT"}});
       expect(snapshot.summary).toMatchObject({totals:null,eligibleCount:null,unknownCount:1});
+      expect(summarizeResolution(snapshot.rows)).toMatchObject({authorCount:100,unknownCount:1,amountSatang:null});
       if(ids.length>1)expect(snapshot.rows.find(r=>r.userId===ids[1])).toMatchObject({amountSatang:"100000",status:"held",blockers:expect.arrayContaining(["BANK_NOT_CONFIGURED"])});
       expect(ms).toBeLessThan(5000);
       extra=(await createTestUser({role:"author"})).id;
