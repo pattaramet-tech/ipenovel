@@ -1,6 +1,6 @@
 import {and,asc,desc,eq,inArray,isNull,lt,sql} from "drizzle-orm";
 import {TRPCError} from "@trpc/server";
-import {authorPayoutReviews,authorPayoutEvents,authorPayoutClaims,authorSettlements,authorBankProfiles,users} from "../../drizzle/schema";
+import {adminUserAuditLogs,authorPayoutReviews,authorPayoutEvents,authorPayoutClaims,authorSettlements,authorBankProfiles,users} from "../../drizzle/schema";
 import * as db from "../db";
 import {digest} from "./authorSettlementDomain";
 import {effectiveSettlementAmount,walletClaimMatch,pointClaimMatch} from "./authorAdjustmentSettlement";
@@ -12,6 +12,9 @@ import {MIN_PAYOUT_SATANG,payoutEligibility,payoutSchedule} from "./authorPayout
 import {PAYOUT_CENTER_LIMIT,centerStatus,summarizeCenter} from "../../shared/authorPayoutCenter";
 import {resolvePayoutRow,type ResolutionRow} from "../../shared/authorPayoutResolution";
 import {earningsPeriod} from "./authorEarningsDomain";
+import {randomUUID} from "node:crypto";
+import {transferFile,type TransferRow} from "./authorPayoutTransferFile";
+import {PAYOUT_ACTION_LIMIT,PAYOUT_ACTION_RECEIPT_LIMIT,type PayoutSelection,type PayoutDecisionSelection,type PayoutExportFormat,type ApprovalRow,type ExportInfo} from "../../shared/authorPayoutApproval";
 
 type DB=NonNullable<Awaited<ReturnType<typeof db.getDb>>>;
 type Tx=Parameters<Parameters<DB["transaction"]>[0]>[0];
@@ -20,14 +23,15 @@ const MAX=1000;
 const enabled=()=>process.env.AUTHOR_PAYOUT_RECORD_ENABLED==="true";
 function conflict(message:string):never{throw new TRPCError({code:"CONFLICT",message});}
 async function database(){await db.assertDatabaseAvailable();const c=await db.getDb();if(!c)throw new TRPCError({code:"SERVICE_UNAVAILABLE"});return c;}
-async function admin<T>(actor:number,target:number|undefined,run:(tx:Tx)=>Promise<T>,snapshot=false){
+async function admin<T>(actor:number,target:number|readonly number[]|undefined,run:(tx:Tx)=>Promise<T>,snapshot=false){
   const c=await database();
+  const targets=typeof target==="number"?[target]:target??[];
   return retryEarningsDeadlock(()=>c.transaction(async tx=>{
     await db.lockAdminRoleRows(tx);
-    for(const userId of Array.from(new Set([actor,...(target===undefined?[]:[target])])).sort((a,b)=>a-b)){
+    for(const userId of Array.from(new Set([actor,...targets])).sort((a,b)=>a-b)){
       const row=await db.lockUserRowForUpdate(userId,tx);
       if(userId===actor&&row?.role!=="admin")throw new TRPCError({code:"FORBIDDEN"});
-      if(userId===target&&row?.role!=="author")throw new TRPCError({code:"NOT_FOUND"});
+      if(targets.includes(userId)&&row?.role!=="author")throw new TRPCError({code:"NOT_FOUND"});
       await db.assertAccountMergeClassifiedMutationAllowed(userId, tx);
     }
     return run(tx);
@@ -107,6 +111,7 @@ async function plans(tx:Tx,userIds:number[],now:Date){
   for(const id of userIds)result.set(id,buildPlan(id,receiptMap.get(id)??[],banks.get(id),unclosed.get(id)??0,unclosedAdjustments.get(id)??0,walletRefunds.get(id)??0,pointRefunds.get(id)??0,now));
   return result;
 }
+type Plan=ReturnType<typeof buildPlan>;
 async function plan(tx:Tx,userId:number,now=new Date()){return (await plans(tx,[userId],now)).get(userId)!;}
 async function active(tx:Tx,userId:number){
   const rows=await tx.select({id:authorPayoutReviews.id}).from(authorPayoutReviews)
@@ -146,38 +151,131 @@ export function preview(actor:number,userId:number){
   return admin(actor,userId,async tx=>{const p=await plan(tx,userId);const id=await active(tx,userId);const a=id===null?null:await load(tx,userId,id);return {...p,active:a?safe(a.review,a.approval,a.terminal):null};});
 }
 export function review(actor:number,input:{userId:number;expectedDigest:string;confirmed:true;acknowledgeProspective:true;acknowledgeExternalReview:true;bankVerified:true}){
-  return admin(actor,input.userId,async tx=>{
-    const p=await plan(tx,input.userId);
-    if(!input.confirmed||!input.acknowledgeProspective||!input.acknowledgeExternalReview||!input.bankVerified)throw new TRPCError({code:"BAD_REQUEST"});
-    if(p.blockers.length)conflict(p.blockers[0]);
-    if(p.digest!==input.expectedDigest)conflict("PAYOUT_PREVIEW_CHANGED");
-    const a=await active(tx,input.userId);
-    if(a!==null){const r=await load(tx,input.userId,a);if(r.review.digest===p.digest)return safe(r.review,r.approval,r.terminal);conflict("ACTIVE_REVIEW_EXISTS");}
-    const [{id}]=await tx.insert(authorPayoutReviews).values({authorUserId:input.userId,actorAdminId:actor,amountSatang:p.amountSatang,bankRevision:p.bankRevision,settlementIds:JSON.stringify(p.receipts.map(r=>r.id)),digest:p.digest}).$returningId();
-    return safe((await load(tx,input.userId,id)).review);
-  });
+  requireReviewAck(input);
+  return admin(actor,input.userId,async tx=>persistReview(tx,actor,await prepareReview(tx,await plan(tx,input.userId),input.expectedDigest)));
 }
 type Decision={userId:number;reviewId:number;expectedDigest:string;confirmed:true};
 function bindReview(r:Review,input:Decision){if(!input.confirmed||r.digest!==input.expectedDigest)conflict("REVIEW_CHANGED");}
-async function fresh(tx:Tx,r:Review){
-  const p=await plan(tx,r.authorUserId);
+function assertFreshPlan(p:Plan,r:Review){
   if(p.blockers.length)conflict(p.blockers[0]);
   if(p.digest!==r.digest||p.amountSatang!==r.amountSatang||p.bankRevision!==r.bankRevision||JSON.stringify(p.receipts.map(s=>s.id))!==r.settlementIds)conflict("PAYOUT_REVIEW_STALE");
-  return p;
+}
+async function fresh(tx:Tx,r:Review){
+  const p=await plan(tx,r.authorUserId);assertFreshPlan(p,r);return p;
 }
 export function approve(actor:number,input:Decision){
   return admin(actor,input.userId,async tx=>{
     if(!enabled())conflict("PAYOUT_POLICY_DISABLED");
-    const a=await load(tx,input.userId,input.reviewId);bindReview(a.review,input);
-    if(a.terminal)conflict("PAYOUT_TERMINAL");
-    await fresh(tx,a.review);
-    if(!a.approval){
-      if(!payoutSchedule(new Date()).isPayoutDay)conflict("PAYOUT_DAY_REQUIRED");
-      await tx.insert(authorPayoutEvents).values({reviewId:a.review.id,stage:"approval",kind:"approved",actorAdminId:actor});
-    }
-    const r=await load(tx,input.userId,a.review.id);return safe(r.review,r.approval,r.terminal);
+    const a=await prepareDecision(tx,await plan(tx,input.userId),input);
+    if(!a.approval&&!payoutSchedule(new Date()).isPayoutDay)conflict("PAYOUT_DAY_REQUIRED");
+    return persistApproval(tx,actor,a);
   });
 }
+type BulkReviewInput={items:PayoutSelection[];confirmed:true;acknowledgeProspective:true;acknowledgeExternalReview:true;bankVerified:true};
+type BulkDecisionInput={items:PayoutDecisionSelection[];confirmed:true};
+function batch<T extends PayoutSelection>(items:T[]){
+ if(!items.length||items.length>PAYOUT_ACTION_LIMIT||new Set(items.map(r=>r.userId)).size!==items.length)throw new TRPCError({code:"BAD_REQUEST",message:"PAYOUT_BATCH_INVALID"});
+ return [...items].sort((a,b)=>a.userId-b.userId);
+}
+function checkBatchReceipts(all:Map<number,Plan>){
+ if(Array.from(all.values()).reduce((n,p)=>n+p.receipts.length,0)>PAYOUT_ACTION_RECEIPT_LIMIT)conflict("PAYOUT_ACTION_RECEIPT_LIMIT");
+}
+function validateReview(p:Plan,expectedDigest:string){
+ if(p.blockers.length)conflict(p.blockers[0]);
+ if(p.digest!==expectedDigest)conflict("PAYOUT_PREVIEW_CHANGED");
+}
+async function prepareReview(tx:Tx,p:Plan,expectedDigest:string){
+ validateReview(p,expectedDigest);
+ const id=await active(tx,p.userId);
+ const existing=id===null?null:await load(tx,p.userId,id);
+ if(existing){if(existing.review.digest!==p.digest)conflict("ACTIVE_REVIEW_EXISTS");assertFreshPlan(p,existing.review);}
+ return {p,existing};
+}
+async function persistReview(tx:Tx,actor:number,prepared:Awaited<ReturnType<typeof prepareReview>>){
+ const {p,existing}=prepared;
+ if(existing)return safe(existing.review,existing.approval,existing.terminal);
+ const [{id}]=await tx.insert(authorPayoutReviews).values({authorUserId:p.userId,actorAdminId:actor,amountSatang:p.amountSatang,bankRevision:p.bankRevision,settlementIds:JSON.stringify(p.receipts.map(r=>r.id)),digest:p.digest}).$returningId();
+ return safe((await load(tx,p.userId,id)).review);
+}
+function requireReviewAck(input:Omit<BulkReviewInput,"items">){
+ if(!input.confirmed||!input.acknowledgeProspective||!input.acknowledgeExternalReview||!input.bankVerified)throw new TRPCError({code:"BAD_REQUEST"});
+}
+export function bulkReview(actor:number,input:BulkReviewInput){
+ requireReviewAck(input);const items=batch(input.items);
+ return admin(actor,items.map(r=>r.userId),async tx=>{
+  const all=await plans(tx,items.map(r=>r.userId),new Date());checkBatchReceipts(all);
+  const prepared=[];for(const r of items)prepared.push(await prepareReview(tx,all.get(r.userId)!,r.expectedDigest));
+  const rows=[];for(const r of prepared)rows.push(await persistReview(tx,actor,r));
+  return {rows,totalSatang:rows.reduce((n,r)=>n+BigInt(r.amountSatang),BigInt(0)).toString()};
+ });
+}
+async function prepareDecision(tx:Tx,p:Plan,input:PayoutDecisionSelection&{confirmed:true}){
+ const a=await load(tx,input.userId,input.reviewId);bindReview(a.review,input);
+ if(a.terminal)conflict("PAYOUT_TERMINAL");
+ if(await active(tx,input.userId)!==input.reviewId)conflict("ACTIVE_REVIEW_CHANGED");
+ assertFreshPlan(p,a.review);return a;
+}
+async function persistApproval(tx:Tx,actor:number,a:Awaited<ReturnType<typeof load>>){
+ if(!a.approval)await tx.insert(authorPayoutEvents).values({reviewId:a.review.id,stage:"approval",kind:"approved",actorAdminId:actor});
+ const r=await load(tx,a.review.authorUserId,a.review.id);return safe(r.review,r.approval,r.terminal);
+}
+export function bulkApprove(actor:number,input:BulkDecisionInput){
+ if(!input.confirmed)throw new TRPCError({code:"BAD_REQUEST"});
+ const items=batch(input.items);
+ return admin(actor,items.map(r=>r.userId),async tx=>{
+  if(!enabled())conflict("PAYOUT_POLICY_DISABLED");
+  const now=new Date(),all=await plans(tx,items.map(r=>r.userId),now);checkBatchReceipts(all);
+  const prepared=[];for(const r of items)prepared.push(await prepareDecision(tx,all.get(r.userId)!,{...r,confirmed:true}));
+  if(prepared.some(r=>!r.approval)&&!payoutSchedule(now).isPayoutDay)conflict("PAYOUT_DAY_REQUIRED");
+  const rows=[];for(const r of prepared)rows.push(await persistApproval(tx,actor,r));
+  return {rows,totalSatang:rows.reduce((n,r)=>n+BigInt(r.amountSatang),BigInt(0)).toString()};
+ });
+}
+// A bank disclosure audit is also the issuance marker. The existing user/admin
+// lock hierarchy serializes every issuance for an author, including different formats.
+// No plaintext bank details or file bytes are stored. An ambiguous response must
+// be reconciled manually; never automatically reissue a potentially delivered file.
+const exportReason=(reviewId:number)=>"Author payout transfer export #"+reviewId;
+type ExportManifestRow={userId:number;reviewId:number;digest:string;bankRevision:number;amountSatang:string};
+function exportManifestDigest(rows:ExportManifestRow[]){
+ return digest([...rows].sort((a,b)=>a.userId-b.userId).map(r=>({userId:r.userId,reviewId:r.reviewId,digest:r.digest,bankRevision:r.bankRevision,amountSatang:r.amountSatang})));
+}
+function exportInfo(raw:string|null):ExportInfo|null{
+ try{
+  const x=JSON.parse(raw??"null");
+  if(!x||x.purpose!=="payout_transfer_export"||typeof x.exportId!=="string"||!/^[a-f0-9-]{36}$/.test(x.exportId)||typeof x.businessDate!=="string"||!/^\d{4}-\d{2}-(01|16)$/.test(x.businessDate)||!Number.isInteger(x.batchCount)||x.batchCount<1||x.batchCount>PAYOUT_ACTION_LIMIT||typeof x.manifestDigest!=="string"||!/^[a-f0-9]{64}$/.test(x.manifestDigest))return null;
+  return {exportId:x.exportId,businessDate:x.businessDate,batchCount:x.batchCount,manifestDigest:x.manifestDigest};
+ }catch{return null}
+}
+async function alreadyExported(tx:Tx,userId:number,reviewId:number){
+ const [row]=await tx.select({id:adminUserAuditLogs.id}).from(adminUserAuditLogs).where(and(eq(adminUserAuditLogs.targetUserId,userId),eq(adminUserAuditLogs.action,"view_author_bank_account"),eq(adminUserAuditLogs.reason,exportReason(reviewId)))).limit(1);
+ return !!row;
+}
+export function exportTransfer(actor:number,input:BulkDecisionInput&{format:PayoutExportFormat;attestNoPriorTransfer:true;acknowledgeSensitiveFile:true}){
+ if(!input.confirmed||!input.attestNoPriorTransfer||!input.acknowledgeSensitiveFile||!["csv","xlsx"].includes(input.format))throw new TRPCError({code:"BAD_REQUEST"});
+ const items=batch(input.items);
+ return admin(actor,items.map(r=>r.userId),async tx=>{
+  if(!enabled())conflict("PAYOUT_POLICY_DISABLED");
+  const now=new Date(),schedule=payoutSchedule(now);
+  if(!schedule.isPayoutDay)conflict("PAYOUT_DAY_REQUIRED");
+  const all=await plans(tx,items.map(r=>r.userId),now);checkBatchReceipts(all);
+  const rows:TransferRow[]=[],prepared=[];
+  for(const item of items){
+   const a=await prepareDecision(tx,all.get(item.userId)!,{...item,confirmed:true});
+   if(!a.approval)conflict("PAYOUT_APPROVAL_REQUIRED");
+   if(await alreadyExported(tx,item.userId,item.reviewId))conflict("PAYOUT_EXPORT_ALREADY_ISSUED");
+   const [bank]=await tx.select().from(authorBankProfiles).where(eq(authorBankProfiles.userId,item.userId)).for("update");
+   if(!bank||bank.revision!==a.review.bankRevision)conflict("PAYOUT_REVIEW_STALE");
+   const details=decryptAuthorBankDetails(bank.encryptedDetails,item.userId,bank.revision);
+   rows.push({reviewId:item.reviewId,...details,amountSatang:a.review.amountSatang});prepared.push(a.review);
+  }
+  const exportId=randomUUID(),file=transferFile(input.format,exportId,schedule.businessDate,rows);
+  const manifestDigest=exportManifestDigest(prepared.map(r=>({userId:r.authorUserId,reviewId:r.id,digest:r.digest,bankRevision:r.bankRevision,amountSatang:r.amountSatang})));
+  for(const r of prepared)await db.insertAdminUserAuditLog({actorAdminId:actor,targetUserId:r.authorUserId,action:"view_author_bank_account",reason:exportReason(r.id),safeMetadata:{purpose:"payout_transfer_export",exportId,reviewId:r.id,bankProfileRevision:r.bankRevision,digest:r.digest,amountSatang:r.amountSatang,format:input.format,businessDate:schedule.businessDate,batchCount:prepared.length,manifestDigest}},tx);
+  return {...file,exportId,actorAdminId:actor,issuedAt:now.toISOString(),count:rows.length,totalSatang:rows.reduce((n,r)=>n+BigInt(r.amountSatang),BigInt(0)).toString()};
+ });
+}
+
 export function cancel(actor:number,input:Decision&{attestNoTransfer:true}){
   return admin(actor,input.userId,async tx=>{
     if(!input.attestNoTransfer)throw new TRPCError({code:"BAD_REQUEST"});
@@ -217,13 +315,13 @@ export async function ownHistory(userId:number,beforeId?:number){
   });
 }
 
-export function center(actor:number){
+async function centerSnapshot(actor:number,includeApproval:boolean){
   return admin(actor,undefined,async tx=>{
     const now=new Date(),schedule=payoutSchedule(now),policyEnabled=enabled();
     // Limit the whole snapshot, not the displayed page. Never report truncated totals.
     const authors=await tx.select({userId:users.id,name:users.name,penName:users.authorName}).from(users).where(eq(users.role,"author")).orderBy(asc(users.id)).limit(PAYOUT_CENTER_LIMIT+1);
-    if(authors.length>PAYOUT_CENTER_LIMIT)return {scopeExceeded:true as const,limit:PAYOUT_CENTER_LIMIT,rows:[] as ResolutionRow[],summary:null,schedule,policyEnabled};
-    const rows:ResolutionRow[]=[];
+    if(authors.length>PAYOUT_CENTER_LIMIT)return {scopeExceeded:true as const,limit:PAYOUT_CENTER_LIMIT,rows:[] as (ResolutionRow&{approval?:ApprovalRow})[],summary:null,schedule,policyEnabled};
+    const rows:(ResolutionRow&{approval?:ApprovalRow})[]=[];
     const userIds=authors.map(a=>a.userId);
     if(userIds.length){
       const ids=idList(userIds);
@@ -241,20 +339,61 @@ export function center(actor:number){
       // Read-only diagnostic, independent of the payout digest/eligibility.
       // Only completed-period unallocated attributed sales, never current-period revenue.
       const unsettled=await groupedCounts(tx,sql`SELECT l.authorUserId AS userId,COUNT(*) AS count FROM authorEarningsLedger l LEFT JOIN authorSettlementEntries e ON e.ledgerId=l.id WHERE l.authorUserId IN (${ids}) AND l.attribution='author' AND l.periodStart<${earningsPeriod(now)} AND e.id IS NULL GROUP BY l.authorUserId`);
-      const activeRows=(await tx.execute(sql`SELECT r.authorUserId AS userId,COUNT(*) AS count,MIN(r.digest) AS digest,MAX(CASE WHEN approval.reviewId IS NULL THEN 0 ELSE 1 END) AS approved
+      const activeRows=(await tx.execute(sql`SELECT r.authorUserId AS userId,COUNT(*) AS count,MIN(r.id) AS reviewId,MIN(r.digest) AS digest,MAX(CASE WHEN approval.reviewId IS NULL THEN 0 ELSE 1 END) AS approved
         FROM authorPayoutReviews r LEFT JOIN authorPayoutEvents terminal ON terminal.reviewId=r.id AND terminal.stage='terminal'
         LEFT JOIN authorPayoutEvents approval ON approval.reviewId=r.id AND approval.stage='approval'
-        WHERE r.authorUserId IN (${ids}) AND terminal.reviewId IS NULL GROUP BY r.authorUserId`))[0] as unknown as {userId:number;count:number|string;digest:string;approved:number|string}[];
+        WHERE r.authorUserId IN (${ids}) AND terminal.reviewId IS NULL GROUP BY r.authorUserId`))[0] as unknown as {userId:number;count:number|string;reviewId:number;digest:string;approved:number|string}[];
       const activeByUser=new Map(activeRows.map(r=>[Number(r.userId),r]));
+      const exportReasons=includeApproval?activeRows.filter(r=>Number(r.count)===1).map(r=>exportReason(Number(r.reviewId))):[];
+      const issued=new Map<string,ExportInfo|null>();
+      if(exportReasons.length){
+        const logs=await tx.select({userId:adminUserAuditLogs.targetUserId,reason:adminUserAuditLogs.reason,metadata:adminUserAuditLogs.safeMetadata}).from(adminUserAuditLogs).where(and(inArray(adminUserAuditLogs.targetUserId,userIds),eq(adminUserAuditLogs.action,"view_author_bank_account"),inArray(adminUserAuditLogs.reason,exportReasons)));
+        for(const log of logs){const k=log.userId+":"+log.reason;issued.set(k,issued.has(k)?null:exportInfo(log.metadata));}
+      }
       for(const author of authors){
         const p=all.get(author.userId)!,review=activeByUser.get(author.userId),blockers=[...p.blockers];
         if(guarded.has(author.userId))blockers.push("ACCOUNT_MERGE_GUARD");
         if(review&&Number(review.count)>1)blockers.push("MULTIPLE_ACTIVE_REVIEWS");
         if(review&&review.digest!==p.digest)blockers.push("PAYOUT_REVIEW_STALE");
         const partial=blockers.includes("PAYOUT_BATCH_LIMIT");
-        rows.push(resolvePayoutRow({...author,amountSatang:partial?null:p.amountSatang,unpaidCount:p.receipts.length,status:partial?"held":centerStatus(p.amountSatang,p.eligibility.status,blockers),blockers,activeStatus:review?(Number(review.approved)?"approved":"reviewed"):null},p.eligibility.status,unsettled.get(author.userId)??0));
+        const row:ResolutionRow&{approval?:ApprovalRow}=resolvePayoutRow({...author,amountSatang:partial?null:p.amountSatang,unpaidCount:p.receipts.length,status:partial?"held":centerStatus(p.amountSatang,p.eligibility.status,blockers),blockers,activeStatus:review?(Number(review.approved)?"approved":"reviewed"):null},p.eligibility.status,unsettled.get(author.userId)??0);
+        if(includeApproval){
+          const reviewId=review&&Number(review.count)===1?Number(review.reviewId):null;
+          const key=reviewId===null?"":author.userId+":"+exportReason(reviewId);
+          const exported=issued.has(key);
+          const approvalStatus=blockers.length?"held":exported?"exported":review?Number(review.approved)?"approved":"reviewed":"review";
+          const {resolution,...base}=row;
+          row.approval={...base,approvalStatus,expectedDigest:blockers.length?null:p.digest,reviewId,bankName:guarded.has(author.userId)?null:p.bank?.bankName??null,bankLast4:guarded.has(author.userId)?null:p.bank?.last4??null,bankRevision:guarded.has(author.userId)?null:p.bank?.revision??null,exported,exportInfo:issued.get(key)??null};
+        }
+        rows.push(row);
       }
     }
     return {scopeExceeded:false as const,limit:PAYOUT_CENTER_LIMIT,rows,summary:summarizeCenter(rows),schedule,policyEnabled};
   },true);
+}
+
+export async function center(actor:number){
+ const d=await centerSnapshot(actor,false);
+ return {...d,rows:d.rows.map(({approval,...row})=>row)};
+}
+export async function approvalQueue(actor:number){
+ const d=await centerSnapshot(actor,true);
+ return {scopeExceeded:d.scopeExceeded,limit:d.limit,policyEnabled:d.policyEnabled,schedule:d.schedule,rows:d.rows.map(r=>r.approval!)};
+}
+// Verify the whole issued batch, not merely one surviving row. The audit
+// manifest binds every approved review, bank revision and exact satang amount.
+// A terminal/removed author, changed digest, blocker, day, or disabled flag
+// makes verification fail closed. This is a point-in-time check, not a transfer.
+export async function validateExport(actor:number,exportId:string){
+ const d=await approvalQueue(actor);
+ const rows=d.rows.filter(r=>r.exportInfo?.exportId===exportId),first=rows[0]?.exportInfo;
+ const invalid=(reason:string)=>({valid:false as const,reason,exportId,count:rows.length,businessDate:d.schedule.businessDate});
+ if(d.scopeExceeded)return invalid("PAYOUT_CENTER_LIMIT");
+ if(!d.policyEnabled)return invalid("PAYOUT_POLICY_DISABLED");
+ if(!first)return invalid("PAYOUT_EXPORT_NOT_CURRENT");
+ if(!d.schedule.isPayoutDay||first.businessDate!==d.schedule.businessDate)return invalid("PAYOUT_EXPORT_EXPIRED");
+ if(rows.length!==first.batchCount||rows.some(r=>r.approvalStatus!=="exported"||r.activeStatus!=="approved"||r.blockers.length||r.reviewId===null||r.expectedDigest===null||r.bankRevision===null||r.amountSatang===null||r.exportInfo?.manifestDigest!==first.manifestDigest||r.exportInfo?.batchCount!==first.batchCount||r.exportInfo?.businessDate!==first.businessDate))return invalid("PAYOUT_EXPORT_STALE");
+ const current=exportManifestDigest(rows.map(r=>({userId:r.userId,reviewId:r.reviewId!,digest:r.expectedDigest!,bankRevision:r.bankRevision!,amountSatang:r.amountSatang!})));
+ if(current!==first.manifestDigest)return invalid("PAYOUT_EXPORT_STALE");
+ return {valid:true as const,reason:null,exportId,count:rows.length,businessDate:d.schedule.businessDate,totalSatang:rows.reduce((n,r)=>n+BigInt(r.amountSatang!),BigInt(0)).toString()};
 }

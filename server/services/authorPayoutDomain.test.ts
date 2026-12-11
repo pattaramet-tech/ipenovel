@@ -69,3 +69,24 @@ describe("AUTHOR-14C resolution presentation",()=>{
    expect(filterResolution(rows,"","all","all","amount_desc").map(r=>r.userId)).toEqual([2,3,1]);
  });
 });
+import {transferFile} from "./authorPayoutTransferFile";
+import * as XLSX from "xlsx";
+import {filterApprovalRows,selectedPayoutTotal,type ApprovalRow} from "../../shared/authorPayoutApproval";
+describe("AUTHOR-14D exact transfer files and selection",()=>{
+ it("keeps exact account digits and money, neutralizes CSV formula prefixes, writes literal XLSX cells",()=>{
+  const rows=[{reviewId:1,bankName:"-Fixture Bank",accountHolder:"-Fixture Holder",accountNumber:"0000123456789012",amountSatang:"9999999999999999999999"}];
+  const csv=transferFile("csv","fixture","2026-12-16",rows);
+  expect(Buffer.from(csv.base64,"base64").toString("utf8")).toContain('"\'-Fixture Bank","\'-Fixture Holder","0000123456789012","99999999999999999999.99"'.replace(/\\'/g,"'"));
+  const file=transferFile("xlsx","fixture","2026-12-16",rows);
+  const book=XLSX.read(Buffer.from(file.base64,"base64"),{type:"buffer"}),s=book.Sheets[book.SheetNames[0]];
+  expect(s.D2).toMatchObject({t:"s",v:"-Fixture Bank"});expect(s.D2.f).toBeUndefined();
+  expect(s.F2).toMatchObject({t:"s",v:"0000123456789012"});expect(s.G2).toMatchObject({t:"s",v:"99999999999999999999.99"});
+ });
+ it("filters globally and sums integer strings without rounding",()=>{
+  const row=(userId:number,amountSatang:string|null,approvalStatus:ApprovalRow["approvalStatus"]):ApprovalRow=>({userId,name:"Author "+userId,penName:null,amountSatang,status:"eligible",unpaidCount:1,blockers:[],activeStatus:null,approvalStatus,expectedDigest:"a".repeat(64),reviewId:null,bankName:null,bankLast4:null,bankRevision:null,exported:false});
+  const rows=[row(1,"9007199254740993","review"),row(2,"9007199254740992","review"),row(3,null,"held")];
+  expect(filterApprovalRows(rows,"","review","amount_desc").map(r=>r.userId)).toEqual([1,2]);
+  expect(filterApprovalRows(rows,"author 2","all","name").map(r=>r.userId)).toEqual([2]);
+  expect(selectedPayoutTotal(rows.slice(0,2))).toBe("18014398509481985");expect(selectedPayoutTotal(rows)).toBeNull();
+ });
+});

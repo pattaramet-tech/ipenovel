@@ -12,6 +12,7 @@ import AdminAuthorAdjustment from "./AdminAuthorAdjustment";
 import AdminPayoutCenter from "./AdminPayoutCenter";
 import AdminPayoutPeriods from "./AdminPayoutPeriods";
 import AdminPayoutResolution from "./AdminPayoutResolution";
+import AdminPayoutApproval from "./AdminPayoutApproval";
 import {type ResolutionAction,type ResolutionReason,resolutionReasonInfo} from "@shared/authorPayoutResolution";
 import {bahtInputToSatang} from "@shared/authorPayoutDomain";
 const options={gcTime:0,staleTime:0,retry:false,refetchOnMount:"always" as const};
@@ -65,7 +66,7 @@ function Detail({accountId,userId}:{accountId:number;userId:number}){
   </Card>;
 }
 function Manager({accountId}:{accountId:number}){
-  const [view,setView]=useState<"center"|"periods"|"resolution">("center");
+  const [view,setView]=useState<"center"|"periods"|"resolution"|"approval">("center");
   const [opening,setOpening]=useState(false);
   const [refundAudit,setRefundAudit]=useState(false);
   const [refundKind,setRefundKind]=useState<"wallet"|"points">("wallet");
@@ -88,9 +89,10 @@ function Manager({accountId}:{accountId:number}){
       {view!=="center"&&<Button variant="outline" onClick={()=>navigate("center")}>กลับภาพรวมยอดจ่าย</Button>}
       {view!=="periods"&&<Button variant="outline" onClick={()=>navigate("periods")}>จัดการรอบปิดงวด</Button>}
       {view!=="resolution"&&<Button variant="outline" onClick={()=>navigate("resolution")}>จัดการยอดพักจ่าย</Button>}
+      {view!=="approval"&&<Button variant="outline" onClick={()=>navigate("approval")}>จัดการอนุมัติและส่งออก</Button>}
     </div>
     {resolutionTarget!==null&&<Card className="p-3 space-y-2"><p className="text-sm">กำลังตรวจสอบสาเหตุของนักเขียน #{resolutionTarget} · ตรวจรหัสและหลักฐานก่อนบันทึก</p><Button variant="outline" onClick={()=>navigate("resolution")}>กลับไปตรวจสถานะล่าสุด</Button></Card>}
-    {view==="resolution"?<AdminPayoutResolution accountId={accountId} onAction={resolve}/>:view==="periods"?<AdminPayoutPeriods accountId={accountId}/>:<>
+    {view==="approval"?<AdminPayoutApproval accountId={accountId} onSelect={id=>{navigate("center");setSelected(id);setFallback(false)}}/>:view==="resolution"?<AdminPayoutResolution accountId={accountId} onAction={resolve}/>:view==="periods"?<AdminPayoutPeriods accountId={accountId}/>:<>
       <Button variant="outline" onClick={()=>setOpening(v=>!v)}>กระทบยอดย้อนหลัง</Button>
       {opening&&<AdminAuthorOpeningBalance key={accountId} accountId={accountId}/>}
       <Button variant="outline" onClick={()=>{setRefundKind("wallet");setRefundAudit(v=>!v)}}>ตรวจหลักฐานคืนเงิน</Button>
