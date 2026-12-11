@@ -1935,7 +1935,10 @@ export type InsertAccountMergeCompensationDedupeRecord = typeof accountMergeComp
  * `safeMetadata` follows this schema's existing "text column + manual JSON
  * serialization" convention (see accountRecoveryAuditLogs.safeMetadata) -
  * only ever field names changed, old/new role, googleConnected, and a
- * privacy-free summary of a delete-safety assessment. Never an email, a
+ * privacy-free summary of a delete-safety assessment. Bank disclosure audits
+ * also allow purpose, revision and transfer-export identifiers, date, review
+ * IDs, manifest digests and exact satang totals; never plaintext bank details,
+ * account holder/name, file bytes, or account numbers. Never an email, a
  * name (old or new), an openId, a Google subject, a password hash, or a
  * token/secret - see server/services/adminUserAuditLog.ts for the single
  * place that builds this value.

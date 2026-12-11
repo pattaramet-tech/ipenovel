@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import React,{createElement} from "react";
-import {render,cleanup,screen,fireEvent} from "@testing-library/react";
+import {render,cleanup,screen,fireEvent,waitFor} from "@testing-library/react";
 import {beforeEach,afterEach,it,describe,expect,vi} from "vitest";
+const approvalState=vi.hoisted(()=>({rows:[] as any[],enabled:false,payoutDay:true,scopeExceeded:false,refresh:vi.fn(),review:vi.fn(),approve:vi.fn(),export:vi.fn(),validate:vi.fn()}));
 const periodState=vi.hoisted(()=>({open:false,digest:"a".repeat(64),bulk:vi.fn(),page:vi.fn()}));
 const resolutionState=vi.hoisted(()=>({rows:null as any[]|null,scopeExceeded:false,refresh:vi.fn()}));
 const state=vi.hoisted(()=>({role:"admin",id:9,enabled:false,active:false as boolean|string,stale:false,payoutDay:true,blockers:[] as string[],queueState:"ready",historyState:"ready",mineState:"ready",review:vi.fn(),approve:vi.fn(),cancel:vi.fn(),record:vi.fn(),preview:vi.fn(),mine:vi.fn()}));
@@ -11,12 +12,13 @@ vi.mock("./AdminAuthorRefundAudit",()=>({default:({initialKind}:any)=>React.crea
 vi.mock("@/components/AdminLayout",()=>({default:({children}:any)=>children}));
 vi.mock("wouter",()=>({Link:({href,children}:any)=>React.createElement("a",{href},children)}));
 vi.mock("@/lib/trpc",()=>({trpc:{
-  useUtils:()=>({authorPayout:{queue:{invalidate:vi.fn()},center:{invalidate:vi.fn()}}}),
+  useUtils:()=>({client:{authorPayout:{bulkReview:{mutate:approvalState.review},bulkApprove:{mutate:approvalState.approve},exportTransfer:{mutate:approvalState.export},validateExport:{query:approvalState.validate}}},authorPayout:{queue:{invalidate:vi.fn()},center:{invalidate:vi.fn()},preview:{invalidate:vi.fn()},history:{invalidate:vi.fn()}}}),
   authorRegistration:{
     settlementPeriodPage:{useQuery:(input:any)=>{periodState.page(input);const periodStart=input.periodStart??"2026-11-16";const canClose=!periodState.open&&periodStart!=="2026-12-01";return {data:{periodStart,periodEnd:"2026-12-01",currentPeriod:"2026-12-01",previousPeriod:"2026-11-16",canClose,schedule:{nextPayoutDate:"2026-12-16"},nextCursor:input.afterId?null:22,rows:input.afterId?[]:[{userId:21,name:"Ready Author",penName:null,status:"ready",settlementId:null,grossSatang:"10000",netSatang:"10000",amountSatang:"5000",saleCount:1,reversalCount:0,adjustmentCount:0,unresolvedAttributionCount:0,blockers:[],expectedDigest:periodState.digest},{userId:22,name:"Held Author",penName:null,status:"held",settlementId:null,grossSatang:"0",netSatang:"0",amountSatang:null,saleCount:null,reversalCount:null,adjustmentCount:null,unresolvedAttributionCount:null,blockers:["SETTLEMENT_BATCH_LIMIT"],expectedDigest:null}]},isFetching:false,isError:false,refetch:vi.fn()}}},
     settlementBulkClose:{useMutation:()=>({mutate:periodState.bulk,isPending:false})}
   },
   authorPayout:{
+    approvalQueue:{useQuery:()=>({data:{scopeExceeded:approvalState.scopeExceeded,limit:100,policyEnabled:approvalState.enabled,schedule:{businessDate:"2026-12-16",nextPayoutDate:"2026-12-16",isPayoutDay:approvalState.payoutDay},rows:approvalState.rows},isFetching:false,isError:false,refetch:approvalState.refresh})},
     center:{useQuery:()=>({data:{scopeExceeded:resolutionState.scopeExceeded,limit:100,policyEnabled:state.enabled,schedule:{nextPayoutDate:"2026-12-16"},summary:{eligibleCount:1,totals:{accumulated:"10000",eligible:"10000",carryForward:"0",held:"0",negative:"0"}},rows:resolutionState.rows??(state.queueState==="empty"?[]:[{userId:21,name:"Fixture Author",penName:null,amountSatang:"10000",unpaidCount:2,status:"eligible",blockers:[],activeStatus:null}])},isFetching:state.queueState==="loading",isError:state.queueState==="error",refetch:resolutionState.refresh})},
     queue:{useQuery:()=>({data:{rows:state.queueState==="empty"?[]:[{userId:21,name:"Fixture Author",penName:null,amountSatang:"10000",unpaidCount:2}],nextCursor:null},isFetching:state.queueState==="loading",isError:state.queueState==="error",refetch:resolutionState.refresh})},
     preview:{useQuery:(input:any)=>{state.preview(input);return {data:{amountSatang:"10000",receipts:[{id:1,periodStart:"2026-11-01",amount:"15000"},{id:2,periodStart:"2026-11-16",amount:"-5000"}],policyEnabled:state.enabled,eligibility:{status:state.blockers.includes("BELOW_MINIMUM_PAYOUT")?"CARRY_FORWARD":state.payoutDay?"READY_FOR_APPROVAL":"WAITING_PAYOUT_DAY",minimumSatang:"10000",nextPayoutDate:"2026-12-16",isPayoutDay:state.payoutDay,businessDate:"2026-12-15"},bank:{bankName:"Test Bank",last4:"5678",revision:2},blockers:state.blockers,digest:"a".repeat(64),active:state.active?{id:3,status:state.active==="reviewed"?"reviewed":"approved",digest:(state.stale?"b":"a").repeat(64),amountSatang:"10000"}:null},isError:false,isFetching:false,refetch:vi.fn()}}},
@@ -31,7 +33,7 @@ import {resolvePayoutRow} from "@shared/authorPayoutResolution";
 const button=(name:string)=>screen.getByRole("button",{name}) as HTMLButtonElement;
 function open(){render(createElement(AdminAuthorPayoutPage));fireEvent.click(button("ตรวจรายละเอียด"));}
 describe("payout UI guards",()=>{
-  beforeEach(()=>{resolutionState.rows=null;resolutionState.scopeExceeded=false;resolutionState.refresh.mockClear();vi.stubGlobal("React",React);vi.stubGlobal("confirm",()=>true);Object.assign(state,{role:"admin",id:9,enabled:false,active:false as boolean|string,stale:false,payoutDay:true,blockers:[],queueState:"ready",historyState:"ready",mineState:"ready"});for(const f of [state.preview,state.review,state.approve,state.record,state.cancel,state.mine])f.mockClear();});
+  beforeEach(()=>{Object.assign(approvalState,{rows:[],enabled:false,payoutDay:true,scopeExceeded:false});for(const f of [approvalState.review,approvalState.approve,approvalState.export,approvalState.validate,approvalState.refresh])f.mockReset();resolutionState.rows=null;resolutionState.scopeExceeded=false;resolutionState.refresh.mockClear();vi.stubGlobal("React",React);vi.stubGlobal("confirm",()=>true);Object.assign(state,{role:"admin",id:9,enabled:false,active:false as boolean|string,stale:false,payoutDay:true,blockers:[],queueState:"ready",historyState:"ready",mineState:"ready"});for(const f of [state.preview,state.review,state.approve,state.record,state.cancel,state.mine])f.mockClear();});
   afterEach(()=>{cleanup();vi.unstubAllGlobals();});
   it("requires review acknowledgement bound to exact account and digest, shows signed receipts",()=>{
     open();expect(button("บันทึกผลตรวจสอบ").disabled).toBe(true);
@@ -150,5 +152,63 @@ describe("payout UI guards",()=>{
     resolutionState.scopeExceeded=true;view.rerender(createElement(AdminAuthorPayoutPage));
     expect(screen.getByText(/นักเขียนเกิน 100 ราย/)).toBeTruthy();expect(screen.queryByText("#21 Author 21")).toBeNull();
     expect(state.record).not.toHaveBeenCalled();
+  });
+  const approvalRow=(userId:number,approvalStatus:"review"|"reviewed"|"approved"|"exported"|"held",amountSatang="10000")=>({userId,name:"Author "+userId,penName:null,amountSatang,status:"eligible",unpaidCount:1,blockers:[],activeStatus:approvalStatus==="review"?null:approvalStatus==="reviewed"?"reviewed":"approved",approvalStatus,expectedDigest:"a".repeat(64),reviewId:approvalStatus==="review"?null:userId+100,bankName:"Fixture Bank",bankLast4:"5678",bankRevision:1,exported:approvalStatus==="exported"});
+  function openApproval(){render(createElement(AdminAuthorPayoutPage));fireEvent.click(button("จัดการอนุมัติและส่งออก"));}
+  it("AUTHOR-14D disables approval/export when policy disabled or not payout day and binds selection to current page",()=>{
+    approvalState.rows=Array.from({length:12},(_,i)=>approvalRow(i+1,"reviewed"));
+    approvalState.rows.push(approvalRow(21,"approved"),approvalRow(22,"exported"));
+    openApproval();
+    fireEvent.click(screen.getByLabelText("เลือกทั้งหมดในหน้านี้"));
+    expect(screen.getByText(/เลือก 10 ราย · ฿1,000.00/)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText(/ตรวจยอดและบัญชีของรายการที่เลือกแล้ว/));
+    expect(button("อนุมัติที่เลือก").disabled).toBe(true);
+    fireEvent.click(button("ถัดไป"));expect(screen.getByText(/เลือก 0 ราย/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("สถานะคิวอนุมัติ"),{target:{value:"approved"}});
+    fireEvent.click(screen.getByLabelText("เลือกทั้งหมดในหน้านี้"));
+    fireEvent.click(screen.getByLabelText(/ยืนยันว่าไม่เคยโอนหรือออกไฟล์ก่อนหน้า/));
+    expect(button("ออกไฟล์ที่เลือก").disabled).toBe(true);
+    expect(approvalState.approve).not.toHaveBeenCalled();expect(approvalState.export).not.toHaveBeenCalled();
+    expect(screen.queryByText("0012345678")).toBeNull();
+    fireEvent.change(screen.getByLabelText("สถานะคิวอนุมัติ"),{target:{value:"exported"}});
+    expect(screen.queryByRole("button",{name:"ออกไฟล์ที่เลือก"})).toBeNull();
+  });
+  it("AUTHOR-14D sends only the selected digest-bound batch after acknowledgment and clears selection",async()=>{
+    approvalState.enabled=true;approvalState.rows=[approvalRow(21,"reviewed"),approvalRow(22,"reviewed","25000")];
+    approvalState.approve.mockResolvedValue({rows:[{},{}],totalSatang:"35000"});
+    openApproval();fireEvent.click(screen.getByLabelText("เลือกทั้งหมดในหน้านี้"));
+    expect(button("อนุมัติที่เลือก").disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText(/ตรวจยอดและบัญชีของรายการที่เลือกแล้ว/));
+    expect(button("อนุมัติที่เลือก").disabled).toBe(false);
+    fireEvent.click(button("อนุมัติที่เลือก"));
+    await waitFor(()=>expect(approvalState.approve).toHaveBeenCalledWith({expectedAccountId:9,items:[{userId:22,reviewId:122,expectedDigest:"a".repeat(64)},{userId:21,reviewId:121,expectedDigest:"a".repeat(64)}],confirmed:true}));
+    await waitFor(()=>expect(screen.getByText(/อนุมัติ 2 ราย/)).toBeTruthy());
+    expect(button("อนุมัติที่เลือก").disabled).toBe(true);
+    expect(approvalState.export).not.toHaveBeenCalled();
+  });
+  it("AUTHOR-14D can review while disabled and refuses export outside Bangkok payout date",async()=>{
+    approvalState.rows=[approvalRow(21,"review"),approvalRow(22,"approved")];approvalState.payoutDay=false;
+    approvalState.review.mockResolvedValue({rows:[{}],totalSatang:"10000"});
+    openApproval();fireEvent.change(screen.getByLabelText("สถานะคิวอนุมัติ"),{target:{value:"review"}});
+    fireEvent.click(screen.getByLabelText("เลือกทั้งหมดในหน้านี้"));fireEvent.click(screen.getByLabelText(/ตรวจบัญชีและหลักฐานของทุกรายการแล้ว/));
+    expect(button("บันทึกผลตรวจสอบที่เลือก").disabled).toBe(false);
+    fireEvent.click(button("บันทึกผลตรวจสอบที่เลือก"));
+    await waitFor(()=>expect(approvalState.review).toHaveBeenCalledWith({expectedAccountId:9,items:[{userId:21,expectedDigest:"a".repeat(64)}],confirmed:true,acknowledgeProspective:true,acknowledgeExternalReview:true,bankVerified:true}));
+    expect(approvalState.approve).not.toHaveBeenCalled();
+    cleanup();approvalState.enabled=true;openApproval();fireEvent.change(screen.getByLabelText("สถานะคิวอนุมัติ"),{target:{value:"approved"}});
+    fireEvent.click(screen.getByLabelText("เลือกทั้งหมดในหน้านี้"));fireEvent.click(screen.getByLabelText(/ยืนยันว่าไม่เคยโอนหรือออกไฟล์ก่อนหน้า/));
+    expect(button("ออกไฟล์ที่เลือก").disabled).toBe(true);
+  });
+  it("AUTHOR-14D validates an issued batch without revealing file data or retrying an export",async()=>{
+    approvalState.enabled=true;approvalState.rows=[approvalRow(21,"exported")];
+    const id="c612061c-78dd-4dac-9d31-05fe1d4a0980";
+    approvalState.validate.mockResolvedValue({valid:false,reason:"PAYOUT_EXPORT_STALE",count:1,exportId:id});
+    openApproval();fireEvent.change(screen.getByLabelText("Export ID"),{target:{value:id}});
+    fireEvent.click(button("ตรวจความถูกต้องของชุดไฟล์"));
+    await waitFor(()=>expect(approvalState.validate).toHaveBeenCalledWith({expectedAccountId:9,exportId:id}));
+    await waitFor(()=>expect(screen.getByText(/รายการในไฟล์เปลี่ยนแปลงหรือไม่ครบ/)).toBeTruthy());
+    expect(approvalState.export).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText("Export ID"),{target:{value:""}});
+    expect(screen.queryByText(/รายการในไฟล์เปลี่ยนแปลงหรือไม่ครบ/)).toBeNull();
   });
 });

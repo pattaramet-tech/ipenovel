@@ -1,6 +1,7 @@
 import {beforeAll,beforeEach,afterEach,describe,it,expect,vi} from "vitest";
 import {and,eq,inArray} from "drizzle-orm";
-import {accountMergeCases,authorBankProfiles,authorPayoutClaims,authorPayoutEvents,authorPayoutReviews,authorSettlements,authorEarningsLedger,novels,users,walletAccounts,walletTransactions,episodePurchases} from "../../drizzle/schema";
+import * as XLSX from "xlsx";
+import {adminUserAuditLogs,accountMergeCases,authorBankProfiles,authorPayoutClaims,authorPayoutEvents,authorPayoutReviews,authorSettlements,authorEarningsLedger,novels,users,walletAccounts,walletTransactions,episodePurchases} from "../../drizzle/schema";
 import * as db from "../db";
 import {appRouter} from "../routers";
 import type {TrpcContext} from "../_core/context";
@@ -245,6 +246,131 @@ describe("AUTHOR-09 payout records on isolated DB",()=>{
     await expect(caller(w.author).authorPayout.center({expectedAccountId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
     await expect(w.p.center({expectedAccountId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
   });
+
+  it("AUTHOR-14D atomically reviews and approves batches, validates all targets and replays concurrent requests",async()=>{
+    const w=await world(),w2=await world();await sale(w,P1,"200.00");await close(w,P1);await sale(w2,P1,"300.00");await close(w2,P1);
+    const p1=await w.p.preview(w.base),p2=await w.p.preview({...w.base,userId:w2.author});
+    const items=[{userId:w.author,expectedDigest:p1.digest},{userId:w2.author,expectedDigest:p2.digest}];
+    const base={expectedAccountId:w.admin,confirmed:true as const};
+    const ack={...base,acknowledgeProspective:true as const,acknowledgeExternalReview:true as const,bankVerified:true as const};
+    const before=await w.conn.select().from(authorPayoutReviews);
+    const q=await w.p.approvalQueue({expectedAccountId:w.admin});
+    expect(q.rows.find(r=>r.userId===w.author)).toMatchObject({approvalStatus:"review",amountSatang:"10000",bankLast4:"5678",expectedDigest:p1.digest,bankRevision:1});
+    expect(JSON.stringify(q.rows)).not.toContain("0012345678");
+    await expect(w.p.bulkReview({...ack,items:[items[0],{...items[1],expectedDigest:"a".repeat(64)}]})).rejects.toThrow("PAYOUT_PREVIEW_CHANGED");
+    await expect(w.p.bulkReview({...ack,items:[items[0],items[0]]})).rejects.toMatchObject({code:"BAD_REQUEST"});
+    await expect(w.p.bulkReview({...ack,items:[]})).rejects.toMatchObject({code:"BAD_REQUEST"});
+    await expect(w.p.bulkReview({...ack,items:Array.from({length:11},()=>items[0])})).rejects.toMatchObject({code:"BAD_REQUEST"});
+    await expect(w.p.bulkReview({...ack,items,bankVerified:false} as any)).rejects.toMatchObject({code:"BAD_REQUEST"});
+    await expect(w.p.bulkReview({...ack,items:[items[0],{...items[1],userId:w.buyer}]})).rejects.toMatchObject({code:"NOT_FOUND"});
+    expect(await w.conn.select().from(authorPayoutReviews)).toEqual(before);
+    vi.stubEnv("AUTHOR_PAYOUT_RECORD_ENABLED","false");
+    const reviewed=await Promise.all([w.p.bulkReview({...ack,items}),w.p.bulkReview({...ack,items:[...items].reverse()})]);
+    expect(reviewed[0].totalSatang).toBe("25000");expect(reviewed[0].rows.map(r=>r.id)).toEqual(reviewed[1].rows.map(r=>r.id));
+    expect((await w.conn.select().from(authorPayoutReviews).where(inArray(authorPayoutReviews.authorUserId,[w.author,w2.author]))).length).toBe(2);
+    const decisions=reviewed[0].rows.map(r=>({userId:r.userId,reviewId:r.id,expectedDigest:r.digest}));
+    const approval={...base,items:decisions};
+    await expect(w.p.bulkApprove(approval)).rejects.toThrow("PAYOUT_POLICY_DISABLED");
+    vi.stubEnv("AUTHOR_PAYOUT_RECORD_ENABLED","true");
+    await expect(w.p.bulkApprove({...approval,items:[decisions[0],{...decisions[1],reviewId:decisions[0].reviewId}]})).rejects.toMatchObject({code:"NOT_FOUND"});
+    await expect(w.p.bulkApprove({...approval,items:[decisions[0],{...decisions[1],expectedDigest:"f".repeat(64)}]})).rejects.toThrow("REVIEW_CHANGED");
+    const now=new Date();vi.setSystemTime(new Date(now.getTime()+1000));
+    await expect(w.p.bulkApprove(approval)).rejects.toThrow("PAYOUT_DAY_REQUIRED");
+    vi.setSystemTime(now);
+    const events=()=>w.conn.select().from(authorPayoutEvents).where(inArray(authorPayoutEvents.reviewId,decisions.map(r=>r.reviewId)));
+    expect(await events()).toEqual([]);
+    const guarded=(await w.conn.insert(accountMergeCases).values({originAccountRecoveryRequestId:123460,sourceUserId:w2.author,targetUserId:w2.buyer,status:"pending",createdByAdminId:w.admin}).$returningId())[0].id;
+    try{await expect(w.p.bulkApprove(approval)).rejects.toThrow();expect(await events()).toEqual([]);}
+    finally{await w.conn.delete(accountMergeCases).where(eq(accountMergeCases.id,guarded));}
+    const result=await Promise.all([w.p.bulkApprove(approval),w.p.bulkApprove({...approval,items:[...decisions].reverse()})]);
+    expect(result[0].totalSatang).toBe("25000");expect(result[0].rows.map(r=>r.id)).toEqual(result[1].rows.map(r=>r.id));
+    expect((await events()).map(e=>e.kind)).toEqual(["approved","approved"]);
+    expect(await w.conn.select().from(authorPayoutClaims).where(inArray(authorPayoutClaims.reviewId,decisions.map(r=>r.reviewId)))).toEqual([]);
+    const queue=await w.p.approvalQueue({expectedAccountId:w.admin});expect(queue.rows.filter(r=>[w.author,w2.author].includes(r.userId)).map(r=>r.approvalStatus)).toEqual(["approved","approved"]);
+  });
+  it("AUTHOR-14D rejects a stale bank or refund in any batch item before writing approvals or export audits",async()=>{
+    const w=await world(),w2=await world();await sale(w,P1,"200.00");await close(w,P1);const l=await sale(w2,P1,"200.00");await close(w2,P1);
+    const r1=await review(w),r2=await review(w2);
+    const items=[{userId:w.author,reviewId:r1.id,expectedDigest:r1.digest},{userId:w2.author,reviewId:r2.id,expectedDigest:r2.digest}];
+    const base={expectedAccountId:w.admin,confirmed:true as const,items};
+    const payload={...base,format:"csv" as const,attestNoPriorTransfer:true as const,acknowledgeSensitiveFile:true as const};
+    await expect(w.p.exportTransfer(payload)).rejects.toThrow("PAYOUT_APPROVAL_REQUIRED");
+    await w2.owner.save({expectedAccountId:w2.author,expectedRevision:1,confirmed:true,bankName:"Fixture Bank",accountHolder:"Fixture Author",accountNumber:"0099999999"});
+    await expect(w.p.bulkApprove(base)).rejects.toThrow("PAYOUT_REVIEW_STALE");
+    expect(await w.conn.select().from(authorPayoutEvents).where(inArray(authorPayoutEvents.reviewId,[r1.id,r2.id]))).toEqual([]);
+    await w2.p.cancel({...decision(w2,r2),attestNoTransfer:true});const r3=await review(w2);
+    const freshItems=[items[0],{userId:w2.author,reviewId:r3.id,expectedDigest:r3.digest}];
+    await w.p.bulkApprove({...base,items:freshItems});
+    await refund(w2,l);
+    await expect(w.p.exportTransfer({...payload,items:freshItems})).rejects.toThrow("UNRECONCILED_WALLET_REFUND");
+    const audit=await w.conn.select().from(adminUserAuditLogs).where(inArray(adminUserAuditLogs.targetUserId,[w.author,w2.author]));
+    expect(audit.filter(a=>a.reason.startsWith("Author payout transfer export #"))).toEqual([]);
+    expect(await w.conn.select().from(authorPayoutClaims).where(inArray(authorPayoutClaims.reviewId,[r1.id,r3.id]))).toEqual([]);
+    const q=await w.p.approvalQueue({expectedAccountId:w.admin});expect(q.rows.find(r=>r.userId===w2.author)).toMatchObject({approvalStatus:"held",expectedDigest:null});
+  });
+  it("AUTHOR-14D exports exact XLSX/CSV once per approved review, audits atomically and never records a payment",async()=>{
+    const w=await world(),w2=await world(),w3=await world();for(const x of [w,w2,w3]){await sale(x,P1,"200.00");await close(x,P1)}
+    const r1=await review(w),r2=await review(w2),r3=await review(w3);
+    const items=[{userId:w.author,reviewId:r1.id,expectedDigest:r1.digest},{userId:w2.author,reviewId:r2.id,expectedDigest:r2.digest},{userId:w3.author,reviewId:r3.id,expectedDigest:r3.digest}];
+    const base={expectedAccountId:w.admin,confirmed:true as const};
+    await w.p.bulkApprove({...base,items});
+    const payload={...base,items:items.slice(0,2),format:"xlsx" as const,attestNoPriorTransfer:true as const,acknowledgeSensitiveFile:true as const};
+    const audit=()=>w.conn.select().from(adminUserAuditLogs).where(inArray(adminUserAuditLogs.targetUserId,[w.author,w2.author,w3.author]));
+    const before=await Promise.all([w.conn.select().from(authorPayoutEvents),w.conn.select().from(authorPayoutClaims),w.conn.select().from(authorSettlements),w.conn.select().from(walletAccounts),w.conn.select().from(authorEarningsLedger)]);
+    vi.stubEnv("AUTHOR_PAYOUT_RECORD_ENABLED","false");
+    await expect(w.p.exportTransfer(payload)).rejects.toThrow("PAYOUT_POLICY_DISABLED");
+    vi.stubEnv("AUTHOR_PAYOUT_RECORD_ENABLED","true");
+    await expect(caller(null).authorPayout.exportTransfer(payload)).rejects.toMatchObject({code:"UNAUTHORIZED"});
+    await expect(caller(w.author).authorPayout.exportTransfer({...payload,expectedAccountId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(w.p.exportTransfer({...payload,expectedAccountId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(w.p.exportTransfer({...payload,attestNoPriorTransfer:false} as any)).rejects.toMatchObject({code:"BAD_REQUEST"});
+    await expect(w.p.exportTransfer({...payload,items:[items[0],items[0]]})).rejects.toMatchObject({code:"BAD_REQUEST"});
+    const now=new Date();vi.setSystemTime(new Date(now.getTime()+1000));await expect(w.p.exportTransfer(payload)).rejects.toThrow("PAYOUT_DAY_REQUIRED");vi.setSystemTime(now);
+    expect((await audit()).filter(a=>a.reason.startsWith("Author payout transfer export #"))).toEqual([]);
+    // A failed second audit insert must roll back the first and return no file.
+    const writeAudit=db.insertAdminUserAuditLog;let writes=0;
+    const auditFailure=vi.spyOn(db,"insertAdminUserAuditLog").mockImplementation(async(...args)=>{if(++writes===2)throw new Error("FIXTURE_EXPORT_AUDIT_FAILURE");return writeAudit(...args)});
+    try{await expect(w.p.exportTransfer(payload)).rejects.toThrow("FIXTURE_EXPORT_AUDIT_FAILURE");}
+    finally{auditFailure.mockRestore();}
+    expect((await audit()).filter(a=>a.reason.startsWith("Author payout transfer export #"))).toEqual([]);
+    const results=await Promise.allSettled([w.p.exportTransfer(payload),w.p.exportTransfer(payload)]);
+    expect(results.filter(r=>r.status==="fulfilled")).toHaveLength(1);
+    const failure=results.find(r=>r.status==="rejected");expect(String((failure as PromiseRejectedResult).reason)).toContain("PAYOUT_EXPORT_ALREADY_ISSUED");
+    const file=(results.find(r=>r.status==="fulfilled") as PromiseFulfilledResult<Awaited<ReturnType<typeof w.p.exportTransfer>>>).value;
+    expect(file).toMatchObject({actorAdminId:w.admin,count:2,totalSatang:"20000"});expect(file.fileName.endsWith(".xlsx")).toBe(true);
+    const book=XLSX.read(Buffer.from(file.base64,"base64"),{type:"buffer"});
+    const sheet=book.Sheets[book.SheetNames[0]];
+    const rows=XLSX.utils.sheet_to_json<string[]>(sheet,{header:1,raw:true});
+    expect(rows[0]).toEqual(["export_id","payout_date_bangkok","review_id","bank_name","account_holder","account_number","amount_thb"]);
+    expect(rows.slice(1).map(r=>r.slice(2))).toEqual([[String(r1.id),"Fixture Bank","Fixture Author","0012345678","100.00"],[String(r2.id),"Fixture Bank","Fixture Author","0012345678","100.00"]]);
+    expect(sheet.F2).toMatchObject({t:"s",v:"0012345678"});expect(sheet.F2.f).toBeUndefined();
+    const verify={expectedAccountId:w.admin,exportId:file.exportId};
+    expect(await w.p.validateExport(verify)).toMatchObject({valid:true,count:2,totalSatang:"20000"});
+    await expect(caller(w.author).authorPayout.validateExport({...verify,expectedAccountId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(w.p.validateExport({...verify,expectedAccountId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
+    vi.stubEnv("AUTHOR_PAYOUT_RECORD_ENABLED","false");expect(await w.p.validateExport(verify)).toMatchObject({valid:false,reason:"PAYOUT_POLICY_DISABLED"});vi.stubEnv("AUTHOR_PAYOUT_RECORD_ENABLED","true");
+    vi.setSystemTime(new Date(now.getTime()+1000));expect(await w.p.validateExport(verify)).toMatchObject({valid:false,reason:"PAYOUT_EXPORT_EXPIRED"});vi.setSystemTime(now);
+    await expect(w.p.exportTransfer({...payload,format:"csv",items:[items[0],items[2]]})).rejects.toThrow("PAYOUT_EXPORT_ALREADY_ISSUED");
+    const csv=await w.p.exportTransfer({...payload,format:"csv",items:[items[2]]});
+    expect(Buffer.from(csv.base64,"base64").toString("utf8")).toContain('"0012345678","100.00"');
+    const logs=(await audit()).filter(a=>a.reason.startsWith("Author payout transfer export #"));expect(logs).toHaveLength(3);
+    expect(logs.filter(a=>JSON.parse(a.safeMetadata!).exportId===file.exportId)).toHaveLength(2);
+    expect(logs.every(a=>a.actorAdminId===w.admin&&a.action==="view_author_bank_account")).toBe(true);
+    expect(JSON.stringify(logs)).not.toContain("0012345678");expect(JSON.stringify(logs)).not.toContain("Fixture Author");expect(JSON.stringify(logs)).not.toContain("Fixture Bank");
+    expect(await Promise.all([w.conn.select().from(authorPayoutEvents),w.conn.select().from(authorPayoutClaims),w.conn.select().from(authorSettlements),w.conn.select().from(walletAccounts),w.conn.select().from(authorEarningsLedger)])).toEqual(before);
+    const q=await w.p.approvalQueue({expectedAccountId:w.admin});expect(q.rows.filter(r=>items.some(x=>x.userId===r.userId)).map(r=>r.approvalStatus)).toEqual(["exported","exported","exported"]);
+    await w.p.cancel({...decision(w,r1),attestNoTransfer:true});
+    expect(await w.p.validateExport(verify)).toMatchObject({valid:false,reason:"PAYOUT_EXPORT_STALE",count:1});
+    await w3.owner.save({expectedAccountId:w3.author,expectedRevision:1,confirmed:true,bankName:"Fixture Bank",accountHolder:"Fixture Author",accountNumber:"0099999999"});
+    expect(await w.p.validateExport({expectedAccountId:w.admin,exportId:csv.exportId})).toMatchObject({valid:false,reason:"PAYOUT_EXPORT_STALE"});
+    await expect(w.p.exportTransfer({...payload,items:[items[0]]})).rejects.toThrow("PAYOUT_TERMINAL");
+    const a=await w2.p.approve(decision(w2,r2));await w2.p.record(transfer(w2,r2,a));
+    await expect(w.p.exportTransfer({...payload,items:[items[1]]})).rejects.toThrow("PAYOUT_TERMINAL");
+    expect((await w.p.preview({...w.base,userId:w2.author})).amountSatang).toBe("0");
+    const headers=vi.fn();await caller(w.admin,"admin",headers).authorPayout.approvalQueue({expectedAccountId:w.admin});expect(headers).toHaveBeenCalledWith("Cache-Control","private, no-store");
+    await expect(caller(w.author).authorPayout.approvalQueue({expectedAccountId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
+  });
+
   it("bounds the whole center at 100 authors and refuses partial receipt totals",async()=>{
     const w=await world();
     vi.stubEnv("AUTHOR_PAYOUT_RECORD_ENABLED","false");
@@ -269,8 +395,14 @@ describe("AUTHOR-09 payout records on isolated DB",()=>{
       expect(summarizeResolution(snapshot.rows)).toMatchObject({authorCount:100,unknownCount:1,amountSatang:null});
       if(ids.length>1)expect(snapshot.rows.find(r=>r.userId===ids[1])).toMatchObject({amountSatang:"100000",status:"held",blockers:expect.arrayContaining(["BANK_NOT_CONFIGURED"])});
       expect(ms).toBeLessThan(5000);
+      const qa=performance.now(),approvalQueue=await w.p.approvalQueue({expectedAccountId:w.admin});
+      const approvalMs=Math.round(performance.now()-qa);
+      console.log("PAYOUT_APPROVAL_SCALE authors="+approvalQueue.rows.length+" receipts="+records.length+" ms="+approvalMs);
+      expect(approvalQueue.rows).toHaveLength(100);expect(approvalMs).toBeLessThan(5000);
+      expect(approvalQueue.rows.find(r=>r.userId===ids[0])).toMatchObject({approvalStatus:"held",amountSatang:null,expectedDigest:null});
       extra=(await createTestUser({role:"author"})).id;
       expect(await w.p.center({expectedAccountId:w.admin})).toMatchObject({scopeExceeded:true,summary:null,rows:[]});
+      expect(await w.p.approvalQueue({expectedAccountId:w.admin})).toMatchObject({scopeExceeded:true,rows:[]});
     }finally{
       // Only rows created by this disposable test are removed.
       await w.conn.delete(authorSettlements).where(inArray(authorSettlements.authorUserId,ids));
