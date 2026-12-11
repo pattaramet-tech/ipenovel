@@ -13,6 +13,8 @@ import AdminPayoutCenter from "./AdminPayoutCenter";
 import AdminPayoutPeriods from "./AdminPayoutPeriods";
 import AdminPayoutResolution from "./AdminPayoutResolution";
 import AdminPayoutApproval from "./AdminPayoutApproval";
+import {type ApprovalStatus} from "@shared/authorPayoutApproval";
+import {toBangkokIso} from "./payoutThaiDateTime";
 import {type ResolutionAction,type ResolutionReason,resolutionReasonInfo} from "@shared/authorPayoutResolution";
 import {bahtInputToSatang} from "@shared/authorPayoutDomain";
 const options={gcTime:0,staleTime:0,retry:false,refetchOnMount:"always" as const};
@@ -57,7 +59,7 @@ function Detail({accountId,userId}:{accountId:number;userId:number}){
           {active.status==="reviewed"&&<Button disabled={busy||!fresh||!data.policyEnabled||!data.eligibility.isPayoutDay} onClick={()=>{if(decision&&window.confirm("ยืนยันอนุมัติรายการตรวจสอบนี้? ระบบไม่โอนเงิน"))approve.mutate(decision);}}>อนุมัติรายการ</Button>}
           <Button variant="outline" disabled={busy} onClick={()=>{if(decision&&window.confirm("ยืนยันว่าไม่มีการโอนเงินจริงสำหรับรายการนี้และต้องการยกเลิก?"))cancel.mutate({...decision,attestNoTransfer:true});}}>ยกเลิก (ยังไม่ได้โอน)</Button>
         </div>
-        {active.status==="approved"&&<div className="space-y-3 border rounded p-3"><p className="text-sm">บันทึกเฉพาะการโอนที่เสร็จจริงนอกระบบ ไม่ใช่คำสั่งโอน</p><label className="block text-sm">รหัสอ้างอิงรายการโอน<input className="block w-full rounded border bg-background p-2" value={reference} maxLength={100} onChange={e=>setReference(e.target.value)}/></label><label className="block text-sm">เวลาที่โอนจริง (ISO 8601 พร้อม +07:00)<input className="block w-full rounded border bg-background p-2" placeholder="2026-12-08T12:00:00+07:00" value={paidAt} onChange={e=>setPaidAt(e.target.value)}/></label><label className="block text-sm">ยอดโอนตามหลักฐาน (บาท)<input className="block w-full rounded border bg-background p-2" inputMode="decimal" value={amount} onChange={e=>setAmount(e.target.value)}/></label><Button disabled={busy||!fresh||!data.policyEnabled||bahtInputToSatang(amount)!==active.amountSatang||reference.trim().length<6||!paidAt} onClick={()=>{if(decision&&window.confirm("ยืนยันว่าตรวจหลักฐานการโอนภายนอกเสร็จแล้ว และยอดตรงกัน?"))record.mutate({...decision,externalReference:reference,paidAt,amountSatang:bahtInputToSatang(amount)!,attestExternalTransfer:true});}}>บันทึกการโอนที่เกิดขึ้นแล้ว</Button></div>}
+        {active.status==="approved"&&<div className="space-y-3 border rounded p-3"><p className="text-sm">บันทึกเฉพาะการโอนที่เสร็จจริงนอกระบบ ไม่ใช่คำสั่งโอน</p><label className="block text-sm">รหัสอ้างอิงรายการโอน<input className="block w-full rounded border bg-background p-2" value={reference} maxLength={100} onChange={e=>setReference(e.target.value)}/></label><label className="block text-sm">วันและเวลาที่โอนจริง (เวลาไทย 24 ชั่วโมง)<input aria-label="วันและเวลาที่โอนจริง (เวลาไทย)" type="datetime-local" step={60} className="block w-full rounded border bg-background p-2" value={paidAt} onChange={e=>setPaidAt(e.target.value)}/></label><label className="block text-sm">ยอดโอนตามหลักฐาน (บาท)<input className="block w-full rounded border bg-background p-2" inputMode="decimal" value={amount} onChange={e=>setAmount(e.target.value)}/></label><Button disabled={busy||!fresh||!data.policyEnabled||bahtInputToSatang(amount)!==active.amountSatang||reference.trim().length<6||!toBangkokIso(paidAt)} onClick={()=>{if(decision&&window.confirm("ยืนยันว่าตรวจหลักฐานการโอนภายนอกเสร็จแล้ว และยอดตรงกัน?"))record.mutate({...decision,externalReference:reference,paidAt:toBangkokIso(paidAt)!,amountSatang:bahtInputToSatang(amount)!,attestExternalTransfer:true});}}>บันทึกการโอนที่เกิดขึ้นแล้ว</Button></div>}
       </>}
     </>}
     <h3 className="font-semibold">ประวัติและ Audit</h3>
@@ -67,6 +69,8 @@ function Detail({accountId,userId}:{accountId:number;userId:number}){
 }
 function Manager({accountId}:{accountId:number}){
   const [view,setView]=useState<"center"|"periods"|"resolution"|"approval">("center");
+  const [approvalStep,setApprovalStep]=useState<ApprovalStatus>("reviewed");
+  const [recordGuide,setRecordGuide]=useState(false);
   const [opening,setOpening]=useState(false);
   const [refundAudit,setRefundAudit]=useState(false);
   const [refundKind,setRefundKind]=useState<"wallet"|"points">("wallet");
@@ -75,7 +79,7 @@ function Manager({accountId}:{accountId:number}){
   const [resolutionTarget,setResolutionTarget]=useState<number|null>(null);
   const [fallback,setFallback]=useState(false);
   const q=trpc.authorPayout.queue.useQuery({expectedAccountId:accountId,afterId},{...options,enabled:fallback&&view==="center"});
-  const navigate=(next:typeof view)=>{setView(next);setSelected(null);setOpening(false);setRefundAudit(false);setAdjustment(false);setResolutionTarget(null)};
+  const navigate=(next:typeof view,step?:ApprovalStatus)=>{if(step)setApprovalStep(step);setRecordGuide(false);setView(next);setSelected(null);setOpening(false);setRefundAudit(false);setAdjustment(false);setResolutionTarget(null)};
   const resolve=(action:ResolutionAction,userId:number,reason:ResolutionReason)=>{
     navigate(action==="periods"?"periods":"center");setFallback(false);setResolutionTarget(userId);
     if(action==="detail")setSelected(userId);
@@ -83,28 +87,35 @@ function Manager({accountId}:{accountId:number}){
     if(action==="adjustment")setAdjustment(true);
   };
   return <div className="space-y-4">
-    <h1 className="text-2xl font-bold">ตรวจสอบยอดจ่ายนักเขียน</h1>
-    <p className="text-sm">ระบบบันทึกและตรวจสอบหลักฐานเท่านั้น ไม่มีการโอนเงินอัตโนมัติ</p>
-    <div className="flex flex-wrap gap-2">
-      {view!=="center"&&<Button variant="outline" onClick={()=>navigate("center")}>กลับภาพรวมยอดจ่าย</Button>}
-      {view!=="periods"&&<Button variant="outline" onClick={()=>navigate("periods")}>จัดการรอบปิดงวด</Button>}
-      {view!=="resolution"&&<Button variant="outline" onClick={()=>navigate("resolution")}>จัดการยอดพักจ่าย</Button>}
-      {view!=="approval"&&<Button variant="outline" onClick={()=>navigate("approval")}>จัดการอนุมัติและส่งออก</Button>}
+    <div className="space-y-1"><h1 className="text-2xl font-bold">ศูนย์จ่ายเงินนักเขียน</h1><p className="text-sm text-muted-foreground">ปิดงวด ตรวจยอด อนุมัติ แล้วจึงส่งออกไฟล์เพื่อโอนภายนอกและบันทึกผลจริง ระบบนี้ไม่โอนเงินอัตโนมัติ</p></div>
+    <nav className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-5" aria-label="ขั้นตอนการจ่ายเงินนักเขียน">
+      <Button aria-label="จัดการรอบปิดงวด" variant={view==="periods"?"default":"outline"} className="h-auto min-h-12 whitespace-normal text-left" onClick={()=>navigate("periods")}>1. ปิดงวด</Button>
+      <Button variant={view==="approval"&&approvalStep==="review"?"default":"outline"} className="h-auto min-h-12 whitespace-normal" onClick={()=>navigate("approval","review")}>2. ตรวจสอบ</Button>
+      <Button aria-label="จัดการอนุมัติและส่งออก" variant={view==="approval"&&approvalStep==="reviewed"?"default":"outline"} className="h-auto min-h-12 whitespace-normal" onClick={()=>navigate("approval","reviewed")}>3. อนุมัติ</Button>
+      <Button variant={view==="approval"&&approvalStep==="approved"?"default":"outline"} className="h-auto min-h-12 whitespace-normal" onClick={()=>navigate("approval","approved")}>4. ส่งออกไฟล์</Button>
+      <Button variant={view==="center"&&recordGuide?"default":"outline"} className="h-auto min-h-12 whitespace-normal" onClick={()=>{navigate("center");setRecordGuide(true)}}>5. บันทึกผลโอน</Button>
+    </nav>
+    <div className="flex flex-wrap items-center gap-2 border-b pb-3">
+      <Button variant={view==="center"&&!recordGuide?"secondary":"outline"} onClick={()=>navigate("center")}>ภาพรวม</Button>
+      <Button aria-label="จัดการยอดพักจ่าย" variant={view==="resolution"?"secondary":"outline"} onClick={()=>navigate("resolution")}>ยอดพักจ่ายและกรณีผิดปกติ</Button>
+      {view!=="center"&&<span className="text-xs text-muted-foreground">เลือกขั้นตอนจากแถบด้านบน</span>}
     </div>
+    {recordGuide&&selected===null&&<p role="status" className="rounded border p-3 text-sm">เลือกนักเขียนที่มีรายการอนุมัติแล้วจากตาราง แล้วกดตรวจรายละเอียดเพื่อบันทึกผลโอนจริงพร้อมหลักฐาน</p>}
     {resolutionTarget!==null&&<Card className="p-3 space-y-2"><p className="text-sm">กำลังตรวจสอบสาเหตุของนักเขียน #{resolutionTarget} · ตรวจรหัสและหลักฐานก่อนบันทึก</p><Button variant="outline" onClick={()=>navigate("resolution")}>กลับไปตรวจสถานะล่าสุด</Button></Card>}
-    {view==="approval"?<AdminPayoutApproval accountId={accountId} onSelect={id=>{navigate("center");setSelected(id);setFallback(false)}}/>:view==="resolution"?<AdminPayoutResolution accountId={accountId} onAction={resolve}/>:view==="periods"?<AdminPayoutPeriods accountId={accountId}/>:<>
+    {view==="approval"?<AdminPayoutApproval key={accountId+":"+approvalStep} accountId={accountId} initialStatus={approvalStep} onSelect={id=>{navigate("center");setSelected(id);setFallback(false)}}/>:view==="resolution"?<AdminPayoutResolution accountId={accountId} onAction={resolve}/>:view==="periods"?<AdminPayoutPeriods accountId={accountId}/>:<>
+      {selected!==null?<><Button variant="outline" onClick={()=>setSelected(null)}>กลับรายการนักเขียน</Button><Detail key={accountId+":"+selected} accountId={accountId} userId={selected}/></>:<>
       <Button variant="outline" onClick={()=>setOpening(v=>!v)}>กระทบยอดย้อนหลัง</Button>
       {opening&&<AdminAuthorOpeningBalance key={accountId} accountId={accountId}/>}
       <Button variant="outline" onClick={()=>{setRefundKind("wallet");setRefundAudit(v=>!v)}}>ตรวจหลักฐานคืนเงิน</Button>
       {refundAudit&&<AdminAuthorRefundAudit key={accountId+":"+refundKind} accountId={accountId} initialKind={refundKind}/>}
       <Button variant="outline" onClick={()=>setAdjustment(v=>!v)}>ปรับยอดตามหลักฐาน</Button>
       {adjustment&&<AdminAuthorAdjustment key={accountId} accountId={accountId}/>}
-      {!fallback?<AdminPayoutCenter accountId={accountId} onSelect={setSelected} onFallback={()=>{setSelected(null);setFallback(true)}}/>:<>
+      {!fallback?<AdminPayoutCenter key={accountId+":"+recordGuide} accountId={accountId} recordOnly={recordGuide} onSelect={setSelected} onFallback={()=>{setSelected(null);setFallback(true)}}/>:<>
         <Button variant="outline" onClick={()=>{setSelected(null);setFallback(false)}}>กลับภาพรวม</Button>
         {q.isError?<p role="alert">โหลดรายการไม่สำเร็จ <Button onClick={()=>void q.refetch()}>ลองใหม่</Button></p>:q.isFetching?<p role="status">กำลังโหลด...</p>:q.data?.rows.length===0?<Card className="p-4">ไม่มีนักเขียนในคิวตรวจสอบยอดจ่าย</Card>:<div className="grid gap-3 sm:grid-cols-2">{q.data?.rows.map(r=><Card className="p-4 min-w-0 space-y-2" key={r.userId}><p className="font-semibold break-words">#{r.userId} {r.penName??r.name??"ไม่มีชื่อ"}</p><p className="break-all">{formatAuthorMoney(r.amountSatang)} · {r.unpaidCount} ใบ</p><Button variant="outline" onClick={()=>setSelected(r.userId)}>ตรวจรายละเอียด</Button></Card>)}</div>}
         <div className="flex gap-2"><Button variant="outline" disabled={!afterId} onClick={()=>{setAfterId(undefined);setSelected(null);}}>หน้าแรก</Button><Button variant="outline" disabled={!q.data?.nextCursor} onClick={()=>{setAfterId(q.data?.nextCursor??undefined);setSelected(null);}}>ถัดไป</Button></div>
       </>}
-      {selected!==null&&<Detail key={accountId+":"+selected} accountId={accountId} userId={selected}/>}
+      </>}
     </>}
   </div>;
 }

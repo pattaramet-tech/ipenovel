@@ -22,8 +22,8 @@ function download(file:{fileName:string;mimeType:string;base64:string}){
  try{link.click()}finally{link.remove();window.setTimeout(()=>URL.revokeObjectURL(url),0)}
 }
 type Snapshot={rows:ApprovalRow[];policyEnabled:boolean;schedule:{isPayoutDay:boolean;businessDate:string;nextPayoutDate:string}};
-function Queue({accountId,d,refresh,onSelect,report}:{accountId:number;d:Snapshot;refresh:()=>void;onSelect:(id:number)=>void;report:(message:string)=>void}){
- const utils=trpc.useUtils(),[status,setStatus]=useState<ApprovalStatus|"all">("reviewed"),[search,setSearch]=useState(""),[sort,setSort]=useState<"amount_desc"|"amount_asc"|"name">("amount_desc"),[page,setPage]=useState(0);
+function Queue({accountId,d,refresh,onSelect,report,initialStatus}:{accountId:number;d:Snapshot;refresh:()=>void;onSelect:(id:number)=>void;report:(message:string)=>void;initialStatus:ApprovalStatus}){
+ const utils=trpc.useUtils(),[status,setStatus]=useState<ApprovalStatus|"all">(initialStatus),[search,setSearch]=useState(""),[sort,setSort]=useState<"amount_desc"|"amount_asc"|"name">("amount_desc"),[page,setPage]=useState(0);
  const [selected,setSelected]=useState<number[]>([]),[ack,setAck]=useState(false),[format,setFormat]=useState<PayoutExportFormat>("xlsx"),[busy,setBusy]=useState(false),[profile,setProfile]=useState<number|null>(null);
  const [exportId,setExportId]=useState(""),[verification,setVerification]=useState("");
  const active=useRef(true),inFlight=useRef(false),generation=useRef(0);
@@ -84,15 +84,26 @@ function Queue({accountId,d,refresh,onSelect,report}:{accountId:number;d:Snapsho
    <label className="text-sm min-w-0">เรียงลำดับ<select aria-label="เรียงลำดับคิวอนุมัติ" className="block w-full rounded border bg-background p-2" value={sort} disabled={busy} onChange={e=>{setSort(e.target.value as typeof sort);change()}}><option value="amount_desc">ยอดมากไปน้อย</option><option value="amount_asc">ยอดน้อยไปมาก</option><option value="name">ชื่อ</option></select></label>
   </div>
   <p className="text-sm">{rows.length} / {d.rows.length} ราย</p>
-  {actionable&&<label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={selectable.length>0&&selectable.every(r=>selected.includes(r.userId))} disabled={busy||!selectable.length} onChange={e=>{setSelected(e.target.checked?selectable.map(r=>r.userId):[]);setAck(false);setProfile(null)}}/>เลือกทั้งหมดในหน้านี้</label>}
-  <div className="grid gap-2 sm:grid-cols-2">{visible.map(r=><Card key={r.userId} className="p-3 min-w-0 space-y-2"><div className="flex flex-wrap justify-between gap-1"><p className="font-semibold break-all">#{r.userId} {r.penName??r.name??"ไม่มีชื่อ"}</p><span className="text-xs">{labels[r.approvalStatus]}</span></div>
-    {actionable&&<label className="flex gap-2 items-start text-sm"><input type="checkbox" checked={selected.includes(r.userId)} disabled={busy||!allowed(r)} onChange={e=>toggle(r.userId,e.target.checked)}/>เลือกนักเขียน #{r.userId}</label>}
-    <p className="font-semibold break-all">{r.amountSatang===null?"ยอดไม่ครบ":formatAuthorMoney(r.amountSatang)} · {r.unpaidCount} ใบ</p>
-    <p className="text-xs break-words">{r.bankName?r.bankName+" •••• "+r.bankLast4+" (revision "+r.bankRevision+")":"ไม่มีบัญชีที่ตรวจสอบได้"}{r.reviewId!==null?" · Review #"+r.reviewId:""}</p>
-    {r.exported&&<div className="text-xs space-y-1"><p>ออกไฟล์แล้ว ห้ามส่งออกซ้ำ ตรวจหลักฐานก่อนยกเลิกหรือบันทึกจ่าย</p>{r.exportInfo&&<><p className="break-all">Export ID: {r.exportInfo.exportId}</p><Button variant="outline" size="sm" disabled={busy} onClick={()=>{setExportId(r.exportInfo!.exportId);setVerification("")}}>เลือกตรวจชุดไฟล์นี้</Button></>}</div>}
-    {r.blockers.map(b=><p key={b} className="text-xs break-words">{resolutionReasonInfo[b as ResolutionReason]?.label??"ข้อมูลหรือเงื่อนไขยังไม่พร้อม"}</p>)}
-    <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" disabled={busy} onClick={()=>onSelect(r.userId)}>ตรวจรายละเอียด</Button><Button variant="outline" size="sm" disabled={busy||r.blockers.includes("ACCOUNT_MERGE_GUARD")} onClick={()=>{setProfile(r.userId);setAck(false)}}>ตรวจข้อมูลบัญชี</Button></div>
-   </Card>)}</div>
+  <div className="overflow-x-auto rounded-lg border" role="region" aria-label="ตารางอนุมัติและส่งออก" tabIndex={0}>
+   <table className="w-full min-w-[850px] text-sm">
+    <thead className="bg-muted/50 text-left"><tr>
+     {actionable&&<th className="p-3"><label className="flex items-center gap-2 whitespace-nowrap"><input aria-label="เลือกทั้งหมดในหน้านี้" type="checkbox" checked={selectable.length>0&&selectable.every(r=>selected.includes(r.userId))} disabled={busy||!selectable.length} onChange={e=>{setSelected(e.target.checked?selectable.map(r=>r.userId):[]);setAck(false);setProfile(null)}}/>ทั้งหมด</label></th>}
+     <th className="p-3">นักเขียน</th><th className="p-3 text-right">ยอดจ่าย</th><th className="p-3">สถานะ</th><th className="p-3">บัญชีรับเงิน</th><th className="p-3">ดำเนินการ</th>
+    </tr></thead>
+    <tbody className="divide-y">{visible.map(r=><tr key={r.userId} className="align-top hover:bg-muted/30">
+      {actionable&&<td className="p-3"><input aria-label={"เลือกนักเขียน "+r.userId} type="checkbox" checked={selected.includes(r.userId)} disabled={busy||!allowed(r)} onChange={e=>toggle(r.userId,e.target.checked)}/></td>}
+      <td className="p-3 font-medium break-words">#{r.userId} {r.penName??r.name??"ไม่มีชื่อ"}</td>
+      <td className="p-3 text-right font-semibold tabular-nums whitespace-nowrap">{r.amountSatang===null?"ยอดไม่ครบ":formatAuthorMoney(r.amountSatang)}<p className="text-xs font-normal text-muted-foreground">{r.unpaidCount} ใบ</p></td>
+      <td className="p-3 text-xs"><span>{labels[r.approvalStatus]}</span>
+        {r.exported&&<p className="mt-1">ออกไฟล์แล้ว ห้ามส่งออกซ้ำ</p>}
+        {r.exportInfo&&<><p className="mt-1 break-all">Export ID: {r.exportInfo.exportId}</p><Button variant="outline" size="sm" disabled={busy} onClick={()=>{setExportId(r.exportInfo!.exportId);setVerification("")}}>เลือกตรวจชุดไฟล์นี้</Button></>}
+        {r.blockers.map(b=><p key={b} className="mt-1 text-destructive">{resolutionReasonInfo[b as ResolutionReason]?.label??"ข้อมูลหรือเงื่อนไขยังไม่พร้อม"}</p>)}
+      </td>
+      <td className="p-3 text-xs break-words">{r.bankName?r.bankName+" •••• "+r.bankLast4:"ไม่มีบัญชีที่ตรวจสอบได้"}{r.reviewId!==null&&<p>รายการ #{r.reviewId}</p>}</td>
+      <td className="p-3"><div className="flex flex-col items-start gap-1"><Button variant="outline" size="sm" disabled={busy} onClick={()=>onSelect(r.userId)}>ตรวจรายละเอียด</Button><Button variant="ghost" size="sm" disabled={busy||r.blockers.includes("ACCOUNT_MERGE_GUARD")} onClick={()=>{setProfile(r.userId);setAck(false)}}>ตรวจบัญชี</Button></div></td>
+     </tr>)}</tbody>
+   </table>
+  </div>
   {!rows.length&&<p>ไม่มีรายการตรงตัวกรอง</p>}
   {profile!==null&&<AdminAuthorProfilePanel key={accountId+":"+profile} accountId={accountId} userId={profile} close={()=>{setProfile(null);reset();refresh()}}/>}
   <div className="flex flex-wrap gap-2 items-center"><Button variant="outline" disabled={busy||current===0} onClick={()=>{reset();setPage(current-1)}}>ก่อนหน้า</Button><span>{current+1} / {last+1}</span><Button variant="outline" disabled={busy||current>=last} onClick={()=>{reset();setPage(current+1)}}>ถัดไป</Button></div>
@@ -105,11 +116,11 @@ function Queue({accountId,d,refresh,onSelect,report}:{accountId:number;d:Snapsho
   </Card>}
  </section>;
 }
-export default function AdminPayoutApproval({accountId,onSelect}:{accountId:number;onSelect:(id:number)=>void}){
+export default function AdminPayoutApproval({accountId,onSelect,initialStatus="reviewed"}:{accountId:number;onSelect:(id:number)=>void;initialStatus?:ApprovalStatus}){
  const q=trpc.authorPayout.approvalQueue.useQuery({expectedAccountId:accountId},{gcTime:0,staleTime:0,retry:false,refetchOnMount:"always",refetchOnWindowFocus:false});
  const [message,setMessage]=useState("");
  const utils=trpc.useUtils();
  const refresh=()=>{void q.refetch();void utils.authorPayout.center.invalidate();void utils.authorPayout.preview.invalidate();void utils.authorPayout.queue.invalidate();void utils.authorPayout.history.invalidate()};
  const d=q.data;
- return <div className="space-y-2">{message&&<p role="status" className="border rounded p-3 break-words">{message}</p>}{q.isError?<Card className="p-3"><p role="alert">โหลดคิวอนุมัติไม่สำเร็จ</p><Button onClick={refresh}>ลองใหม่</Button></Card>:q.isFetching||!d?<p role="status">กำลังตรวจยอดล่าสุด...</p>:d.scopeExceeded?<Card className="p-3"><p role="alert">นักเขียนเกิน {d.limit} ราย ไม่สามารถรับรองคิวทั้งหมดได้</p><Button onClick={refresh}>โหลดคิวล่าสุด</Button></Card>:<Queue key={accountId+":"+JSON.stringify(d)} accountId={accountId} d={d} refresh={refresh} onSelect={onSelect} report={setMessage}/>}</div>;
+ return <div className="space-y-2">{message&&<p role="status" className="border rounded p-3 break-words">{message}</p>}{q.isError?<Card className="p-3"><p role="alert">โหลดคิวอนุมัติไม่สำเร็จ</p><Button onClick={refresh}>ลองใหม่</Button></Card>:q.isFetching||!d?<p role="status">กำลังตรวจยอดล่าสุด...</p>:d.scopeExceeded?<Card className="p-3"><p role="alert">นักเขียนเกิน {d.limit} ราย ไม่สามารถรับรองคิวทั้งหมดได้</p><Button onClick={refresh}>โหลดคิวล่าสุด</Button></Card>:<Queue key={accountId+":"+initialStatus+":"+JSON.stringify(d)} initialStatus={initialStatus} accountId={accountId} d={d} refresh={refresh} onSelect={onSelect} report={setMessage}/>}</div>;
 }
