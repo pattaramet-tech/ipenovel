@@ -472,6 +472,47 @@ describe("content flags without content", () => {
       expect(await handleCatalogEpisodeGet(PRINCIPAL, { novelId: NOVEL, episodeId: EPISODE }, deps)).toEqual({ status: "not_found" });
     }
   });
+
+  it("saleMode is resolved the way the reader resolves it - a list row and a full row alike", async () => {
+    const deps = fakeDeps({
+      listEpisodes: vi.fn(async (input: { page: number; pageSize: number }) => ({
+        episodes: [
+          listRow({ id: 51, episodeNumber: "8 - 10", saleMode: null, hasLegacyFile: 0 }),
+          listRow({ id: 52, episodeNumber: "แพ็กเก่า", saleMode: null, hasLegacyFile: 1 }),
+          listRow({ id: 53, episodeNumber: "9", saleMode: null, hasLegacyFile: 0 }),
+          listRow({ id: 54, episodeNumber: "8 - 10", saleMode: "chapter", hasLegacyFile: 1 }),
+        ],
+        total: 4,
+        page: input.page,
+        pageSize: input.pageSize,
+        totalPages: 1,
+      })),
+    });
+    const outcome = await handleCatalogEpisodeList(PRINCIPAL, { novelId: NOVEL }, deps);
+    if (outcome.status !== "ok") throw new Error("unreachable");
+    // No stored mode: a range number or a legacy file makes a package. A
+    // stored "chapter" stays a chapter, whatever else the row carries.
+    expect((outcome.value.episodes as Array<{ episodeId: number; saleMode: string }>).map(episode => [episode.episodeId, episode.saleMode])).toEqual([
+      [51, "package"],
+      [52, "package"],
+      [53, "chapter"],
+      [54, "chapter"],
+    ]);
+
+    const full = [
+      [episodeRow({ id: 61, episodeNumber: "8 - 10", saleMode: null, fileUrl: null }), "package"],
+      [episodeRow({ id: 62, episodeNumber: "แพ็กเก่า", saleMode: null }), "package"],
+      [episodeRow({ id: 63, episodeNumber: "9", saleMode: null, fileUrl: null }), "chapter"],
+      [episodeRow({ id: 64, episodeNumber: "8 - 10", saleMode: "chapter" }), "chapter"],
+    ] as Array<[Record<string, unknown>, string]>;
+    for (const entry of full) {
+      const single = fakeDeps({ getEpisode: vi.fn(async () => entry[0]) });
+      expect(await handleCatalogEpisodeGet(PRINCIPAL, { novelId: NOVEL, episodeId: Number(entry[0].id) }, single)).toMatchObject({
+        status: "ok",
+        value: { saleMode: entry[1] },
+      });
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -708,6 +749,69 @@ describe("catalog.episode.scan", () => {
     });
     // Nothing to map: the mappings are not even read.
     expect(deps.listPackageMappings).not.toHaveBeenCalled();
+  });
+
+  it("asks per package whether THAT package opens the chapter: one mapped to another package is reported for the package whose range holds it", async () => {
+    // Package "1 - 5" = 1, package "6 - 10" = 2, chapter "3" = 3, chapter "8" = 4.
+    const deps = fakeDeps({
+      listNumberingRows: vi.fn(async () => [
+        numberingRow(1, "1 - 5", { saleMode: "package" }),
+        numberingRow(2, "6 - 10", { saleMode: "package" }),
+        numberingRow(3, "3"),
+        numberingRow(4, "8"),
+      ]),
+      // Chapter 3 is mapped to "6 - 10" only (ids arrive as the driver returns them).
+      listPackageMappings: vi.fn(async () => [{ chapterEpisodeId: 3, packageEpisodeId: "2" }, { chapterEpisodeId: 4, packageEpisodeId: 2 }]),
+    });
+    const outcome = await handleCatalogEpisodeScan(PRINCIPAL, { novelId: NOVEL }, deps);
+    expect(outcome).toMatchObject({
+      status: "ok",
+      value: {
+        findingCounts: { chapter_in_package_unmapped: 1, missing_range: 0, package_overlap: 0 },
+        counts: { mappedChapters: 2 },
+        findings: [
+          {
+            kind: "chapter_in_package_unmapped",
+            severity: "warning",
+            episodeIds: [1, 3],
+            episodeNumbers: ["1 - 5", "3"],
+            range: { start: 1, end: 5 },
+            message: '1 chapter lies inside package "1 - 5" (1 - 5) but the package does not open it: 3 (mapped to package "6 - 10").',
+          },
+        ],
+        coverage: { status: "complete", nextCursor: null },
+      },
+    });
+  });
+
+  it("a legacy package - no stored mode, but a range number or a legacy file - is a package to the scan: its mappings are read", async () => {
+    const rows = [numberingRow(1, "1 - 3", { saleMode: null }), numberingRow(2, "1"), numberingRow(3, "2"), numberingRow(4, "3")];
+    const deps = fakeDeps({
+      listNumberingRows: vi.fn(async () => rows),
+      listPackageMappings: vi.fn(async () => [{ chapterEpisodeId: 2, packageEpisodeId: 1 }, { chapterEpisodeId: 3, packageEpisodeId: 1 }]),
+    });
+    const outcome = await handleCatalogEpisodeScan(PRINCIPAL, { novelId: NOVEL }, deps);
+    expect(readCalls(deps, "listPackageMappings")[0]).toEqual([NOVEL, 20_001]);
+    // Chapters 1 and 2 are opened by the legacy package, chapter 3 is not.
+    expect(outcome).toMatchObject({
+      status: "ok",
+      value: { findingCounts: { chapter_in_package_unmapped: 1 }, counts: { mappedChapters: 2 }, coverage: { status: "complete" } },
+    });
+
+    // Known by a legacy file alone as well.
+    const byFile = fakeDeps({
+      listNumberingRows: vi.fn(async () => [numberingRow(1, "1 - 3", { saleMode: null, hasLegacyFile: true }), numberingRow(2, "1"), numberingRow(3, "2"), numberingRow(4, "3")]),
+      listPackageMappings: vi.fn(async () => [{ chapterEpisodeId: 2, packageEpisodeId: 1 }, { chapterEpisodeId: 3, packageEpisodeId: 1 }, { chapterEpisodeId: 4, packageEpisodeId: 1 }]),
+    });
+    expect(await handleCatalogEpisodeScan(PRINCIPAL, { novelId: NOVEL }, byFile)).toMatchObject({
+      status: "ok",
+      value: { findingCounts: { chapter_in_package_unmapped: 0 }, counts: { mappedChapters: 3 } },
+    });
+
+    // Without a package - stored or legacy - the mappings are not read at all.
+    const chaptersOnly = fakeDeps({ listNumberingRows: vi.fn(async () => rows.slice(1)) });
+    await handleCatalogEpisodeScan(PRINCIPAL, { novelId: NOVEL }, chaptersOnly);
+    expect(chaptersOnly.listPackageMappings).not.toHaveBeenCalled();
   });
 
   it("reports the findings of one answer with their counts, and pages the rest by cursor", async () => {

@@ -23,7 +23,12 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 //   6. the numbering scan against real rows, with the intended package
 //      mapping left alone,
 //   7. read-only - nothing in the entitlement or financial tables, and no
-//      episode row, changes while the catalog tools are only read.
+//      episode row, changes while the catalog tools are only read,
+//   8. changes between calls - a stale cursor, a role change, a scan that
+//      pages and refuses a cursor after a change,
+//   9. (R1) the package mapping is read per pair, the sale mode is one rule
+//      for the list, the detail and the scan, and a cut-short inventory is
+//      never reported as complete.
 //
 // Every call goes through the real OAuth flow (authorize -> consent -> token)
 // and the real HTTP transport. Only synthetic rows are used; the describes
@@ -1149,11 +1154,27 @@ describe("002B changes between calls", () => {
     await insertEpisode({ novelId, episodeNumber: "21", content: `บทที่ 21 ${TEXT_SENTINEL}` });
 
     const result = await ok(f.grantAdmin, "catalog.episode.scan", { novelId });
-    expect(result.findingCounts).toMatchObject({ duplicate_number: 1, package_overlap: 1, chapter_in_package_unmapped: 1 });
+    expect(result.findingCounts).toMatchObject({ duplicate_number: 1, package_overlap: 1, chapter_in_package_unmapped: 2 });
     const overlaps = (result.findings as Array<Record<string, unknown>>).filter(finding => finding.kind === "package_overlap");
     expect(overlaps).toMatchObject([{ severity: "error", episodeNumbers: ["8 - 10", "9 - 12"], range: { start: 9, end: 10 } }]);
+    // Chapters 9 and 10 lie inside "9 - 12" too, but are opened by "8 - 10"
+    // only: "9 - 12" does not open them. Chapters 20 and 21 are opened by nobody.
     const unmapped = (result.findings as Array<Record<string, unknown>>).filter(finding => finding.kind === "chapter_in_package_unmapped");
-    expect(unmapped).toMatchObject([{ severity: "warning", episodeNumbers: ["20 - 22", "20", "21"], range: { start: 20, end: 22 } }]);
+    expect(unmapped).toMatchObject([
+      {
+        severity: "warning",
+        episodeNumbers: ["9 - 12", "9", "10"],
+        range: { start: 9, end: 12 },
+        message: '2 chapters lie inside package "9 - 12" (9 - 12) but the package does not open them: 9 (mapped to package "8 - 10"), 10 (mapped to package "8 - 10").',
+      },
+      {
+        severity: "warning",
+        episodeNumbers: ["20 - 22", "20", "21"],
+        range: { start: 20, end: 22 },
+        message:
+          '2 chapters lie inside package "20 - 22" (20 - 22) but the package does not open them: 20 (not mapped to a package), 21 (not mapped to a package).',
+      },
+    ]);
     // 5 - 6 and 13 - 19 are the missing ranges now.
     const missing = (result.findings as Array<{ kind: string; range: { start: number; end: number } }>)
       .filter(finding => finding.kind === "missing_range")
@@ -1182,8 +1203,8 @@ describe("002B changes between calls", () => {
     const second = await ok(f.grantAdmin, "catalog.episode.scan", { novelId, cursor });
     expect(second).toMatchObject({ findingsFrom: 100, findingsTruncated: false, coverage: { status: "complete", nextCursor: null } });
     const all = (first.findings as unknown[]).concat(second.findings as unknown[]);
-    // 121 duplicates + 1 overlap + 3 missing ranges (5 - 6, 13 - 19, 23 - 2999) + 1 unmapped + 1 package without a range.
-    expect(all.length).toBe(121 + 6);
+    // 121 duplicates + 1 overlap + 3 missing ranges (5 - 6, 13 - 19, 23 - 2999) + 2 packages that do not open their chapters + 1 package without a range.
+    expect(all.length).toBe(121 + 7);
     // No finding twice: every duplicated number is named once.
     const duplicateNumbers = (all as Array<Record<string, unknown>>)
       .filter(finding => finding.kind === "duplicate_number")
@@ -1204,4 +1225,214 @@ describe("002B changes between calls", () => {
     const forged = await callTool(f.grantAdmin, "catalog.episode.scan", { novelId: f.novelB, cursor });
     expect(forged.errorCode).toBe("INVALID_PARAMS");
   });
+});
+
+// ---------------------------------------------------------------------------
+// 9. (R1) the package mapping is read per pair, the sale mode is one rule, and
+//    a cut-short inventory is never "complete" (these write: only after the
+//    read-only proof)
+// ---------------------------------------------------------------------------
+
+describe("002B-R1 package mapping per pair, one sale-mode rule, cut-short inventory", () => {
+  /** A fresh published novel of author A; removed with the other fixtures. */
+  async function freshNovel(): Promise<number> {
+    const index = fixtureNovelIds.length;
+    const novelId = insertId(
+      await getTestDb().insert(novels).values({
+        title: `นิยาย R1 ${index} ${tag}`,
+        slug: `c002b-r1-${index}-${tag}`,
+        author: `ผู้แต่ง R1 ${index}`,
+        authorUserId: f.authorA.id,
+        description: `เรื่องย่อ R1 ${index} ${tag}`,
+        publicationStatus: "published",
+        storyStatus: "ongoing",
+      })
+    );
+    fixtureNovelIds.push(novelId);
+    return novelId;
+  }
+
+  const mappingOf = (novelId: number) => (packageEpisodeId: number, chapterEpisodeId: number) => ({
+    novelId,
+    packageEpisodeId,
+    chapterEpisodeId,
+    derivation: "episode_number_range",
+  });
+
+  it("a chapter has to be mapped to the package itself: overlapping packages, and a mapping to another package", async () => {
+    const db = getTestDb();
+    const novelId = await freshNovel();
+    const chapterIds: number[] = [];
+    for (let number = 1; number <= 12; number += 1) {
+      chapterIds.push(await insertEpisode({ novelId, episodeNumber: String(number), content: `บทที่ ${number} ${TEXT_SENTINEL}` }));
+    }
+    const narrow = await insertEpisode({ novelId, episodeNumber: "8 - 10", saleMode: "package", isFree: false, price: "99.00" });
+    const overlap = await insertEpisode({ novelId, episodeNumber: "9 - 12", saleMode: "package", isFree: false, price: "89.00" });
+    const wide = await insertEpisode({ novelId, episodeNumber: "1 - 5", saleMode: "package", isFree: false, price: "79.00" });
+    const mapping = mappingOf(novelId);
+    await db.insert(packageChapterMappings).values([
+      // 8, 9 and 10 are opened by "8 - 10"; 11 and 12 by "9 - 12".
+      mapping(narrow, chapterIds[7]),
+      mapping(narrow, chapterIds[8]),
+      mapping(narrow, chapterIds[9]),
+      mapping(overlap, chapterIds[10]),
+      mapping(overlap, chapterIds[11]),
+      // Chapter 4 is mapped to "8 - 10" - a package whose range does not even hold it.
+      mapping(narrow, chapterIds[3]),
+    ]);
+
+    const scan = await ok(f.grantAdmin, "catalog.episode.scan", { novelId });
+    expect(scan.findingCounts).toEqual({
+      duplicate_number: 0,
+      package_overlap: 1,
+      missing_range: 0,
+      chapter_in_package_unmapped: 2,
+      package_without_range: 0,
+      non_numeric_number: 0,
+    });
+    expect(scan.counts).toEqual({ episodes: 15, published: 15, drafts: 0, packages: 3, chapters: 12, mappedChapters: 6 });
+    // "9 - 12" shares 9 and 10 with "8 - 10" but opens neither; "1 - 5" opens
+    // nothing, and chapter 4 is mapped to another package only.
+    expect((scan.findings as Array<Record<string, unknown>>).filter(finding => finding.kind === "chapter_in_package_unmapped")).toMatchObject([
+      {
+        severity: "warning",
+        episodeNumbers: ["1 - 5", "1", "2", "3", "4", "5"],
+        range: { start: 1, end: 5 },
+        message:
+          '5 chapters lie inside package "1 - 5" (1 - 5) but the package does not open them: 1 (not mapped to a package), 2 (not mapped to a package), ' +
+          '3 (not mapped to a package), 4 (mapped to package "8 - 10"), 5 (not mapped to a package).',
+      },
+      {
+        severity: "warning",
+        episodeNumbers: ["9 - 12", "9", "10"],
+        range: { start: 9, end: 12 },
+        message:
+          '2 chapters lie inside package "9 - 12" (9 - 12) but the package does not open them: 9 (mapped to package "8 - 10"), 10 (mapped to package "8 - 10").',
+      },
+    ]);
+    // The same through the author's own token.
+    expect((await ok(f.grantAuthorA, "catalog.episode.scan", { novelId })).findingCounts).toMatchObject({ chapter_in_package_unmapped: 2 });
+
+    // The missing pairs are mapped: no package is missing a chapter any more
+    // (the overlap itself stays an error).
+    await db.insert(packageChapterMappings).values([
+      mapping(overlap, chapterIds[8]),
+      mapping(overlap, chapterIds[9]),
+      mapping(wide, chapterIds[0]),
+      mapping(wide, chapterIds[1]),
+      mapping(wide, chapterIds[2]),
+      mapping(wide, chapterIds[3]),
+      mapping(wide, chapterIds[4]),
+    ]);
+    const completed = await ok(f.grantAdmin, "catalog.episode.scan", { novelId });
+    expect(completed.findingCounts).toMatchObject({ chapter_in_package_unmapped: 0, package_overlap: 1 });
+    expect(completed.counts).toMatchObject({ mappedChapters: 10 });
+    expect(completed.coverage).toMatchObject({ status: "complete", nextCursor: null });
+  }, 60_000);
+
+  it("catalog.episode.list, catalog.episode.get and the scan agree on every stored row's sale mode, and a mapping row needs a real chapter and a real package", async () => {
+    const db = getTestDb();
+    const novelId = await freshNovel();
+    // A chapter that carries a legacy file is still a chapter when it is stored
+    // as one; a stored package is a package with or without a parsable range.
+    const withFile = await insertEpisode({ novelId, episodeNumber: "6", content: `บทที่ 6 ${TEXT_SENTINEL}`, fileUrl: FILE_SENTINEL });
+    const plainChapter = await insertEpisode({ novelId, episodeNumber: "7", content: `บทที่ 7 ${TEXT_SENTINEL}` });
+    const ranged = await insertEpisode({ novelId, episodeNumber: "1 - 3", saleMode: "package", isFree: false, price: "50.00" });
+    const filed = await insertEpisode({
+      novelId,
+      episodeNumber: "แพ็กไฟล์",
+      saleMode: "package",
+      isFree: false,
+      price: "20.00",
+      fileUrl: FILE_SENTINEL,
+    });
+    // Mapping rows without a lineage the reader could use: a chapter mapped to
+    // a chapter, and a chapter mapped to itself. Neither opens anything.
+    await db.insert(packageChapterMappings).values([
+      { novelId, packageEpisodeId: plainChapter, chapterEpisodeId: withFile, derivation: "content_heading_split" },
+      { novelId, packageEpisodeId: plainChapter, chapterEpisodeId: plainChapter, derivation: "content_heading_split" },
+    ]);
+
+    const list = await ok(f.grantAdmin, "catalog.episode.list", { novelId });
+    const labels = (list.episodes as Array<{ episodeId: number; saleMode: string }>)
+      .map(episode => [episode.episodeId, episode.saleMode] as [number, string])
+      .sort((left, right) => left[0] - right[0]);
+    expect(labels).toEqual([
+      [withFile, "chapter"],
+      [plainChapter, "chapter"],
+      [ranged, "package"],
+      [filed, "package"],
+    ]);
+    const detail = await ok(f.grantAdmin, "catalog.episode.get", { novelId, episodeId: withFile });
+    expect(detail).toMatchObject({ saleMode: "chapter", content: { hasContent: true, hasLegacyFile: true } });
+    expect(JSON.stringify(detail)).not.toContain("X-Amz");
+
+    // The scan sorts the same four rows the same way: two chapters, two packages.
+    const scan = await ok(f.grantAdmin, "catalog.episode.scan", { novelId });
+    expect(scan.counts).toMatchObject({ episodes: 4, packages: 2, chapters: 2, mappedChapters: 0 });
+    expect(scan.findingCounts).toMatchObject({ chapter_in_package_unmapped: 0, package_without_range: 1 });
+    expect(scan.coverage).toMatchObject({ status: "complete" });
+  }, 60_000);
+
+  it("a cut-short inventory is never reported as complete: more mappings, or more episodes, than one scan reads", async () => {
+    const db = getTestDb();
+
+    // More mapping rows than one scan reads: the pairs that look missing may
+    // be among the rows that were not read, so none is reported.
+    const mappedNovel = await freshNovel();
+    const pkg = await insertEpisode({ novelId: mappedNovel, episodeNumber: "1 - 3", saleMode: "package", isFree: false, price: "30.00" });
+    await insertEpisode({ novelId: mappedNovel, episodeNumber: "1", content: `บทที่ 1 ${TEXT_SENTINEL}` });
+    await insertEpisode({ novelId: mappedNovel, episodeNumber: "2", content: `บทที่ 2 ${TEXT_SENTINEL}` });
+    try {
+      const filler: Array<{ novelId: number; packageEpisodeId: number; chapterEpisodeId: number; derivation: string }> = [];
+      for (let index = 0; index < 20_001; index += 1) {
+        filler.push({ novelId: mappedNovel, packageEpisodeId: pkg, chapterEpisodeId: 100_000_000 + index, derivation: "episode_number_range" });
+      }
+      for (let start = 0; start < filler.length; start += 1_000) {
+        await db.insert(packageChapterMappings).values(filler.slice(start, start + 1_000));
+      }
+      const limited = await ok(f.grantAdmin, "catalog.episode.scan", { novelId: mappedNovel });
+      expect(limited.findingCounts).toMatchObject({ chapter_in_package_unmapped: 0 });
+      expect(limited.coverage).toMatchObject({
+        status: "incomplete",
+        nextCursor: null,
+        checks: expect.arrayContaining([
+          { name: "package_mapping", status: "partial", reason: expect.stringContaining("more package mappings than one scan reads (20000)") },
+        ]),
+      });
+    } finally {
+      await db.delete(packageChapterMappings).where(eq(packageChapterMappings.novelId, mappedNovel));
+    }
+
+    // More episodes than one scan reads: nothing is complete.
+    const bigNovel = await freshNovel();
+    try {
+      for (let start = 0; start < 10_001; start += 1_000) {
+        const rows = Array.from({ length: Math.min(1_000, 10_001 - start) }, (_, index) => ({
+          novelId: bigNovel,
+          episodeNumber: String(start + index + 1),
+          title: `บทที่ ${start + index + 1} ${tag}`,
+          saleMode: "chapter" as const,
+          isPublished: true,
+          isFree: true,
+          price: "0.00",
+          content: null,
+        }));
+        await db.insert(episodes).values(rows);
+      }
+      const limited = await ok(f.grantAdmin, "catalog.episode.scan", { novelId: bigNovel });
+      expect(limited.coverage).toMatchObject({ status: "incomplete", scannedEpisodes: 10_000, nextCursor: null });
+      const checks = (limited.coverage as { checks: Array<{ name: string; status: string; reason: string }> }).checks;
+      expect(checks.map(check => [check.name, check.status])).toEqual([
+        ["episode_numbers", "partial"],
+        ["package_ranges", "partial"],
+        ["published_coverage", "partial"],
+        ["package_mapping", "partial"],
+      ]);
+      for (const check of checks) expect(check.reason).toContain("more episodes than one scan reads (10000)");
+      expect(limited.findings).toEqual([]);
+    } finally {
+      await db.delete(episodes).where(eq(episodes.novelId, bigNovel));
+    }
+  }, 180_000);
 });

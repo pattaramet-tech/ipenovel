@@ -19,6 +19,7 @@ import {
   catalogAnswerBytes,
   catalogNumberKey,
   catalogPrincipalTag,
+  catalogSaleMode,
   cutCatalogFindings,
   cutEpisodeText,
   decodeCatalogScanCursor,
@@ -27,6 +28,8 @@ import {
   encodeEpisodeReadCursor,
   isCharacterBoundary,
   orderCatalogFindings,
+  type CatalogChapterMapping,
+  type CatalogEpisodeAnalysis,
   type CatalogNumberingLimits,
   type CatalogNumberingRow,
 } from "./catalog";
@@ -63,14 +66,25 @@ function withIds(input: CatalogNumberingRow[]): CatalogNumberingRow[] {
 
 /** No size limit stopped anything unless a test says so. */
 const NO_LIMIT: CatalogNumberingLimits = { maxOverlapPairs: 10_000, episodesTruncated: false, mappingsTruncated: false };
-const NONE: ReadonlySet<number> = new Set<number>();
 
-function scan(input: CatalogNumberingRow[], mappedChapterIds: ReadonlySet<number> = NONE, limits: Partial<CatalogNumberingLimits> = {}) {
-  return analyzeCatalogEpisodes({ rows: withIds(input), mappedChapterIds, limits: { ...NO_LIMIT, ...limits } });
+/** The mappings of a fixture: real pairs, or - for a fixture with ONE package - the ids of the chapters mapped to it. */
+type Mappings = readonly CatalogChapterMapping[] | ReadonlySet<number>;
+const NONE: Mappings = [];
+
+const isChapterSet = (mappings: Mappings): mappings is ReadonlySet<number> => mappings instanceof Set;
+
+function pairsOf(input: CatalogNumberingRow[], mappings: Mappings): readonly CatalogChapterMapping[] {
+  if (!isChapterSet(mappings)) return mappings;
+  const pkg = withIds(input).find(row => catalogSaleMode(row) === "package");
+  return Array.from(mappings).map(chapterEpisodeId => ({ chapterEpisodeId, packageEpisodeId: pkg ? pkg.id : 0 }));
 }
 
-function kindsOf(input: CatalogNumberingRow[], mappedChapterIds: ReadonlySet<number> = NONE) {
-  return scan(input, mappedChapterIds).findings.map(finding => finding.kind);
+function scan(input: CatalogNumberingRow[], mappings: Mappings = NONE, limits: Partial<CatalogNumberingLimits> = {}) {
+  return analyzeCatalogEpisodes({ rows: withIds(input), mappings: pairsOf(input, mappings), limits: { ...NO_LIMIT, ...limits } });
+}
+
+function kindsOf(input: CatalogNumberingRow[], mappings: Mappings = NONE) {
+  return scan(input, mappings).findings.map(finding => finding.kind);
 }
 
 // ---------------------------------------------------------------------------
@@ -508,13 +522,13 @@ describe("analyzeCatalogEpisodes", () => {
     const legacy = withIds([
       { id: 0, episodeNumber: "1 - 5", saleMode: null, isPublished: true, hasLegacyFile: false },
     ]);
-    const result = analyzeCatalogEpisodes({ rows: legacy, mappedChapterIds: NONE, limits: NO_LIMIT });
+    const result = analyzeCatalogEpisodes({ rows: legacy, mappings: [], limits: NO_LIMIT });
     expect(result.findings).toEqual([]);
     expect(result.counts.packages).toBe(1);
     // saleMode null + a legacy file: a package too.
     const file = analyzeCatalogEpisodes({
       rows: [{ id: 1, episodeNumber: "แพ็กเก่า", saleMode: null, isPublished: true, hasLegacyFile: true }],
-      mappedChapterIds: NONE,
+      mappings: [],
       limits: NO_LIMIT,
     });
     expect(file.counts.packages).toBe(1);
@@ -525,23 +539,21 @@ describe("analyzeCatalogEpisodes", () => {
 describe("analyzeCatalogEpisodes - package mapping", () => {
   it("a package mapped to the chapters in its range is the intended mapping: no finding, the chapters are counted", () => {
     const rows = withIds([pack("1 - 3"), chapter("1"), chapter("2"), chapter("3")]);
-    const mapped = new Set([2, 3, 4]);
-    const result = analyzeCatalogEpisodes({ rows, mappedChapterIds: mapped, limits: NO_LIMIT });
+    const result = analyzeCatalogEpisodes({ rows, mappings: pairsOf([pack("1 - 3"), chapter("1"), chapter("2"), chapter("3")], new Set([2, 3, 4])), limits: NO_LIMIT });
     // Not duplicates, not an overlap, not a gap: nothing.
     expect(result.findings).toEqual([]);
     expect(result.counts.mappedChapters).toBe(3);
   });
 
   it("a mapped draft package with its split chapters is clean too - the mapping is what makes it intentional", () => {
-    const rows = withIds([pack("1 - 3", false), chapter("1", false), chapter("2", false), chapter("3", false)]);
-    const result = analyzeCatalogEpisodes({ rows, mappedChapterIds: new Set([2, 3, 4]), limits: NO_LIMIT });
+    const result = scan([pack("1 - 3", false), chapter("1", false), chapter("2", false), chapter("3", false)], new Set([2, 3, 4]));
     expect(result.findings).toEqual([]);
   });
 
   it("a chapter inside a package range that is NOT mapped is reported, once per package, with every chapter it names", () => {
     // Ids: package 1, then chapters 1..5 as ids 2..6. Chapters "1", "2" and "4" are mapped.
     const rows = withIds([pack("1 - 5"), chapter("1"), chapter("2"), chapter("3"), chapter("4"), chapter("5")]);
-    const result = analyzeCatalogEpisodes({ rows, mappedChapterIds: new Set([2, 3, 5]), limits: NO_LIMIT });
+    const result = analyzeCatalogEpisodes({ rows, mappings: pairsOf([pack("1 - 5")], new Set([2, 3, 5])), limits: NO_LIMIT });
     expect(result.findings).toHaveLength(1);
     expect(result.findings[0]).toMatchObject({
       kind: "chapter_in_package_unmapped",
@@ -551,9 +563,153 @@ describe("analyzeCatalogEpisodes - package mapping", () => {
       range: { start: 1, end: 5 },
     });
     expect(result.findings[0]?.message).toBe(
-      "2 chapters lie inside package \"1 - 5\" (1 - 5) but are not mapped to a package, so the package does not open them: 3, 5."
+      '2 chapters lie inside package "1 - 5" (1 - 5) but the package does not open them: 3 (not mapped to a package), 5 (not mapped to a package).'
     );
     expect(result.counts.mappedChapters).toBe(3);
+  });
+
+  it("asks per package: a chapter mapped to ANOTHER package is still closed to a package whose range holds it", () => {
+    // Ids: package "1 - 5" = 1, package "6 - 10" = 2, chapters "3" = 3 and "8" = 4.
+    const rows = withIds([pack("1 - 5"), pack("6 - 10"), chapter("3"), chapter("8")]);
+    // Chapter "3" lies inside "1 - 5" but is mapped to "6 - 10" only: the
+    // reader opens it through "6 - 10", never through "1 - 5".
+    const result = analyzeCatalogEpisodes({
+      rows,
+      mappings: [{ chapterEpisodeId: 3, packageEpisodeId: 2 }, { chapterEpisodeId: 4, packageEpisodeId: 2 }],
+      limits: NO_LIMIT,
+    });
+    expect(result.findings).toHaveLength(1);
+    expect(result.findings[0]).toMatchObject({
+      kind: "chapter_in_package_unmapped",
+      severity: "warning",
+      episodeIds: [1, 3],
+      episodeNumbers: ["1 - 5", "3"],
+      range: { start: 1, end: 5 },
+    });
+    expect(result.findings[0]?.message).toBe(
+      '1 chapter lies inside package "1 - 5" (1 - 5) but the package does not open it: 3 (mapped to package "6 - 10").'
+    );
+    // Both chapters are opened by some package.
+    expect(result.counts.mappedChapters).toBe(2);
+
+    // Mapped to several other packages: they are all named.
+    const several = analyzeCatalogEpisodes({
+      rows: withIds([pack("1 - 5"), pack("6 - 10"), pack("11 - 15"), chapter("3")]),
+      mappings: [{ chapterEpisodeId: 4, packageEpisodeId: 2 }, { chapterEpisodeId: 4, packageEpisodeId: 3 }],
+      limits: NO_LIMIT,
+    });
+    expect(several.findings[0]?.message).toBe(
+      '1 chapter lies inside package "1 - 5" (1 - 5) but the package does not open it: 3 (mapped to packages "6 - 10", "11 - 15").'
+    );
+  });
+
+  it("overlapping packages: a chapter inside both ranges has to be mapped to both, or the other package is reported", () => {
+    // Ids: "8 - 10" = 1, "9 - 12" = 2, chapters "8".."12" = 3..7.
+    const rows = withIds([pack("8 - 10"), pack("9 - 12"), chapter("8"), chapter("9"), chapter("10"), chapter("11"), chapter("12")]);
+    const toFirst = [3, 4, 5].map(id => ({ chapterEpisodeId: id, packageEpisodeId: 1 }));
+    const toSecond = [6, 7].map(id => ({ chapterEpisodeId: id, packageEpisodeId: 2 }));
+
+    // Chapters 9 and 10 are inside both ranges but opened by "8 - 10" only.
+    // (The chapters before 8 are missing too - not what this test is about.)
+    const mappingFindings = (result: CatalogEpisodeAnalysis) =>
+      result.findings.filter(finding => finding.kind !== "missing_range").map(finding => [finding.kind, finding.message]);
+    const split = analyzeCatalogEpisodes({ rows, mappings: toFirst.concat(toSecond), limits: NO_LIMIT });
+    expect(mappingFindings(split)).toEqual([
+      ["package_overlap", 'Package "8 - 10" overlaps package "9 - 12" on chapters 9 - 10.'],
+      [
+        "chapter_in_package_unmapped",
+        '2 chapters lie inside package "9 - 12" (9 - 12) but the package does not open them: 9 (mapped to package "8 - 10"), 10 (mapped to package "8 - 10").',
+      ],
+    ]);
+    expect(split.counts.mappedChapters).toBe(5);
+
+    // Both packages open the shared chapters: the overlap is still an error,
+    // but no package is missing a chapter.
+    const shared = [{ chapterEpisodeId: 4, packageEpisodeId: 2 }, { chapterEpisodeId: 5, packageEpisodeId: 2 }];
+    const both = analyzeCatalogEpisodes({ rows, mappings: toFirst.concat(toSecond, shared), limits: NO_LIMIT });
+    expect(mappingFindings(both)).toEqual([["package_overlap", 'Package "8 - 10" overlaps package "9 - 12" on chapters 9 - 10.']]);
+    expect(both.counts.mappedChapters).toBe(5);
+  });
+
+  it("honors a mapping row only with a lineage the reader could use: a chapter of this novel, a package of this novel, never itself", () => {
+    // Ids: package "1 - 3" = 1, package without a range = 2, chapters "1".."3" = 3..5.
+    const rows = withIds([pack("1 - 3"), pack("แพ็กพิเศษ"), chapter("1"), chapter("2"), chapter("3")]);
+    const result = analyzeCatalogEpisodes({
+      rows,
+      mappings: [
+        // The reader skips a row that maps an episode to itself.
+        { chapterEpisodeId: 3, packageEpisodeId: 3 },
+        // The package end is a chapter of this novel, an unknown id, a package.
+        { chapterEpisodeId: 4, packageEpisodeId: 5 },
+        { chapterEpisodeId: 5, packageEpisodeId: 999 },
+        { chapterEpisodeId: 2, packageEpisodeId: 1 },
+        // The chapter end is not a chapter of this novel.
+        { chapterEpisodeId: 999, packageEpisodeId: 1 },
+      ],
+      limits: NO_LIMIT,
+    });
+    const mapping = result.findings.filter(finding => finding.kind === "chapter_in_package_unmapped");
+    expect(mapping.map(finding => finding.message)).toEqual([
+      '3 chapters lie inside package "1 - 3" (1 - 3) but the package does not open them: 1 (not mapped to a package), 2 (not mapped to a package), 3 (not mapped to a package).'
+    ]);
+    expect(result.counts.mappedChapters).toBe(0);
+  });
+
+  it("catalogSaleMode is the reader's resolveSaleMode over a row that knows only whether a legacy file exists", () => {
+    // The stored mode wins, whatever else the row carries.
+    expect(catalogSaleMode({ saleMode: "chapter", hasLegacyFile: true, episodeNumber: "8 - 10" })).toBe("chapter");
+    expect(catalogSaleMode({ saleMode: "package", hasLegacyFile: false, episodeNumber: "8" })).toBe("package");
+    // No stored mode: a legacy file makes a package (as true, 1 or "1").
+    expect(catalogSaleMode({ saleMode: null, hasLegacyFile: true, episodeNumber: "แพ็กเก่า" })).toBe("package");
+    expect(catalogSaleMode({ saleMode: null, hasLegacyFile: 1, episodeNumber: "แพ็กเก่า" })).toBe("package");
+    expect(catalogSaleMode({ saleMode: null, hasLegacyFile: "1", episodeNumber: "แพ็กเก่า" })).toBe("package");
+    // ... then a range-style number.
+    expect(catalogSaleMode({ saleMode: null, hasLegacyFile: false, episodeNumber: " 8 - 10 " })).toBe("package");
+    // Otherwise a chapter.
+    expect(catalogSaleMode({ saleMode: null, hasLegacyFile: false, episodeNumber: "แพ็กเก่า" })).toBe("chapter");
+    expect(catalogSaleMode({ saleMode: null, hasLegacyFile: 0, episodeNumber: "8" })).toBe("chapter");
+  });
+
+  it("a legacy package - no stored mode, but a legacy file or a range number - takes part in the mapping analysis as a package", () => {
+    // Ids: "1 - 3" = 1 (known by its number), "4 - 6" = 2 (known by its file), chapters "1".."6" = 3..8.
+    const legacy = (id: number, episodeNumber: string, hasLegacyFile: boolean): CatalogNumberingRow => ({
+      id,
+      episodeNumber,
+      saleMode: null,
+      isPublished: true,
+      hasLegacyFile,
+    });
+    const rows = [
+      legacy(1, "1 - 3", false),
+      legacy(2, "4 - 6", true),
+      chapter("1", true, 3),
+      chapter("2", true, 4),
+      chapter("3", true, 5),
+      chapter("4", true, 6),
+      chapter("5", true, 7),
+      chapter("6", true, 8),
+    ];
+    const result = analyzeCatalogEpisodes({
+      rows,
+      mappings: [{ chapterEpisodeId: 3, packageEpisodeId: 1 }, { chapterEpisodeId: 4, packageEpisodeId: 1 }, { chapterEpisodeId: 5, packageEpisodeId: 1 }],
+      limits: NO_LIMIT,
+    });
+    expect(result.counts).toMatchObject({ packages: 2, chapters: 6, mappedChapters: 3 });
+    // The first legacy package opens its chapters; the second opens none of its range.
+    expect(result.findings.map(finding => finding.kind)).toEqual(["chapter_in_package_unmapped"]);
+    expect(result.findings[0]?.message).toContain('inside package "4 - 6" (4 - 6)');
+  });
+
+  it("a cut-short inventory: with the mappings whole a missing pair is still a fact; with them cut short nothing about pairs is said", () => {
+    const rows = withIds([pack("1 - 5"), pack("6 - 10"), chapter("3"), chapter("8")]);
+    const mappings = [{ chapterEpisodeId: 3, packageEpisodeId: 2 }, { chapterEpisodeId: 4, packageEpisodeId: 2 }];
+    const episodesCut = analyzeCatalogEpisodes({ rows, mappings, limits: { ...NO_LIMIT, episodesTruncated: true } });
+    expect(episodesCut.findings.map(finding => finding.kind)).toEqual(["chapter_in_package_unmapped"]);
+    // The pair that is missing may be among the mapping rows that were not
+    // read - even for a chapter that is mapped to another package.
+    const mappingsCut = analyzeCatalogEpisodes({ rows, mappings, limits: { ...NO_LIMIT, mappingsTruncated: true } });
+    expect(mappingsCut.findings).toEqual([]);
+    expect(mappingsCut.counts.mappedChapters).toBe(2);
   });
 
   it("a chapter outside every package range is never unmapped-in-package, mapped or not", () => {

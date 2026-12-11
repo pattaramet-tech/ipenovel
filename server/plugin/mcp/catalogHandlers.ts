@@ -25,6 +25,7 @@ import {
   analyzeCatalogEpisodes,
   catalogAnswerBytes,
   catalogPrincipalTag,
+  catalogSaleMode,
   cutCatalogFindings,
   cutEpisodeText,
   decodeCatalogScanCursor,
@@ -33,6 +34,7 @@ import {
   encodeCatalogScanCursor,
   encodeEpisodeReadCursor,
   isCharacterBoundary,
+  type CatalogChapterMapping,
   type CatalogEpisodeGetArgs,
   type CatalogEpisodeListArgs,
   type CatalogEpisodeReadArgs,
@@ -346,12 +348,17 @@ export async function handleCatalogCategoryList(
 // catalog.episode.list / catalog.episode.get
 // ---------------------------------------------------------------------------
 
-const EPISODE_LIST_FIELDS = (episode: Record<string, unknown>) => ({
+/**
+ * The episode fields a list row and a detail answer share. `saleMode` is
+ * passed in already resolved the way the reader resolves it (catalogSaleMode):
+ * a list row knows only whether a legacy file exists, a full row knows more.
+ */
+const EPISODE_LIST_FIELDS = (episode: Record<string, unknown>, saleMode: "chapter" | "package") => ({
   episodeId: Number(episode.id),
   novelId: Number(episode.novelId),
   episodeNumber: String(episode.episodeNumber ?? ""),
   title: String(episode.title ?? ""),
-  saleMode: episode.saleMode === "package" ? ("package" as const) : ("chapter" as const),
+  saleMode,
   isPublished: flag(episode.isPublished),
   isFree: flag(episode.isFree),
   price: String(episode.price ?? "0.00"),
@@ -382,7 +389,7 @@ export async function handleCatalogEpisodeList(
     const episodes: PluginCatalogEpisodeSummary[] = rows(raw.episodes).map(value => {
       const episode = row(value);
       return {
-        ...EPISODE_LIST_FIELDS(episode),
+        ...EPISODE_LIST_FIELDS(episode, catalogSaleMode(episode)),
         content: {
           hasContent: flag(episode.hasContent),
           contentBytes: Number(episode.contentLength ?? 0),
@@ -411,7 +418,10 @@ export async function handleCatalogEpisodeGet(
     if (Number(episode.novelId) !== args.novelId) throw notFound();
     const flags = computeContentFlags(episode);
     return {
-      ...EPISODE_LIST_FIELDS(episode),
+      ...EPISODE_LIST_FIELDS(
+        episode,
+        catalogSaleMode({ saleMode: episode.saleMode, hasLegacyFile: flags.hasLegacyFile, episodeNumber: episode.episodeNumber })
+      ),
       description: nullableText(episode.description),
       contentFormat: nullableText(episode.contentFormat),
       content: {
@@ -506,7 +516,7 @@ export async function handleCatalogEpisodeScan(
       hasLegacyFile: flag(value.hasLegacyFile),
       isPublished: flag(value.isPublished),
     }));
-    const hasPackages = scanned.some(value => value.saleMode === "package");
+    const hasPackages = scanned.some(value => catalogSaleMode(value) === "package");
     // The package mappings matter only where there are packages to map to.
     const [mappingValues, statsValue] = await Promise.all([
       hasPackages
@@ -516,16 +526,22 @@ export async function handleCatalogEpisodeScan(
     ]);
     const loadedMappings = rows(mappingValues);
     const mappingLimitReached = loadedMappings.length > PLUGIN_CATALOG_SCAN_MAX_MAPPINGS;
-    const mappedChapterIds = new Set(
-      loadedMappings
-        .slice(0, PLUGIN_CATALOG_SCAN_MAX_MAPPINGS)
-        .map(mapping => Number(mapping.chapterEpisodeId))
-    );
+    // Every mapping row stays what it is - a chapter id AND the package id it
+    // is mapped to - so the analysis can ask, per package, whether THAT
+    // package opens the chapter (the reader's own rule).
+    const mappings: CatalogChapterMapping[] = [];
+    for (const value of loadedMappings.slice(0, PLUGIN_CATALOG_SCAN_MAX_MAPPINGS)) {
+      const chapterEpisodeId = Number(value.chapterEpisodeId);
+      const packageEpisodeId = Number(value.packageEpisodeId);
+      if (Number.isSafeInteger(chapterEpisodeId) && Number.isSafeInteger(packageEpisodeId)) {
+        mappings.push({ chapterEpisodeId, packageEpisodeId });
+      }
+    }
     // A cap that was reached is passed down: the check it stopped is reported
     // "partial" and makes no finding the rows it did not read could disprove.
     const analysis = analyzeCatalogEpisodes({
       rows: scanned,
-      mappedChapterIds,
+      mappings,
       limits: {
         maxOverlapPairs: PLUGIN_CATALOG_SCAN_MAX_OVERLAP_PAIRS,
         episodesTruncated: episodeLimitReached,

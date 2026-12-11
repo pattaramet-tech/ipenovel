@@ -109,7 +109,9 @@ export const CatalogEpisodeListArgsSchema = z
       .optional()
       .describe("Keep episodes whose title or episode number contains this text."),
     isPublished: z.boolean().optional().describe("true: published only. false: drafts only. Omit: both."),
-    saleMode: z.enum(["chapter", "package"]).optional(),
+    // The filter is the stored column, which the schema keeps NOT NULL for
+    // every row an episode list can return.
+    saleMode: z.enum(["chapter", "package"]).optional().describe("Keep episodes by their sale mode (chapter or package)."),
     page,
     pageSize,
   })
@@ -354,7 +356,7 @@ export type CatalogEpisodeAnalysis = {
     drafts: number;
     packages: number;
     chapters: number;
-    /** Chapter episodes mapped to a package of this novel - the intended package mapping. */
+    /** Chapter episodes a package of this novel opens through a mapping row - the intended package mapping. */
     mappedChapters: number;
   };
 };
@@ -395,13 +397,20 @@ export function catalogNumberKey(value: string): string | null {
   return `${whole.replace(/^0+(?=[0-9])/, "")}.${fraction.replace(/0+$/, "")}`;
 }
 
-function listed(values: readonly string[]): string {
-  const shown = values.slice(0, PLUGIN_CATALOG_SCAN_LISTED).join(", ");
-  return values.length > PLUGIN_CATALOG_SCAN_LISTED ? `${shown} and ${values.length - PLUGIN_CATALOG_SCAN_LISTED} more` : shown;
-}
-
 function chapterSpan(start: number, end: number): string {
   return start === end ? `chapter ${start}` : `chapters ${start} - ${end}`;
+}
+
+/** The first index of `values` (ascending) that is not below `target`. */
+function firstAtLeast(values: readonly number[], target: number): number {
+  let low = 0;
+  let high = values.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (values[middle] < target) low = middle + 1;
+    else high = middle;
+  }
+  return low;
 }
 
 /** The first episode id of a finding, for a stable order. */
@@ -450,6 +459,29 @@ export function cutCatalogFindings(
   };
 }
 
+/**
+ * One packageChapterMappings row the way the reader reads it: a chapter
+ * episode id and the package episode id it is mapped to. The reader never
+ * looks at how the row was derived, so neither does the scan.
+ */
+export type CatalogChapterMapping = { chapterEpisodeId: number; packageEpisodeId: number };
+
+/**
+ * The sale mode of an episode row that carries only WHETHER a legacy file
+ * exists (list pages and the scan never load the file reference): the
+ * reader's own resolveSaleMode() over the same three inputs - the stored
+ * mode first, then a legacy file, then a range-style number. Every place the
+ * catalog tools classify an episode goes through here, so one episode is
+ * never a chapter in a list and a package in a scan.
+ */
+export function catalogSaleMode(row: { saleMode?: unknown; hasLegacyFile?: unknown; episodeNumber?: unknown }): "chapter" | "package" {
+  return resolveSaleMode({
+    saleMode: row.saleMode === "chapter" || row.saleMode === "package" ? row.saleMode : null,
+    fileUrl: row.hasLegacyFile === true || row.hasLegacyFile === 1 || row.hasLegacyFile === "1" ? "legacy-file" : null,
+    episodeNumber: row.episodeNumber,
+  });
+}
+
 /** What a check says when the episode rows were cut short at the scan's cap. */
 const EPISODES_TRUNCATED =
   `the novel has more episodes than one scan reads (${PLUGIN_CATALOG_SCAN_MAX_EPISODES}); ` +
@@ -473,10 +505,13 @@ function coverageCheck(name: PluginCatalogScanCheckName, stoppedBy: string | nul
  *  - package_overlap: two packages whose ranges share chapters.
  *  - missing_range: chapters, from 1 to the last one covered, that no
  *    PUBLISHED chapter covers and no PUBLISHED package range includes.
- *  - chapter_in_package_unmapped: a chapter inside a package range that is
- *    not mapped to a package. A chapter that IS mapped is the intended
- *    package mapping (a package split into, or matched with, its chapters) and
- *    is never a finding - it is counted in mappedChapters instead.
+ *  - chapter_in_package_unmapped: a chapter inside a package range that
+ *    THIS package does not open - there is no mapping row of that exact
+ *    pair, which is the only thing the reader honors (the chapter is mapped
+ *    to no package, or to another package only). A chapter the package does
+ *    open is the intended package mapping (a package split into, or matched
+ *    with, its chapters) and is never a finding - it is counted in
+ *    mappedChapters instead.
  *  - package_without_range / non_numeric_number: rows the numbering cannot
  *    place, reported so nothing is silently skipped.
  *
@@ -485,10 +520,10 @@ function coverageCheck(name: PluginCatalogScanCheckName, stoppedBy: string | nul
  */
 export function analyzeCatalogEpisodes(input: {
   rows: readonly CatalogNumberingRow[];
-  mappedChapterIds: ReadonlySet<number>;
+  mappings: readonly CatalogChapterMapping[];
   limits: CatalogNumberingLimits;
 }): CatalogEpisodeAnalysis {
-  const { rows, mappedChapterIds } = input;
+  const { rows } = input;
   const findings: PluginCatalogScanFinding[] = [];
   const counts = { published: 0, drafts: 0, packages: 0, chapters: 0, mappedChapters: 0 };
 
@@ -500,13 +535,12 @@ export function analyzeCatalogEpisodes(input: {
   for (const row of rows) {
     if (row.isPublished) counts.published += 1;
     else counts.drafts += 1;
-    if (resolveSaleMode({ saleMode: row.saleMode, fileUrl: row.hasLegacyFile ? "file" : null, episodeNumber: row.episodeNumber }) === "package") {
+    if (catalogSaleMode(row) === "package") {
       const range = parseSplitRange(row.episodeNumber);
       packages.push({ id: row.id, number: row.episodeNumber, range, isPublished: row.isPublished });
       continue;
     }
     counts.chapters += 1;
-    if (mappedChapterIds.has(row.id)) counts.mappedChapters += 1;
     const key = catalogNumberKey(row.episodeNumber);
     if (key === null) {
       findings.push({
@@ -580,30 +614,51 @@ export function analyzeCatalogEpisodes(input: {
     }
   }
 
-  // A chapter inside a package range that is not mapped to a package: the
-  // package's readers cannot open it. Mapped chapters are the intended
-  // package mapping and are only counted (counts.mappedChapters).
-  // Withheld when the mapping rows were cut short: an unread mapping may map
-  // any of these chapters.
+  // Does THIS package open the chapter? The reader opens a chapter through an
+  // owned package only through a persisted mapping row of exactly that pair
+  // (packageOwnershipService: any derivation, and never a row that maps a
+  // chapter to itself), so the question is asked per package, not per
+  // chapter: a chapter mapped to another package is still closed to this one.
+  const chapterIds = new Set<number>(chapters.map(chapter => chapter.id));
+  const packageNumber = new Map<number, string>();
+  for (const pkg of packages) packageNumber.set(pkg.id, pkg.number);
+  const openers = new Map<number, number[]>();
+  for (const mapping of input.mappings) {
+    // Lineage: both ends must be episodes of this novel as it was read - the
+    // chapter a chapter, the package a package.
+    if (mapping.chapterEpisodeId === mapping.packageEpisodeId) continue;
+    if (!chapterIds.has(mapping.chapterEpisodeId) || !packageNumber.has(mapping.packageEpisodeId)) continue;
+    const mapped = openers.get(mapping.chapterEpisodeId);
+    if (mapped) mapped.push(mapping.packageEpisodeId);
+    else openers.set(mapping.chapterEpisodeId, [mapping.packageEpisodeId]);
+  }
+  counts.mappedChapters = openers.size;
+  // Withheld when the mapping rows were cut short: an unread mapping may be
+  // the very pair that is missing.
   if (!input.limits.mappingsTruncated) {
-    const unmappedByPackage = new Map<number, ChapterRow[]>();
-    for (const chapter of chapters) {
-      if (mappedChapterIds.has(chapter.id)) continue;
-      const pkg = ranged.find(candidate => candidate.range.start <= chapter.value && chapter.value <= candidate.range.end);
-      if (!pkg) continue;
-      const group = unmappedByPackage.get(pkg.id);
-      if (group) group.push(chapter);
-      else unmappedByPackage.set(pkg.id, [chapter]);
-    }
+    const byValue = chapters.slice().sort((left, right) => left.value - right.value || left.id - right.id);
+    const values = byValue.map(chapter => chapter.value);
     for (const pkg of ranged) {
-      const group = unmappedByPackage.get(pkg.id);
-      if (!group) continue;
+      const missed: Array<{ chapter: ChapterRow; elsewhere: number[] }> = [];
+      for (let i = firstAtLeast(values, pkg.range.start); i < byValue.length && byValue[i].value <= pkg.range.end; i += 1) {
+        const mapped = openers.get(byValue[i].id) ?? [];
+        if (mapped.indexOf(pkg.id) !== -1) continue;
+        missed.push({ chapter: byValue[i], elsewhere: mapped });
+      }
+      if (missed.length === 0) continue;
+      const one = missed.length === 1;
+      const detail = missed.slice(0, PLUGIN_CATALOG_SCAN_LISTED).map(({ chapter, elsewhere }) =>
+        elsewhere.length === 0
+          ? `${chapter.number} (not mapped to a package)`
+          : `${chapter.number} (mapped to ${elsewhere.length === 1 ? "package" : "packages"} ${elsewhere.map(id => `"${packageNumber.get(id) ?? id}"`).join(", ")})`
+      );
+      const more = missed.length > PLUGIN_CATALOG_SCAN_LISTED ? ` and ${missed.length - PLUGIN_CATALOG_SCAN_LISTED} more` : "";
       findings.push({
         kind: "chapter_in_package_unmapped",
         severity: "warning",
-        message: `${group.length} ${group.length === 1 ? "chapter lies" : "chapters lie"} inside package "${pkg.number}" (${pkg.range.start} - ${pkg.range.end}) but ${group.length === 1 ? "is" : "are"} not mapped to a package, so the package does not open ${group.length === 1 ? "it" : "them"}: ${listed(group.map(chapter => chapter.number))}.`,
-        episodeIds: [pkg.id, ...group.map(chapter => chapter.id)].slice(0, PLUGIN_CATALOG_SCAN_LISTED),
-        episodeNumbers: [pkg.number, ...group.map(chapter => chapter.number)].slice(0, PLUGIN_CATALOG_SCAN_LISTED),
+        message: `${missed.length} ${one ? "chapter lies" : "chapters lie"} inside package "${pkg.number}" (${pkg.range.start} - ${pkg.range.end}) but the package does not open ${one ? "it" : "them"}: ${detail.join(", ")}${more}.`,
+        episodeIds: [pkg.id, ...missed.map(entry => entry.chapter.id)].slice(0, PLUGIN_CATALOG_SCAN_LISTED),
+        episodeNumbers: [pkg.number, ...missed.map(entry => entry.chapter.number)].slice(0, PLUGIN_CATALOG_SCAN_LISTED),
         range: { start: pkg.range.start, end: pkg.range.end },
       });
     }

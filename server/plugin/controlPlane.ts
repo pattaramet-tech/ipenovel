@@ -241,13 +241,13 @@ export const PLUGIN_CAPABILITIES = {
     requiredScope: "episode:read",
     effect: "READ_ONLY",
     description:
-      "List one catalog novel's episodes - chapters and packages - a page at a time in chapter-number order (page / pageSize, default 50, at most 100): number, title, saleMode, price, free flag, publication state, dates and content FLAGS (has text, how many bytes, has a legacy file). Draft (unpublished) episodes are included. Never the text or a file - catalog.episode.read reads the text of one episode.",
+      "List one catalog novel's episodes - chapters and packages - a page at a time in chapter-number order (page / pageSize, default 50, at most 100): number, title, saleMode (the mode the reader uses: the stored one, else a legacy file, else a range-style number), price, free flag, publication state, dates and content FLAGS (has text, how many bytes, has a legacy file). Draft (unpublished) episodes are included. Never the text or a file - catalog.episode.read reads the text of one episode.",
   },
   "catalog.episode.get": {
     requiredScope: "episode:read",
     effect: "READ_ONLY",
     description:
-      "Read one catalog episode's safe metadata: number, title, description, saleMode, price, publication state, contentFormat, content flags (has text, how many characters, has a legacy file) and the editorRevision that catalog.episode.read repeats. The episode must belong to novelId - NOT_FOUND also for an episodeId of another novel.",
+      "Read one catalog episode's safe metadata: number, title, description, saleMode (resolved the way catalog.episode.list describes), price, publication state, contentFormat, content flags (has text, how many characters, has a legacy file) and the editorRevision that catalog.episode.read repeats. The episode must belong to novelId - NOT_FOUND also for an episodeId of another novel.",
   },
   "catalog.episode.read": {
     requiredScope: "episode_content:read",
@@ -259,7 +259,7 @@ export const PLUGIN_CAPABILITIES = {
     requiredScope: "episode:read",
     effect: "READ_ONLY",
     description:
-      "Check one catalog novel's episode numbering without reading any text and without changing anything: a chapter number held by more than one chapter (aliases such as 005 and 5 count as the same number), ranges of chapters that no published episode covers, packages whose ranges overlap, chapters that lie inside a package range but are not mapped to a package (the package's readers could not open them), packages without a parsable range and numbers that are not numeric. A chapter inside a package range that IS mapped to a package is the intended package mapping and is never reported - a package mapped to its own chapters produces no finding. coverage.status is 'complete' only when every check ran over every episode of the novel and this answer is the last one, 'partial' when more findings follow (coverage.nextCursor), and 'incomplete' when a size limit stopped a check - such an answer carries only findings the rows it did read prove, and the check says what it left out; a check that did not cover everything is never reported as complete. CONFLICT SCAN_CONFLICT: the novel's episodes changed between two pages of findings - scan it again without a cursor.",
+      "Check one catalog novel's episode numbering without reading any text and without changing anything: a chapter number held by more than one chapter (aliases such as 005 and 5 count as the same number), ranges of chapters that no published episode covers, packages whose ranges overlap, chapters that lie inside a package range which that package does not open (the reader opens a chapter through a package only through a mapping row of exactly that pair: the chapter is mapped to no package, or only to another one), packages without a parsable range and numbers that are not numeric. A chapter the package opens through its own mapping row is the intended package mapping and is never reported - a package mapped to its own chapters produces no finding. coverage.status is 'complete' only when every check ran over every episode of the novel and this answer is the last one, 'partial' when more findings follow (coverage.nextCursor), and 'incomplete' when a size limit stopped a check - such an answer carries only findings the rows it did read prove, and the check says what it left out; a check that did not cover everything is never reported as complete. CONFLICT SCAN_CONFLICT: the novel's episodes changed between two pages of findings - scan it again without a cursor.",
   },
 } as const satisfies Record<string, PluginCapabilityDefinition>;
 
