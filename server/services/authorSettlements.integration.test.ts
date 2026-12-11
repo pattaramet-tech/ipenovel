@@ -1,6 +1,6 @@
 import {beforeAll,describe,it,expect} from "vitest";
-import {and,eq} from "drizzle-orm";
-import {authorEarningsLedger,authorEarningsReversals,authorSettlements,authorSettlementEntries,novels,episodes,users,walletAccounts,walletTransactions,episodePurchases,orders,payments,pointsTransactions} from "../../drizzle/schema";
+import {and,eq,inArray} from "drizzle-orm";
+import {accountMergeCases,authorEarningsLedger,authorEarningsReversals,authorSettlements,authorSettlementEntries,novels,episodes,users,walletAccounts,walletTransactions,episodePurchases,orders,payments,pointsTransactions} from "../../drizzle/schema";
 import * as db from "../db";
 import {appRouter} from "../routers";
 import type {TrpcContext} from "../_core/context";
@@ -239,6 +239,23 @@ describe("AUTHOR-07 settlement on real isolated DB",()=>{
     const preview=await w.api.settlementPreview(input(w));
     const previewMs=Math.round(performance.now()-start);
     expect(preview.preview).toMatchObject({saleCount:5000,settledAuthorSatang:"254950",blockers:[]});
+    // Bound a full page and the combined batch across individually valid previews.
+    const other=await world();await sale(other,P1,"20.00");
+    const extra=await Promise.all(Array.from({length:9},()=>createTestUser({role:"author"})));
+    const pageStart=performance.now();
+    const page=await w.api.settlementPeriodPage({expectedAccountId:w.admin,periodStart:P1,afterId:w.author-1});
+    const pageMs=Math.round(performance.now()-pageStart);
+    console.log(JSON.stringify({AUTHOR14B_PAGE_SCALE:page.rows.length,ledgerEntries:5001,pageMs}));
+    expect(page.rows).toHaveLength(10);
+    expect(page.nextCursor).not.toBeNull();
+    expect(pageMs).toBeLessThan(5000);
+    const next=await w.api.settlementPeriodPage({expectedAccountId:w.admin,periodStart:P1,afterId:page.nextCursor!});
+    expect(next.rows).toHaveLength(1);
+    expect(next.nextCursor).toBeNull();
+    expect(new Set([...page.rows,...next.rows].map(r=>r.userId))).toEqual(new Set([w.author,other.author,...extra.map(r=>r.id)]));
+    const items=[w.author,other.author].map(userId=>({userId,expectedDigest:page.rows.find(r=>r.userId===userId)!.expectedDigest!}));
+    await expect(w.api.settlementBulkClose({expectedAccountId:w.admin,periodStart:P1,items,confirmed:true,acknowledgeProspective:true,acknowledgeUnattributed:true})).rejects.toMatchObject({message:"SETTLEMENT_BULK_ENTRY_LIMIT"});
+    expect(await w.conn.select().from(authorSettlements).where(inArray(authorSettlements.authorUserId,[w.author,other.author]))).toEqual([]);
     const closeStart=performance.now();
     const result=await w.api.settlementClose(closeInput(w,preview.preview!.digest));
     const closeMs=Math.round(performance.now()-closeStart);
@@ -300,5 +317,84 @@ describe("AUTHOR-07 settlement on real isolated DB",()=>{
     await w.conn.update(users).set({role:"user"}).where(eq(users.id,w.admin));
     await expect(w.api.settlementHistory({expectedAccountId:w.admin,userId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
     expect(await w.conn.select().from(authorEarningsLedger).where(eq(authorEarningsLedger.id,s.ledger.id))).toEqual([s.ledger]);
+  });
+  it("AUTHOR-14B closes an explicitly previewed batch atomically, preserves signed receipts and replays concurrent requests",async()=>{
+    const w=await world(),other=(await createTestUser({role:"author"})).id,novel=(await createTestNovel()).id;
+    await w.conn.update(novels).set({authorUserId:other}).where(eq(novels.id,novel));
+    const w2={...w,author:other,novel};
+    const a=await sale(w,P1,"100.00"),b=await sale(w2,P1,"40.00");
+    const base={expectedAccountId:w.admin,periodStart:P1};
+    const start=performance.now(),page=await w.api.settlementPeriodPage({...base,afterId:w.author-1});
+    console.log("PAYOUT_PERIOD_PAGE rows="+page.rows.length+" ms="+Math.round(performance.now()-start));
+    expect(page).toMatchObject({periodStart:P1,periodEnd:P2,canClose:true,payoutReady:false});
+    expect(page.rows.find(r=>r.userId===w.author)).toMatchObject({status:"ready",amountSatang:"5000",grossSatang:"10000"});
+    expect(page.rows.find(r=>r.userId===other)).toMatchObject({status:"ready",amountSatang:"2000"});
+    const items=[other,w.author].map(userId=>({userId,expectedDigest:page.rows.find(r=>r.userId===userId)!.expectedDigest!}));
+    const req={...base,items,confirmed:true as const,acknowledgeProspective:true as const,acknowledgeUnattributed:true as const};
+    const wallets=await w.conn.select().from(walletAccounts).where(inArray(walletAccounts.userId,[a.buyer,b.buyer]));
+    const receipts=()=>w.conn.select().from(authorSettlements).where(inArray(authorSettlements.authorUserId,[w.author,other]));
+    await expect(w.api.settlementBulkClose({...req,items:[items[0],items[0]]})).rejects.toMatchObject({code:"BAD_REQUEST"});
+    await expect(w.api.settlementBulkClose({...req,items:[items[0],{...items[1],expectedDigest:"f".repeat(64)}]})).rejects.toMatchObject({message:"SETTLEMENT_PREVIEW_CHANGED"});
+    expect(await receipts()).toEqual([]);
+    // Concurrent single/bulk share locks and membership uniqueness.
+    const [first,second,single]=await Promise.all([w.api.settlementBulkClose(req),w.api.settlementBulkClose({...req,items:[...items].reverse()}),w.api.settlementClose(closeInput(w,items.find(i=>i.userId===w.author)!.expectedDigest))]);
+    expect([...first.rows,...second.rows,single].filter(r=>!r.replayed)).toHaveLength(2);
+    expect(first.rows.map(r=>r.settlementId)).toEqual(second.rows.map(r=>r.settlementId));
+    expect(first.rows.find(r=>r.userId===w.author)!.settlementId).toBe(single.settlement.id);
+    expect(await receipts()).toHaveLength(2);
+    expect(await w.conn.select().from(walletAccounts).where(inArray(walletAccounts.userId,[a.buyer,b.buyer]))).toEqual(wallets);
+    expect((await w.api.settlementPeriodPage({...base,afterId:w.author-1})).rows.find(r=>r.userId===w.author)).toMatchObject({status:"closed",expectedDigest:null,amountSatang:"5000"});
+    const carry=await caller(w.admin,"admin").authorPayout.preview({expectedAccountId:w.admin,userId:w.author});
+    expect(carry).toMatchObject({amountSatang:"5000",transferSupported:false});
+    // Old authors remain visible after a role change; immutable receipt remains intact.
+    await w.conn.update(users).set({role:"user"}).where(eq(users.id,other));
+    expect((await w.api.settlementPeriodPage({...base,afterId:w.author-1})).rows.find(r=>r.userId===other)).toMatchObject({status:"closed",amountSatang:"2000"});
+    const current=await w.api.settlementPeriodPage({...base,periodStart:earningsPeriod(new Date()),afterId:w.author-1});
+    expect(current.canClose).toBe(false);
+    const currentRow=current.rows.find(r=>r.userId===w.author)!;
+    expect(currentRow.blockers).toContain("PERIOD_OPEN");
+    await expect(w.api.settlementBulkClose({...req,periodStart:current.periodStart,items:[{userId:w.author,expectedDigest:currentRow.expectedDigest!}]})).rejects.toMatchObject({message:"PERIOD_OPEN"});
+    await expect(caller(null).authorRegistration.settlementPeriodPage(base)).rejects.toMatchObject({code:"UNAUTHORIZED"});
+    await expect(caller(w.author,"author").authorRegistration.settlementPeriodPage({...base,expectedAccountId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(w.api.settlementBulkClose({...req,expectedAccountId:other})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(caller(w.author,"author").authorRegistration.settlementBulkClose({...req,expectedAccountId:w.author})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(w.api.settlementBulkClose({...req,confirmed:false as true})).rejects.toMatchObject({code:"BAD_REQUEST"});
+    await w.conn.update(users).set({role:"user"}).where(eq(users.id,w.admin));
+    await expect(w.api.settlementPeriodPage(base)).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(w.api.settlementBulkClose(req)).rejects.toMatchObject({code:"FORBIDDEN"});
+  });
+  it("AUTHOR-14B keeps negative and below-minimum receipts in the existing carry-forward planner",async()=>{
+    const w=await world(),s=await sale(w,P1,"100.00");
+    const first=await close(w,P1);
+    const r=await refund(w,s,P2);
+    const preview=await w.api.refundPreview({expectedAccountId:w.admin,refundTransactionId:r});
+    await seedLegacyAuthorReversal(w.admin,r,preview);
+    const p=await w.api.settlementPeriodPage({expectedAccountId:w.admin,periodStart:P2,afterId:w.author-1});
+    const row=p.rows.find(x=>x.userId===w.author)!;
+    expect(row).toMatchObject({status:"ready",amountSatang:"-5000"});
+    const closed=await w.api.settlementBulkClose({expectedAccountId:w.admin,periodStart:P2,items:[{userId:w.author,expectedDigest:row.expectedDigest!}],confirmed:true,acknowledgeProspective:true,acknowledgeUnattributed:true});
+    expect(closed.rows[0].amountSatang).toBe("-5000");
+    expect((await w.api.settlementPreview(input(w,P1))).closed).toEqual(first.settlement);
+    expect((await caller(w.admin,"admin").authorPayout.preview({expectedAccountId:w.admin,userId:w.author})).amountSatang).toBe("0");
+  });
+  it("AUTHOR-14B holds a guarded target and refuses any batch or overview for a guarded admin",async()=>{
+    const w=await world();await sale(w);
+    const target=(await createTestUser()).id;
+    const pageInput={expectedAccountId:w.admin,periodStart:P1,afterId:w.author-1};
+    const p=await w.api.settlementPeriodPage(pageInput),row=p.rows.find(r=>r.userId===w.author)!;
+    const request={expectedAccountId:w.admin,periodStart:P1,items:[{userId:w.author,expectedDigest:row.expectedDigest!}],confirmed:true as const,acknowledgeProspective:true as const,acknowledgeUnattributed:true as const};
+    const [{id}]=await w.conn.insert(accountMergeCases).values({originAccountRecoveryRequestId:123456,sourceUserId:w.author,targetUserId:target,status:"pending",createdByAdminId:w.admin}).$returningId();
+    try{
+      const blocked=(await w.api.settlementPeriodPage(pageInput)).rows.find(r=>r.userId===w.author);
+      expect(blocked).toMatchObject({status:"held",amountSatang:null,expectedDigest:null,blockers:["ACCOUNT_MERGE_GUARD"]});
+      await expect(w.api.settlementBulkClose(request)).rejects.toThrow();
+      expect(await w.conn.select().from(authorSettlements).where(eq(authorSettlements.authorUserId,w.author))).toEqual([]);
+    }finally{await w.conn.delete(accountMergeCases).where(eq(accountMergeCases.id,id));}
+    const [{id:adminGuard}]=await w.conn.insert(accountMergeCases).values({originAccountRecoveryRequestId:123457,sourceUserId:w.admin,targetUserId:target,status:"pending",createdByAdminId:w.admin}).$returningId();
+    try{
+      await expect(w.api.settlementPeriodPage(pageInput)).rejects.toThrow();
+      await expect(w.api.settlementBulkClose(request)).rejects.toThrow();
+      expect(await w.conn.select().from(authorSettlements).where(eq(authorSettlements.authorUserId,w.author))).toEqual([]);
+    }finally{await w.conn.delete(accountMergeCases).where(eq(accountMergeCases.id,adminGuard));}
   });
 });

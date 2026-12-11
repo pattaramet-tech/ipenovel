@@ -28,3 +28,12 @@ describe("settlement accounting",()=>{
     expect(digest([sale])).not.toBe(digest([{...sale,id:2}]));
   });
 });
+
+import {settlementPeriodInput} from "../../shared/authorPayoutPeriods";
+describe("AUTHOR-14B period picker",()=>{
+ it("accepts only half-month boundaries in the existing supported range",()=>{
+  expect(settlementPeriodInput("2026-12","16")).toBe("2026-12-16");
+  expect(settlementPeriodInput("2026-12","01")).toBe("2026-12-01");
+  for(const [m,h] of [["1999-12","01"],["2100-01","16"],["2026-13","01"],["2026-12","15"],["","01"]])expect(settlementPeriodInput(m,h)).toBeNull();
+ });
+});
