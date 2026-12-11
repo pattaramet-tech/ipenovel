@@ -52,15 +52,19 @@ export default function AdminPayoutPeriods({accountId}:{accountId:number}){
       <Card className="p-3 space-y-1"><p>รอบ {d.periodStart} ถึงก่อน {d.periodEnd}</p><p className="text-sm">รอบจ่ายถัดไปตามปฏิทิน {d.schedule.nextPayoutDate} · {d.canClose?"สิ้นสุดแล้ว":"ยังเปิดอยู่"}</p><p className="text-xs">ข้อมูลทีละหน้า ไม่ใช่ยอดรวมทั้งหมด · ยอดปิดงวดอาจรวมรายการตกค้างจากรอบก่อน</p></Card>
       <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={busy} onClick={()=>{reset();void q.refetch()}}>โหลด Preview ล่าสุด</Button><Button variant="outline" disabled={busy||!d.canClose||!ready.length} onClick={()=>{setSelected(Object.fromEntries(ready.map(r=>[r.userId,r.expectedDigest!])));setAck(false);setResult(null)}}>เลือกพร้อมปิดในหน้านี้</Button><Button variant="outline" disabled={busy||!Object.keys(selected).length} onClick={reset}>ล้างที่เลือก</Button></div>
       {d.rows.length===0&&<p>ไม่มีนักเขียนหรือประวัติรายได้ในหน้านี้</p>}
-      <div className="grid gap-2 sm:grid-cols-2">
-        {d.rows.map(r=><Card className="p-3 min-w-0 space-y-2" key={r.userId}>
-          <label className="flex items-start gap-2"><input aria-label={"เลือกนักเขียน "+r.userId} type="checkbox" disabled={busy||!d.canClose||r.status!=="ready"||!r.expectedDigest} checked={!!r.expectedDigest&&selected[r.userId]===r.expectedDigest} onChange={e=>{setAck(false);setResult(null);setSelected(prev=>{const n={...prev};if(e.target.checked&&r.expectedDigest)n[r.userId]=r.expectedDigest;else delete n[r.userId];return n})}}/><span className="break-all font-semibold">#{r.userId} {r.penName??r.name??"ไม่มีชื่อ"}</span></label>
-          <p className="text-sm">{r.status==="closed"?"ปิดงวดแล้ว #"+r.settlementId:r.status==="ready"?"พร้อมปิดงวด":"พักตรวจสอบ"}</p>
-          <div className="grid grid-cols-2 gap-2 text-sm"><div>ยอดก่อนส่วนลด<p className="font-semibold break-all">{money(r.grossSatang)}</p></div><div>ยอดสุทธิซื้อ<p className="font-semibold break-all">{money(r.netSatang)}</p></div><div className="col-span-2">ยอดส่วนแบ่งสุทธิของใบปิดงวด<p className="font-semibold break-all">{money(r.amountSatang)}</p></div></div>
-          <p className="text-xs">ขาย {r.saleCount??"—"} · กลับยอด {r.reversalCount??"—"} · ปรับยอด {r.adjustmentCount??"—"}</p>
-          {r.unresolvedAttributionCount!==null&&r.unresolvedAttributionCount>0&&<p className="text-xs">รายการไม่ทราบผู้รับส่วนแบ่ง (ทั้งระบบถึงรอบนี้): {r.unresolvedAttributionCount}</p>}
-          {r.blockers.map(b=><p className="text-xs break-words" key={b}>{labels[b]??b}</p>)}
-        </Card>)}
+      <div className="overflow-x-auto rounded-lg border" role="region" aria-label="ตารางปิดงวดนักเขียน" tabIndex={0}>
+       <table className="w-full min-w-[800px] text-sm">
+        <thead className="bg-muted/50 text-left"><tr><th className="p-3">เลือก / นักเขียน</th><th className="p-3">สถานะ</th><th className="p-3 text-right">ส่วนแบ่งสุทธิ</th><th className="p-3 text-right">ยอดขาย / สุทธิซื้อ</th><th className="p-3">รายละเอียด</th></tr></thead>
+        <tbody className="divide-y">{d.rows.map(r=><tr key={r.userId} className="align-top hover:bg-muted/30">
+         <td className="p-3"><label className="flex items-center gap-2 font-medium"><input aria-label={"เลือกนักเขียน "+r.userId} type="checkbox" disabled={busy||!d.canClose||r.status!=="ready"||!r.expectedDigest} checked={!!r.expectedDigest&&selected[r.userId]===r.expectedDigest} onChange={e=>{setAck(false);setResult(null);setSelected(prev=>{const n={...prev};if(e.target.checked&&r.expectedDigest)n[r.userId]=r.expectedDigest;else delete n[r.userId];return n})}}/><span className="break-words">#{r.userId} {r.penName??r.name??"ไม่มีชื่อ"}</span></label></td>
+         <td className="p-3">{r.status==="closed"?"ปิดงวดแล้ว #"+r.settlementId:r.status==="ready"?"พร้อมปิดงวด":"พักตรวจสอบ"}</td>
+         <td className="p-3 text-right font-semibold tabular-nums whitespace-nowrap">{money(r.amountSatang)}</td>
+         <td className="p-3 text-right tabular-nums whitespace-nowrap">{money(r.grossSatang)} / {money(r.netSatang)}</td>
+         <td className="p-3 text-xs">ขาย {r.saleCount??"—"} · กลับยอด {r.reversalCount??"—"} · ปรับยอด {r.adjustmentCount??"—"}
+         {r.unresolvedAttributionCount!==null&&r.unresolvedAttributionCount>0&&<p>รายการยังไม่ระบุผู้รับ: {r.unresolvedAttributionCount}</p>}
+         {r.blockers.map(b=><p key={b} className="text-destructive">{labels[b]??b}</p>)}</td>
+        </tr>)}</tbody>
+       </table>
       </div>
       <div className="flex flex-wrap gap-2 items-center"><Button variant="outline" disabled={busy||cursors.length===1} onClick={()=>{reset();setPeriod(d.periodStart);setCursors(c=>c.slice(0,-1))}}>ก่อนหน้า</Button><span>หน้า {cursors.length}</span><Button variant="outline" disabled={busy||d.nextCursor===null} onClick={()=>{reset();setPeriod(d.periodStart);setCursors(c=>[...c,d.nextCursor!])}}>ถัดไป</Button></div>
       <Card className="p-3 space-y-2">

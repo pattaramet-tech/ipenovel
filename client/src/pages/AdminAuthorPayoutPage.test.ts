@@ -47,7 +47,7 @@ describe("payout UI guards",()=>{
     fireEvent.click(screen.getByRole("checkbox"));expect(button("บันทึกผลตรวจสอบ").disabled).toBe(true);
     cleanup();state.blockers=[];state.active=true;open();
     fireEvent.change(screen.getByLabelText("รหัสอ้างอิงรายการโอน"),{target:{value:"FIXTURE-123"}});
-    fireEvent.change(screen.getByLabelText(/เวลาที่โอนจริง/),{target:{value:"2026-12-08T12:00:00+07:00"}});
+    fireEvent.change(screen.getByLabelText(/เวลาที่โอนจริง/),{target:{value:"2026-12-08T12:00"}});
     fireEvent.change(screen.getByLabelText("ยอดโอนตามหลักฐาน (บาท)"),{target:{value:"100.00"}});
     expect(button("บันทึกการโอนที่เกิดขึ้นแล้ว").disabled).toBe(true);
     expect(state.record).not.toHaveBeenCalled();
@@ -69,12 +69,12 @@ describe("payout UI guards",()=>{
   it("rejects wrong amount and binds the exact reviewed amount when recording a fixture",()=>{
     state.enabled=true;state.active=true;open();
     fireEvent.change(screen.getByLabelText("รหัสอ้างอิงรายการโอน"),{target:{value:"FIXTURE-123"}});
-    fireEvent.change(screen.getByLabelText(/เวลาที่โอนจริง/),{target:{value:"2026-12-08T12:00:00+07:00"}});
+    fireEvent.change(screen.getByLabelText(/เวลาที่โอนจริง/),{target:{value:"2026-12-08T12:00"}});
     fireEvent.change(screen.getByLabelText("ยอดโอนตามหลักฐาน (บาท)"),{target:{value:"100.01"}});
     expect(button("บันทึกการโอนที่เกิดขึ้นแล้ว").disabled).toBe(true);
     fireEvent.change(screen.getByLabelText("ยอดโอนตามหลักฐาน (บาท)"),{target:{value:"100.00"}});
     fireEvent.click(button("บันทึกการโอนที่เกิดขึ้นแล้ว"));
-    expect(state.record).toHaveBeenCalledWith(expect.objectContaining({expectedAccountId:9,userId:21,reviewId:3,amountSatang:"10000",attestExternalTransfer:true}));
+    expect(state.record).toHaveBeenCalledWith(expect.objectContaining({expectedAccountId:9,userId:21,reviewId:3,paidAt:"2026-12-08T12:00:00+07:00",amountSatang:"10000",attestExternalTransfer:true}));
   });
   it.each([["empty","ไม่มีนักเขียนในคิวตรวจสอบยอดจ่าย"],["loading","กำลังโหลด..."],["error","โหลดรายการไม่สำเร็จ"]])("renders admin queue %s state", (mode,label)=>{
     state.queueState=mode;render(createElement(AdminAuthorPayoutPage));expect(screen.getByText(label,{exact:false})).toBeTruthy();expect(screen.queryByRole("button",{name:"ตรวจรายละเอียด"})).toBeNull();expect(state.review).not.toHaveBeenCalled();
@@ -210,5 +210,51 @@ describe("payout UI guards",()=>{
     expect(approvalState.export).not.toHaveBeenCalled();
     fireEvent.change(screen.getByLabelText("Export ID"),{target:{value:""}});
     expect(screen.queryByText(/รายการในไฟล์เปลี่ยนแปลงหรือไม่ครบ/)).toBeNull();
+  });
+  it("AUTHOR-14E shows exact review/approval/export queues and only approved records in transfer step",()=>{
+    resolutionState.rows=[
+      {userId:21,name:"Transfer Ready",penName:null,status:"eligible",amountSatang:"10000",unpaidCount:1,blockers:[],activeStatus:"approved"},
+      {userId:22,name:"Still Reviewed",penName:null,status:"eligible",amountSatang:"25000",unpaidCount:2,blockers:[],activeStatus:"reviewed"}
+    ];
+    render(createElement(AdminAuthorPayoutPage));
+    fireEvent.click(button("2. ตรวจสอบ"));
+    expect((screen.getByLabelText("สถานะคิวอนุมัติ") as HTMLSelectElement).value).toBe("review");
+    fireEvent.click(button("จัดการอนุมัติและส่งออก"));
+    expect((screen.getByLabelText("สถานะคิวอนุมัติ") as HTMLSelectElement).value).toBe("reviewed");
+    fireEvent.click(button("4. ส่งออกไฟล์"));
+    expect((screen.getByLabelText("สถานะคิวอนุมัติ") as HTMLSelectElement).value).toBe("approved");
+    fireEvent.click(button("5. บันทึกผลโอน"));
+    expect(screen.getByText("รายการอนุมัติที่รอบันทึกผลโอน")).toBeTruthy();
+    expect(screen.getByText("#21 Transfer Ready")).toBeTruthy();
+    expect(screen.queryByText("#22 Still Reviewed")).toBeNull();
+    expect(state.record).not.toHaveBeenCalled();
+  });
+  it.skipIf(process.env.PAYOUT_VISUAL_QA!=="1")("AUTHOR-14E Chromium responsive layout keeps scrolling inside payout tables",async()=>{
+    const {chromium}=await import("@playwright/test");
+    const fs=await import("node:fs/promises");
+    const path=await import("node:path");
+    const assets=path.join(process.cwd(),"dist","public","assets");
+    const cssFile=(await fs.readdir(assets)).find(file=>file.endsWith(".css"));
+    expect(cssFile).toBeDefined();
+    const css=await fs.readFile(path.join(assets,cssFile!),"utf8");
+    approvalState.rows=Array.from({length:3},(_,i)=>approvalRow(i+21,"reviewed"));
+    const browser=await chromium.launch({headless:true});
+    try{
+      const page=await browser.newPage();
+      for(const view of ["center","periods","approval"] as const){
+        cleanup();render(createElement(AdminAuthorPayoutPage));
+        if(view==="periods")fireEvent.click(button("จัดการรอบปิดงวด"));
+        if(view==="approval")fireEvent.click(button("จัดการอนุมัติและส่งออก"));
+        const html=document.body.innerHTML;
+        for(const width of [320,390,768,1440]){
+          await page.setViewportSize({width,height:900});
+          await page.setContent('<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>'+css+'</style></head><body>'+html+'</body></html>');
+          const m=await page.evaluate(()=>({outer:document.documentElement.scrollWidth,regions:[...document.querySelectorAll('[role="region"]')].map(x=>({client:x.clientWidth,scroll:x.scrollWidth}))}));
+          expect(m.outer,view+" width="+width).toBeLessThanOrEqual(width+1);
+          expect(m.regions.length,view+" missing region").toBeGreaterThan(0);
+          if(width<=390)expect(m.regions.some(r=>r.scroll>r.client),view+" width="+width+" table should scroll").toBe(true);
+        }
+      }
+    }finally{await browser.close()}
   });
 });
