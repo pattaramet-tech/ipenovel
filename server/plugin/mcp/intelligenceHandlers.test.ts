@@ -504,6 +504,7 @@ function dispatchDeps(intelligence: IntelligenceToolDeps, audit = new InMemoryPl
     workspaceTools: new Proxy({}, { get: () => unused }) as never,
     editorialTools: new Proxy({}, { get: () => unused }) as never,
     intelligenceTools: intelligence,
+    catalogTools: new Proxy({}, { get: () => unused }) as never,
   };
 }
 
@@ -535,7 +536,7 @@ function resultOf(outcome: McpDispatchOutcome) {
 }
 
 describe("001E tools over the MCP protocol (deps faked)", () => {
-  it("tools/list advertises 26 tools and the 13 original ones keep their names", async () => {
+  it("tools/list advertises 33 tools - the 13 original ones keep their names, the 13 intelligence tools and the 7 catalog tools follow", async () => {
     const outcome = await dispatchPluginMcpRequest(
       { jsonrpc: "2.0", id: 1, method: "tools/list" },
       principal(["identity:read"]),
@@ -543,7 +544,7 @@ describe("001E tools over the MCP protocol (deps faked)", () => {
       dispatchDeps(fakeDeps())
     );
     const tools = (resultOf(outcome).result as unknown as { tools: Array<{ name: string }> }).tools;
-    expect(tools).toHaveLength(26);
+    expect(tools).toHaveLength(33);
     for (const name of ["workspace.list", "chapter.get", "draft.edit", "checker.run", "identity.whoami"]) {
       expect(tools.map(tool => tool.name), name).toContain(name);
     }

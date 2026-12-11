@@ -526,14 +526,16 @@ describe("plugin AI Editorial Intelligence (001E)", () => {
     expect(changeSection).not.toContain("<code>chapter:read</code>");
   });
 
-  it("tools/list advertises 26 tools - the 13 original ones unchanged + the 13 intelligence tools as closed objects", async () => {
+  it("tools/list advertises 33 tools - the 13 original ones unchanged + the 13 intelligence tools + the 7 catalog tools, as closed objects", async () => {
     const tools = await listTools(grantOwner);
-    expect(tools).toHaveLength(26);
+    expect(tools).toHaveLength(33);
     const byName = Object.fromEntries(tools.map(tool => [tool.name, tool]));
     for (const name of [
       "chapter.read", "continuity.scan", "story_standards.get", "story_standards.set", "novel_memory.get",
       "novel_memory.set", "story_data.list", "story_data.upsert", "issue.list", "issue.log", "issue.update",
       "review_checkpoint.get", "review_checkpoint.set",
+      "catalog.novel.list", "catalog.novel.get", "catalog.category.list", "catalog.episode.list",
+      "catalog.episode.get", "catalog.episode.read", "catalog.episode.scan",
     ]) {
       expect(byName[name], name).toMatchObject({ inputSchema: { type: "object", additionalProperties: false } });
       expect(String(byName[name].description), name).not.toBe("undefined");

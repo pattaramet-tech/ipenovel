@@ -240,9 +240,10 @@ jobs:
       # IPE-PLUGIN-001E-R1: the plugin MCP surface, which no other step ran.
       # The unit half pins the capability registry, the OAuth consent page and
       # the protocol contracts; the integration half goes through the real
-      # OAuth 2.1 flow and the real HTTP transport to all twenty-six tools
+      # OAuth 2.1 flow and the real HTTP transport to all thirty-three tools
       # (tenant isolation, scopes, role policy, draft conflict, idempotency,
-      # continuity scan) against this job's disposable database.
+      # continuity scan, and - IPE-PLUGIN-002B - the website catalog reads
+      # under the current database role) against this job's disposable database.
       - name: Plugin MCP foundation and editorial intelligence unit qualification
         run: pnpm exec vitest run -c vitest.config.ts server/plugin
 
@@ -478,7 +479,7 @@ jobs:
           server/services/packageChapterSplitBulkPublish.integration.test.ts
 
       # IPE-PLUGIN-001E-R1: the same plugin MCP qualification as the MySQL
-      # `verify` job, so both engines stay on one bar for the twenty-six tools
+      # `verify` job, so both engines stay on one bar for the thirty-three tools
       # (the four 001E tables arrive through this job's test:db:prepare above).
       - name: Plugin MCP foundation and editorial intelligence unit qualification (MariaDB)
         run: pnpm exec vitest run -c vitest.config.ts server/plugin

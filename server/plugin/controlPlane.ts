@@ -23,6 +23,14 @@
 // Those six writes only ever touch the 001E tables of ONE workspace-bound
 // novel (never a draft, a checker run, a Kanban card or an episode), and the
 // manuscript mutation surface stays exactly draft.edit.
+//
+// 002B (Website Catalog & Episode Read) adds seven READ_ONLY tools over the
+// website catalog - the novels / categories / episodes a reader sees, not the
+// editorial workspace. They are authorized by the caller's CURRENT database
+// role and author ownership (server/authz/catalogAccess.ts): an admin sees
+// every novel, an author only the novels they own, anyone else is denied, and
+// a novel outside that scope is NOT_FOUND. They change nothing: the mutation
+// surface is still draft.edit + checker.run + the six 001E knowledge writes.
 
 export const PLUGIN_PERMISSION_SCOPES = [
   "identity:read",
@@ -38,6 +46,10 @@ export const PLUGIN_PERMISSION_SCOPES = [
   "story:write",
   "review:read",
   "review:write",
+  // ---- IPE-PLUGIN-002B Website Catalog & Episode Read ----
+  "catalog:read",
+  "episode:read",
+  "episode_content:read",
 ] as const;
 
 export type PluginPermissionScope = (typeof PLUGIN_PERMISSION_SCOPES)[number];
@@ -203,6 +215,52 @@ export const PLUGIN_CAPABILITIES = {
     description:
       "Save a review Checkpoint of one workspace-bound novel under optimistic concurrency: the review cursor, working notes, and an optional checkpointKey for a separate review pass. Omit expectedVersion to create it. cursor.chapterId is valid only for the draft version it was read from: keep sourceTabId / chapterNumber in the cursor too and re-resolve them with chapter.list after any draft.edit.",
   },
+  // ---- IPE-PLUGIN-002B Website Catalog & Episode Read ----
+  // The website catalog (novels / categories / episodes), not the editorial
+  // workspace. Admin: every novel. Author: only the novels they own. Anyone
+  // else is denied, and a novel outside that scope is NOT_FOUND.
+  "catalog.novel.list": {
+    requiredScope: "catalog:read",
+    effect: "READ_ONLY",
+    description:
+      "List the novels of the WEBSITE CATALOG (not the editorial workspace), a page at a time (page / pageSize, default 50, at most 100): novel summaries with episode counts, filtered by search (title or author name), publicationStatus and storyStatus. An admin sees every novel including archived ones; an author only the novels they own. Newest novel first by creation, so a page does not shift while novels are being edited. No description and no content here - catalog.novel.get has one novel's detail.",
+  },
+  "catalog.novel.get": {
+    requiredScope: "catalog:read",
+    effect: "READ_ONLY",
+    description:
+      "Read one catalog novel's metadata: title, description, author name, slug, publication and story status, its categories and its episode statistics (chapters, packages, published, drafts). Archived novels are included - NOT_FOUND means the novel does not exist or is not yours to see.",
+  },
+  "catalog.category.list": {
+    requiredScope: "catalog:read",
+    effect: "READ_ONLY",
+    description:
+      "List the categories a catalog novel can be filed under (categoryId, name, slug), a page at a time (page / pageSize, default 50, at most 100) in name order.",
+  },
+  "catalog.episode.list": {
+    requiredScope: "episode:read",
+    effect: "READ_ONLY",
+    description:
+      "List one catalog novel's episodes - chapters and packages - a page at a time in chapter-number order (page / pageSize, default 50, at most 100): number, title, saleMode (the mode the reader uses: the stored one, else a legacy file, else a range-style number), price, free flag, publication state, dates and content FLAGS (has text, how many bytes, has a legacy file). Draft (unpublished) episodes are included. Never the text or a file - catalog.episode.read reads the text of one episode.",
+  },
+  "catalog.episode.get": {
+    requiredScope: "episode:read",
+    effect: "READ_ONLY",
+    description:
+      "Read one catalog episode's safe metadata: number, title, description, saleMode (resolved the way catalog.episode.list describes), price, publication state, contentFormat, content flags (has text, how many characters, has a legacy file) and the editorRevision that catalog.episode.read repeats. The episode must belong to novelId - NOT_FOUND also for an episodeId of another novel.",
+  },
+  "catalog.episode.read": {
+    requiredScope: "episode_content:read",
+    effect: "READ_ONLY",
+    description:
+      "Read the text of ONE catalog episode, a page at a time (content / nextCursor / hasMore) - maxChars is the page size in UTF-16 code units (default 12,000, at most 40,000) and a page never cuts inside a character. The episode must belong to novelId, which is checked before anything is read, and the caller must be allowed to see the novel. The cursor is bound to the episode's revision and to the caller: CONFLICT EPISODE_CONFLICT means the episode changed between two pages - a cursor is only valid for the editorRevision it was issued for, so read the episode again from its first page. A cursor is refused as invalid under another account or connection.",
+  },
+  "catalog.episode.scan": {
+    requiredScope: "episode:read",
+    effect: "READ_ONLY",
+    description:
+      "Check one catalog novel's episode numbering without reading any text and without changing anything: a chapter number held by more than one chapter (aliases such as 005 and 5 count as the same number), ranges of chapters that no published episode covers, packages whose ranges overlap, chapters that lie inside a package range which that package does not open (the reader opens a chapter through a package only through a mapping row of exactly that pair: the chapter is mapped to no package, or only to another one), packages without a parsable range and numbers that are not numeric. A chapter the package opens through its own mapping row is the intended package mapping and is never reported - a package mapped to its own chapters produces no finding. coverage.status is 'complete' only when every check ran over every episode of the novel and this answer is the last one, 'partial' when more findings follow (coverage.nextCursor), and 'incomplete' when a size limit stopped a check - such an answer carries only findings the rows it did read prove, and the check says what it left out; a check that did not cover everything is never reported as complete. CONFLICT SCAN_CONFLICT: the novel's episodes changed between two pages of findings - scan it again without a cursor.",
+  },
 } as const satisfies Record<string, PluginCapabilityDefinition>;
 
 export type PluginCapability = keyof typeof PLUGIN_CAPABILITIES;
@@ -268,6 +326,19 @@ export const PLUGIN_SCOPE_CONSENT_COPY = {
     label: "บันทึกการตรวจ",
     detail: "บันทึกหรือปรับสถานะปัญหาบรรณาธิการ และบันทึกจุดตรวจ โดยไม่แก้เนื้อความนิยาย",
   },
+  // IPE-PLUGIN-002B: read-only, like every catalog tool.
+  "catalog:read": {
+    label: "แค็ตตาล็อกนิยาย",
+    detail: "ดูรายการนิยายบนเว็บ รายละเอียดนิยาย สถานะการเผยแพร่ จำนวนตอน และหมวดหมู่ ตามสิทธิ์ของบัญชีคุณ (ผู้ดูแลระบบเห็นทุกนิยาย นักเขียนเห็นเฉพาะนิยายของตนเอง)",
+  },
+  "episode:read": {
+    label: "ข้อมูลตอน",
+    detail: "ดูข้อมูลตอนและแพ็กตอนบนเว็บ เช่น เลขตอน ชื่อตอน ราคา สถานะการเผยแพร่ และตรวจลำดับเลขตอนโดยไม่แก้ไขอะไร (ไม่รวมเนื้อหา)",
+  },
+  "episode_content:read": {
+    label: "เนื้อหาตอน",
+    detail: "อ่านเนื้อความของตอนและแพ็กตอนบนเว็บ รวมถึงตอนที่มีค่าใช้จ่าย โดยไม่แก้ไขอะไร",
+  },
 } as const satisfies Record<PluginPermissionScope, { label: string; detail: string }>;
 
 /** True when a MUTATION capability sits behind the scope - such a scope is never presented as read-only. */
@@ -309,6 +380,13 @@ export const PLUGIN_V1_ENABLED_CAPABILITIES = [
   "issue.update",
   "review_checkpoint.get",
   "review_checkpoint.set",
+  "catalog.novel.list",
+  "catalog.novel.get",
+  "catalog.category.list",
+  "catalog.episode.list",
+  "catalog.episode.get",
+  "catalog.episode.read",
+  "catalog.episode.scan",
 ] as const satisfies readonly PluginCapability[];
 
 /** The bounded 001D mutation allowlist - the ONLY edit commands a plugin may carry. */

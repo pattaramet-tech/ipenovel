@@ -14,6 +14,7 @@ import {
 import { createDbPluginAuditSink, newPluginCorrelationId } from "../audit";
 import { escapePluginHtml, sendPluginOAuthError } from "../errors";
 import {
+  defaultCatalogToolDeps,
   defaultEditorialToolDeps,
   defaultIntelligenceToolDeps,
   defaultLoadUserDisplay,
@@ -324,6 +325,7 @@ export function registerPluginFoundationRoutes(app: Express) {
           workspaceTools: defaultWorkspaceToolDeps(),
           editorialTools: defaultEditorialToolDeps(),
           intelligenceTools: defaultIntelligenceToolDeps(),
+          catalogTools: defaultCatalogToolDeps(),
         });
         if (outcome.kind === "notification_accepted") {
           res.status(202).end();

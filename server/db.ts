@@ -854,6 +854,29 @@ export async function getCategoriesByNovelId(novelId: number) {
 }
 
 /**
+ * IPE-PLUGIN-002B: one page of the category reference list (id / name /
+ * slug) for the plugin's catalog.category.list - the storefront keeps reading
+ * getAllCategories(). Ordered by the unique name, so a page is stable.
+ */
+export async function getCategoriesPage(params: { page?: number; pageSize?: number } = {}) {
+  const page = Math.max(1, params.page ?? 1);
+  const pageSize = Math.min(100, Math.max(1, params.pageSize ?? 50));
+  const db = await getDb();
+  if (!db) return { categories: [], total: 0, page, pageSize, totalPages: 0 };
+  const [rows, totals] = await Promise.all([
+    db
+      .select({ id: categories.id, name: categories.name, slug: categories.slug })
+      .from(categories)
+      .orderBy(asc(categories.name), asc(categories.id))
+      .limit(pageSize)
+      .offset((page - 1) * pageSize),
+    db.select({ total: count() }).from(categories),
+  ]);
+  const total = Number(totals[0]?.total) || 0;
+  return { categories: rows, total, page, pageSize, totalPages: Math.ceil(total / pageSize) };
+}
+
+/**
  * Episode counts for one novel, via a single grouped aggregate query -
  * never fetches the episode rows themselves (let alone `content`). Used by
  * the admin novel-manage page, which otherwise has no reason to load any
@@ -964,6 +987,71 @@ export async function getNovelEpisodeStats(novelId: number) {
     else stats.draftCount += n;
     return stats;
   }, { ...empty });
+}
+
+export type EpisodeNumberingRow = {
+  id: number;
+  episodeNumber: string;
+  saleMode: "chapter" | "package" | null;
+  isPublished: boolean;
+  hasLegacyFile: boolean;
+};
+
+function boundedRowLimit(limit: number) {
+  return Math.min(1_000_000, Math.max(1, Math.floor(Number(limit) || 1)));
+}
+
+/**
+ * IPE-PLUGIN-002B: the metadata one novel's numbering scan needs - never
+ * `content`, never the file reference (only whether one exists, which is
+ * what resolveSaleMode's legacy fallback looks at). At most `limit` rows by
+ * id; the caller asks for its own cap + 1 and treats a full answer as "this
+ * novel is larger than I scan".
+ */
+export async function listEpisodeNumberingRows(novelId: number, limit: number): Promise<EpisodeNumberingRow[]> {
+  const db = await getDb();
+  if (!db) return [];
+  const rows = await db
+    .select({
+      id: episodes.id,
+      episodeNumber: episodes.episodeNumber,
+      saleMode: episodes.saleMode,
+      isPublished: episodes.isPublished,
+      hasLegacyFile: sql<boolean>`(${episodes.fileUrl} IS NOT NULL AND ${episodes.fileUrl} != '')`,
+    })
+    .from(episodes)
+    .where(eq(episodes.novelId, novelId))
+    .orderBy(asc(episodes.id))
+    .limit(boundedRowLimit(limit));
+  return rows.map(row => ({
+    id: Number(row.id),
+    episodeNumber: String(row.episodeNumber),
+    saleMode: row.saleMode,
+    isPublished: row.isPublished === true || Number(row.isPublished) === 1,
+    hasLegacyFile: row.hasLegacyFile === true || String(row.hasLegacyFile) === "1",
+  }));
+}
+
+/** IPE-PLUGIN-002B: package -> chapter mapping pairs of one novel, at most `limit` rows by id. */
+export async function listPackageChapterMappingPairs(
+  novelId: number,
+  limit: number
+): Promise<Array<{ chapterEpisodeId: number; packageEpisodeId: number }>> {
+  const db = await getDb();
+  if (!db) return [];
+  const rows = await db
+    .select({
+      chapterEpisodeId: packageChapterMappings.chapterEpisodeId,
+      packageEpisodeId: packageChapterMappings.packageEpisodeId,
+    })
+    .from(packageChapterMappings)
+    .where(eq(packageChapterMappings.novelId, novelId))
+    .orderBy(asc(packageChapterMappings.id))
+    .limit(boundedRowLimit(limit));
+  return rows.map(row => ({
+    chapterEpisodeId: Number(row.chapterEpisodeId),
+    packageEpisodeId: Number(row.packageEpisodeId),
+  }));
 }
 
 // ============ NOVEL CRUD ============

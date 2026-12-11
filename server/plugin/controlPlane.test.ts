@@ -45,15 +45,36 @@ const ALL_INTELLIGENCE_CAPABILITIES = [
 
 const ALL_TWENTY_SIX_CAPABILITIES = [...ALL_FOUNDATION_CAPABILITIES, ...ALL_INTELLIGENCE_CAPABILITIES].sort();
 
-describe("plugin capability registry (identity + tenant slice + editorial intelligence)", () => {
-  it("registers exactly the twenty-six tools and nothing else", () => {
-    expect(Object.keys(PLUGIN_CAPABILITIES).sort()).toEqual(ALL_TWENTY_SIX_CAPABILITIES);
+// The seven IPE-PLUGIN-002B tools: read-only access to the website catalog.
+const ALL_CATALOG_CAPABILITIES = [
+  "catalog.novel.list",
+  "catalog.novel.get",
+  "catalog.category.list",
+  "catalog.episode.list",
+  "catalog.episode.get",
+  "catalog.episode.read",
+  "catalog.episode.scan",
+];
+
+const ALL_THIRTY_THREE_CAPABILITIES = [...ALL_TWENTY_SIX_CAPABILITIES, ...ALL_CATALOG_CAPABILITIES].sort();
+
+describe("plugin capability registry (identity + tenant slice + editorial intelligence + catalog reads)", () => {
+  it("registers exactly the thirty-three tools and nothing else", () => {
+    expect(Object.keys(PLUGIN_CAPABILITIES).sort()).toEqual(ALL_THIRTY_THREE_CAPABILITIES);
   });
 
   it("keeps every 001B-001D capability registered (no regression from 001E)", () => {
     for (const name of ALL_FOUNDATION_CAPABILITIES) {
       expect(PLUGIN_CAPABILITIES, name).toHaveProperty(name);
     }
+  });
+
+  it("keeps every 001E capability registered under its own scope (no regression from 002B)", () => {
+    for (const name of ALL_INTELLIGENCE_CAPABILITIES) {
+      expect(PLUGIN_CAPABILITIES, name).toHaveProperty(name);
+    }
+    expect(PLUGIN_CAPABILITIES["chapter.read"].requiredScope).toBe("chapter:read");
+    expect(PLUGIN_CAPABILITIES["continuity.scan"].requiredScope).toBe("chapter:read");
   });
 
   it("every registered capability has a known effect and scope", () => {
@@ -113,7 +134,18 @@ describe("plugin capability registry (identity + tenant slice + editorial intell
   });
 
   it("no MUTATION is ever granted by a read-only scope", () => {
-    for (const scope of ["identity:read", "workspace:read", "novel:read", "pack:read", "chapter:read", "story:read", "review:read"]) {
+    for (const scope of [
+      "identity:read",
+      "workspace:read",
+      "novel:read",
+      "pack:read",
+      "chapter:read",
+      "story:read",
+      "review:read",
+      "catalog:read",
+      "episode:read",
+      "episode_content:read",
+    ]) {
       const mutationsBehindIt = Object.entries(PLUGIN_CAPABILITIES)
         .filter(([, d]) => d.effect === "MUTATION" && d.requiredScope === scope)
         .map(([name]) => name);
@@ -121,8 +153,51 @@ describe("plugin capability registry (identity + tenant slice + editorial intell
     }
   });
 
-  it("enable allowlist covers all twenty-six and nothing else", () => {
-    expect([...PLUGIN_V1_ENABLED_CAPABILITIES].sort()).toEqual(ALL_TWENTY_SIX_CAPABILITIES);
+  // IPE-PLUGIN-002B: sixteen scopes, the first thirteen byte for byte.
+  it("adds the three catalog scopes after the thirteen existing ones, in their original order", () => {
+    expect(PLUGIN_PERMISSION_SCOPES).toEqual([
+      "identity:read",
+      "workspace:read",
+      "novel:read",
+      "pack:read",
+      "chapter:read",
+      "draft:read",
+      "draft:write",
+      "checker:read",
+      "checker:run",
+      "story:read",
+      "story:write",
+      "review:read",
+      "review:write",
+      "catalog:read",
+      "episode:read",
+      "episode_content:read",
+    ]);
+  });
+
+  it("002B tools require exactly their own scope: the catalog, the episode metadata, or the episode text", () => {
+    expect(PLUGIN_CAPABILITIES["catalog.novel.list"].requiredScope).toBe("catalog:read");
+    expect(PLUGIN_CAPABILITIES["catalog.novel.get"].requiredScope).toBe("catalog:read");
+    expect(PLUGIN_CAPABILITIES["catalog.category.list"].requiredScope).toBe("catalog:read");
+    expect(PLUGIN_CAPABILITIES["catalog.episode.list"].requiredScope).toBe("episode:read");
+    expect(PLUGIN_CAPABILITIES["catalog.episode.get"].requiredScope).toBe("episode:read");
+    expect(PLUGIN_CAPABILITIES["catalog.episode.scan"].requiredScope).toBe("episode:read");
+    // The text of an episode - paid or free - is its own scope: episode:read
+    // and catalog:read never reach it.
+    expect(PLUGIN_CAPABILITIES["catalog.episode.read"].requiredScope).toBe("episode_content:read");
+    for (const [name, definition] of Object.entries(PLUGIN_CAPABILITIES)) {
+      if (!name.startsWith("catalog.")) expect(definition.requiredScope, name).not.toMatch(/^catalog:|^episode/);
+    }
+  });
+
+  it("every 002B tool is READ_ONLY - nothing in the catalog can be changed through them", () => {
+    for (const name of ALL_CATALOG_CAPABILITIES) {
+      expect(PLUGIN_CAPABILITIES[name as keyof typeof PLUGIN_CAPABILITIES].effect, name).toBe("READ_ONLY");
+    }
+  });
+
+  it("enable allowlist covers all thirty-three and nothing else", () => {
+    expect([...PLUGIN_V1_ENABLED_CAPABILITIES].sort()).toEqual(ALL_THIRTY_THREE_CAPABILITIES);
   });
 
   // IPE-PLUGIN-001E-R1: the consent page reads this copy and this split.
@@ -244,6 +319,61 @@ describe("authorizePluginCapability", () => {
         allowed: true,
         reason: "ALLOW",
         requiredScope,
+      });
+    }
+  });
+
+  // IPE-PLUGIN-002B: the three catalog scopes do not imply each other.
+  it("allows each 002B tool with exactly its own scope", () => {
+    for (const name of ALL_CATALOG_CAPABILITIES) {
+      const requiredScope = PLUGIN_CAPABILITIES[name as keyof typeof PLUGIN_CAPABILITIES].requiredScope;
+      expect(authorizePluginCapability({ capability: name, grantedScopes: [requiredScope] }), name).toMatchObject({
+        allowed: true,
+        reason: "ALLOW",
+        requiredScope,
+      });
+    }
+  });
+
+  it("holds the episode text behind episode_content:read: catalog:read and episode:read cannot read it", () => {
+    for (const grantedScopes of [["catalog:read"], ["episode:read"], ["catalog:read", "episode:read"], ["chapter:read"]] as const) {
+      expect(
+        authorizePluginCapability({ capability: "catalog.episode.read", grantedScopes: [...grantedScopes] }),
+        grantedScopes.join(" ")
+      ).toMatchObject({ allowed: false, reason: "INSUFFICIENT_SCOPE", requiredScope: "episode_content:read" });
+    }
+  });
+
+  it("the episode text scope alone reaches no episode metadata and no catalog list", () => {
+    for (const [name, requiredScope] of [
+      ["catalog.episode.list", "episode:read"],
+      ["catalog.episode.get", "episode:read"],
+      ["catalog.episode.scan", "episode:read"],
+      ["catalog.novel.list", "catalog:read"],
+      ["catalog.novel.get", "catalog:read"],
+      ["catalog.category.list", "catalog:read"],
+    ] as const) {
+      expect(authorizePluginCapability({ capability: name, grantedScopes: ["episode_content:read"] }), name).toMatchObject({
+        allowed: false,
+        reason: "INSUFFICIENT_SCOPE",
+        requiredScope,
+      });
+    }
+  });
+
+  it("none of the thirteen existing scopes reaches a 002B tool, and no 002B scope reaches an existing tool", () => {
+    const existing = PLUGIN_PERMISSION_SCOPES.filter(scope => !/^catalog:|^episode/.test(scope));
+    for (const name of ALL_CATALOG_CAPABILITIES) {
+      expect(authorizePluginCapability({ capability: name, grantedScopes: existing }), name).toMatchObject({
+        allowed: false,
+        reason: "INSUFFICIENT_SCOPE",
+      });
+    }
+    const added = ["catalog:read", "episode:read", "episode_content:read"] as const;
+    for (const name of ALL_TWENTY_SIX_CAPABILITIES) {
+      expect(authorizePluginCapability({ capability: name, grantedScopes: [...added] }), name).toMatchObject({
+        allowed: false,
+        reason: "INSUFFICIENT_SCOPE",
       });
     }
   });

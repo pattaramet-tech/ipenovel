@@ -7,7 +7,7 @@
 //     --redirect-uri "https://chatgpt.com/connector_platform_oauth_redirect" \
 //     [--redirect-uri "..."] \
 //     [--client-id my-connector] \
-//     [--scopes "identity:read workspace:read novel:read pack:read chapter:read draft:read draft:write checker:read checker:run story:read story:write review:read review:write"]
+//     [--scopes "identity:read workspace:read novel:read pack:read chapter:read draft:read draft:write checker:read checker:run story:read story:write review:read review:write catalog:read episode:read episode_content:read"]
 //
 // Prints the clientId + client secret ONCE (the secret is stored only as a
 // sha256 hash) and exits. Requires DATABASE_URL. Run the migrations first
@@ -38,10 +38,12 @@ if (!args.name || args.redirectUris.length === 0) {
   process.exit(1);
 }
 
-// IPE-PLUGIN-001E: keep in step with PLUGIN_PERMISSION_SCOPES in
+// IPE-PLUGIN-001E / 002B: keep in step with PLUGIN_PERMISSION_SCOPES in
 // server/plugin/controlPlane.ts (the server re-checks the registry at
-// authorize time; this list only fails fast on a typo).
-const SERVER_ALLOWED_SCOPES = ["identity:read", "workspace:read", "novel:read", "pack:read", "chapter:read", "draft:read", "draft:write", "checker:read", "checker:run", "story:read", "story:write", "review:read", "review:write"];
+// authorize time; this list only fails fast on a typo). The three 002B
+// catalog scopes are accepted here for NEW clients only - an existing
+// client's allowedScopes is never widened by a script.
+const SERVER_ALLOWED_SCOPES = ["identity:read", "workspace:read", "novel:read", "pack:read", "chapter:read", "draft:read", "draft:write", "checker:read", "checker:run", "story:read", "story:write", "review:read", "review:write", "catalog:read", "episode:read", "episode_content:read"];
 const requestedScopes = (args.scopes ?? "").split(/\s+/).filter(Boolean);
 const unknownScopes = requestedScopes.filter(scope => !SERVER_ALLOWED_SCOPES.includes(scope));
 if (unknownScopes.length > 0 || requestedScopes.length === 0) {

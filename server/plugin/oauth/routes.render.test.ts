@@ -129,12 +129,16 @@ describe("buildPluginAuthorizationServerMetadata", () => {
   it("builds absolute URLs from the configured base only", () => {
     const metadata = buildPluginAuthorizationServerMetadata("https://ipenovel.com") as Record<string, unknown>;
     expect(metadata.issuer).toBe("https://ipenovel.com");
+    // IPE-PLUGIN-002B: the thirteen scopes of 001B-001E plus the three catalog read scopes.
     expect([...(metadata.scopes_supported as string[])].sort()).toEqual([
+      "catalog:read",
       "chapter:read",
       "checker:read",
       "checker:run",
       "draft:read",
       "draft:write",
+      "episode:read",
+      "episode_content:read",
       "identity:read",
       "novel:read",
       "pack:read",

@@ -124,9 +124,16 @@ describe("plugin read-only HTTP surface lock", () => {
     expect(names.size).toBe(6);
   });
 
-  it("keeps the capability registry at exactly the twenty-six tools (identity + tenant reads + 001D slice + 001E intelligence)", () => {
+  it("keeps the capability registry at exactly the thirty-three tools (identity + tenant reads + 001D slice + 001E intelligence + 002B catalog reads)", () => {
     expect([...Object.keys(PLUGIN_CAPABILITIES)].sort()).toEqual(
       [
+        "catalog.category.list",
+        "catalog.episode.get",
+        "catalog.episode.list",
+        "catalog.episode.read",
+        "catalog.episode.scan",
+        "catalog.novel.get",
+        "catalog.novel.list",
         "checker.get",
         "checker.run",
         "chapter.get",
@@ -164,7 +171,7 @@ describe("plugin read-only HTTP surface lock", () => {
     }
   });
 
-  it("keeps the mutation surface at exactly the two 001D manuscript mutations + the six 001E knowledge writes", () => {
+  it("keeps the mutation surface at exactly the two 001D manuscript mutations + the six 001E knowledge writes (002B adds reads only)", () => {
     const mutations = Object.entries(PLUGIN_CAPABILITIES).filter(([, definition]) => definition.effect === "MUTATION");
     expect(mutations.map(([name]) => name).sort()).toEqual([
       "checker.run",
@@ -176,6 +183,23 @@ describe("plugin read-only HTTP surface lock", () => {
       "story_data.upsert",
       "story_standards.set",
     ]);
+  });
+
+  it("the 002B catalog tools are reads only, behind their own three read scopes", () => {
+    const catalog = Object.entries(PLUGIN_CAPABILITIES).filter(([name]) => name.startsWith("catalog."));
+    expect(catalog.map(([name]) => name).sort()).toEqual([
+      "catalog.category.list",
+      "catalog.episode.get",
+      "catalog.episode.list",
+      "catalog.episode.read",
+      "catalog.episode.scan",
+      "catalog.novel.get",
+      "catalog.novel.list",
+    ]);
+    for (const [name, definition] of catalog) {
+      expect(definition.effect, name).toBe("READ_ONLY");
+      expect(["catalog:read", "episode:read", "episode_content:read"], name).toContain(definition.requiredScope);
+    }
   });
 
   it("never exposes any surface beyond the bounded editorial slice", () => {
