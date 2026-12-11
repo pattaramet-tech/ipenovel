@@ -4,8 +4,8 @@ import {Button} from "@/components/ui/button";
 import {Card} from "@/components/ui/card";
 import {formatAuthorMoney} from "./authorMoney";
 const labels:Record<string,string>={REFUND_EVIDENCE_LIMIT:"หลักฐานเกินขอบเขตที่ตรวจได้",REFUND_SOURCE_UNVERIFIED:"หลักฐานต้นทางไม่ครบ",UNRESOLVED_ATTRIBUTION:"เจ้าของรายได้ยังไม่ชัดเจน",INVALID_LEDGER_AMOUNT:"ยอด Ledger ไม่สมดุล",REFUND_MOVEMENT_UNVERIFIED:"หลักฐานการคืนเงินไม่ถูกต้อง",REFUND_EVIDENCE_MISSING:"ไม่พบหลักฐานที่ระบุ",WALLET_OVER_REFUND:"ยอดคืนเงินเกินยอดชำระเดิม",POINTS_OVER_REFUND:"แต้มคืนเกินแต้มที่ใช้",MULTIPLE_REFUNDS_REVIEW:"ต้องตรวจการคืนหลายครั้ง",DISCOUNT_REFUND_POLICY_REQUIRED:"ตรวจเอกสารปรับยอดตามนโยบายใหม่ (ส่วนลด/แต้ม)",PARTIAL_REFUND_POLICY_REQUIRED:"รอนโยบายคืนเงินบางส่วน — ใช้หน้าปรับยอดตามหลักฐาน",REFUND_ALREADY_ALLOCATED:"มีการปรับยอดเดิมแล้ว"};
-export default function AdminAuthorRefundAudit({accountId}:{accountId:number}){
- const [kind,setKind]=useState<"wallet"|"points">("wallet"),[id,setId]=useState(""),[selected,setSelected]=useState<{kind:"wallet"|"points";refundTransactionId:number}|null>(null);
+export default function AdminAuthorRefundAudit({accountId,initialKind="wallet"}:{accountId:number;initialKind?:"wallet"|"points"}){
+ const [kind,setKind]=useState<"wallet"|"points">(initialKind),[id,setId]=useState(""),[selected,setSelected]=useState<{kind:"wallet"|"points";refundTransactionId:number}|null>(null);
  const q=trpc.authorRegistration.refundAudit.useQuery({expectedAccountId:accountId,kind:selected?.kind??"wallet",refundTransactionId:selected?.refundTransactionId??1},{enabled:!!selected,gcTime:0,staleTime:0,retry:false,refetchOnMount:"always"});
  const data=selected&&q.data?.actorAdminId===accountId&&q.data.kind===selected.kind&&q.data.refundTransactionId===selected.refundTransactionId?q.data:null;
  const valid=/^[1-9][0-9]*$/.test(id)&&Number(id)<=2147483647;

@@ -41,3 +41,31 @@ describe("payout center projections",()=>{
  expect(filterCenter(rows,"author 2","eligible","name").map(x=>x.userId)).toEqual([2]);
  });
 });
+import {resolvePayoutRow,summarizeResolution,filterResolution} from "../../shared/authorPayoutResolution";
+describe("AUTHOR-14C resolution presentation",()=>{
+ const row=(userId:number,amountSatang:string|null,blockers:string[],eligibility:string,unsettled=0)=>resolvePayoutRow({userId,name:"Author "+userId,penName:null,amountSatang,status:"held",unpaidCount:1,blockers,activeStatus:null},eligibility,unsettled);
+ it("groups once by deterministic primary reason and retains secondary filters",()=>{
+   const rows=[row(1,"20000",["BANK_NOT_CONFIGURED","UNRECONCILED_WALLET_REFUND"],"RECONCILIATION_REQUIRED",2),row(2,"9999",["BELOW_MINIMUM_PAYOUT"],"CARRY_FORWARD"),row(3,"-5000",["NON_POSITIVE_BALANCE","BANK_NOT_CONFIGURED"],"NON_POSITIVE_BALANCE"),row(4,"10000",[],"WAITING_PAYOUT_DAY"),row(5,"0",["NON_POSITIVE_BALANCE"],"NON_POSITIVE_BALANCE",1)];
+   expect(rows.map(r=>r.resolution.status)).toEqual(["held","carry_forward","negative","waiting","unsettled"]);
+   expect(rows[0].resolution).toMatchObject({primaryReason:"UNRECONCILED_WALLET_REFUND",reasons:["UNRECONCILED_WALLET_REFUND","BANK_NOT_CONFIGURED","UNSETTLED_SALES"],unsettledSaleCount:2});
+   const s=summarizeResolution(rows);
+   expect(s.amountSatang).toBe("34999");
+   expect(s.groups.reduce((n,g)=>n+g.count,0)).toBe(5);
+   expect(s.groups.reduce((n,g)=>n+BigInt(g.amountSatang!),BigInt(0))).toBe(BigInt(34999));
+   expect(filterResolution(rows,"","all","BANK_NOT_CONFIGURED","amount_desc").map(r=>r.userId)).toEqual([1,3]);
+   expect(filterResolution(rows,"author 3","negative","BANK_NOT_CONFIGURED","name").map(r=>r.userId)).toEqual([3]);
+ });
+ it("distinguishes normal schedule, no balance and informational unclosed sales without inventing holds",()=>{
+   expect(row(1,"10000",[],"READY_FOR_APPROVAL",4).resolution).toMatchObject({status:"ready",primaryReason:"READY_FOR_APPROVAL",reasons:["READY_FOR_APPROVAL","UNSETTLED_SALES"]});
+   expect(row(2,"0",["NON_POSITIVE_BALANCE"],"NON_POSITIVE_BALANCE").resolution.status).toBe("empty");
+   expect(row(3,"9999",["BELOW_MINIMUM_PAYOUT","BANK_UNAVAILABLE"],"RECONCILIATION_REQUIRED").resolution).toMatchObject({status:"held",primaryReason:"BANK_UNAVAILABLE",reasons:["BANK_UNAVAILABLE","BELOW_MINIMUM_PAYOUT"]});
+   expect(row(4,"10000",["NEW_UNKNOWN_BLOCKER"],"RECONCILIATION_REQUIRED").resolution.primaryReason).toBe("OTHER_BLOCKER");
+   expect(row(5,"10000",["ACCOUNT_MERGE_GUARD","BANK_UNAVAILABLE"],"RECONCILIATION_REQUIRED").resolution.primaryReason).toBe("ACCOUNT_MERGE_GUARD");
+ });
+ it("never reports a truncated total, sorts exact signed integers, and deduplicates reasons",()=>{
+   const rows=[row(1,null,["PAYOUT_BATCH_LIMIT","PAYOUT_BATCH_LIMIT"],"RECONCILIATION_REQUIRED"),row(2,"9007199254740993",[],"READY_FOR_APPROVAL"),row(3,"9007199254740992",[],"READY_FOR_APPROVAL")];
+   expect(rows[0].resolution.reasons).toEqual(["PAYOUT_BATCH_LIMIT"]);
+   expect(summarizeResolution(rows)).toMatchObject({unknownCount:1,amountSatang:null,groups:expect.arrayContaining([{reason:"PAYOUT_BATCH_LIMIT",count:1,unknownCount:1,amountSatang:null},{reason:"READY_FOR_APPROVAL",count:2,unknownCount:0,amountSatang:"18014398509481985"}])});
+   expect(filterResolution(rows,"","all","all","amount_desc").map(r=>r.userId)).toEqual([2,3,1]);
+ });
+});
