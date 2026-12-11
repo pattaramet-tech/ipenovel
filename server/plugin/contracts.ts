@@ -443,7 +443,7 @@ export type PluginCatalogScanResult = {
     drafts: number;
     packages: number;
     chapters: number;
-    /** Chapter episodes mapped to a package of this novel - the intended package mapping. */
+    /** Chapter episodes a package of this novel opens through a mapping row of exactly that pair - the intended package mapping. */
     mappedChapters: number;
   };
   /** How many findings of each kind the whole scan found. */
