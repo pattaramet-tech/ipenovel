@@ -1,7 +1,12 @@
 import type { Episode, Novel } from "../../drizzle/schema";
 import * as db from "../db";
 import { withCatalogEpisodeWrite, withCatalogNovelWrite, resolveCatalogListScope } from "../authz/catalogAccess";
-import { episodeEditorRevision, validateWriterEpisode } from "../services/episodeEditorRevision";
+import { catalogNovelRevision, episodeEditorRevision, validateWriterEpisode } from "../services/episodeEditorRevision";
+import {
+  assertEpisodeMutableAsDraft,
+  EpisodeDraftMutationGuardError,
+  type EpisodeDraftMutationBlock,
+} from "../services/episodeDraftMutationGuard";
 import { isDuplicateKeyError } from "../helpers/databaseErrorClassifier";
 import type {
   PluginCatalogDraftEpisodeBatchResult,
@@ -25,8 +30,11 @@ import {
 import {
   findPluginCatalogWriteRequest,
   insertPluginCatalogWriteRequest,
+  listPluginNovelCategoryIds,
   lockPluginCatalogEpisode,
   lockPluginCatalogNovel,
+  lockPluginCategories,
+  replacePluginNovelCategories,
 } from "./store";
 
 // ---------------------------------------------------------------------------
@@ -41,7 +49,10 @@ import {
 //   idempotency     a ledger row for (account, client, tool, key) answers the
 //                   call: same arguments -> the stored answer, no second
 //                   write; different arguments -> IDEMPOTENCY_CONFLICT
-//   draft guard     an episode that is published, or ever was, is refused
+//   draft guard     an episode that is published, or ever was, is refused;
+//                   R1 adds the mutation guard on top of it - an episode that
+//                   was sold, ordered, granted, packaged, mapped, filed or
+//                   staged is refused too, on locking reads
 //   revision        the row must still hash to the revision the caller read
 //   mutation        the write itself, plus its ledger row, commit together
 //
@@ -49,8 +60,9 @@ import {
 // novel row -> episode rows. Two writers of one novel, and two retries of one
 // request, are therefore serialized on the same rows, so the checks above
 // cannot interleave with each other. Nothing here publishes, unpublishes or
-// deletes, and nothing returns episode text or a database message: a refusal
-// is a code, or a fixed sentence.
+// deletes, nothing changes who owns a novel or an episode, and nothing
+// returns episode text or a database message: a refusal is a code, or a
+// fixed sentence.
 // ---------------------------------------------------------------------------
 
 export type CatalogDraftPrincipal = { userId: number; clientId: string };
@@ -70,7 +82,53 @@ export type CatalogDraftWriteCode =
   /** This idempotency key was already used with different arguments. */
   | "IDEMPOTENCY_CONFLICT"
   /** The episode number is taken in this novel. */
-  | "EPISODE_NUMBER_CONFLICT";
+  | "EPISODE_NUMBER_CONFLICT"
+  /** A purchase, order line, cart line or package-upgrade credit names the episode. */
+  | "EPISODE_PURCHASED"
+  /** An administrator granted the episode to a reader. */
+  | "EPISODE_ENTITLED"
+  /** The episode is a package, or is mapped into one. */
+  | "EPISODE_PACKAGE"
+  /** The episode carries a legacy file. */
+  | "EPISODE_LEGACY_FILE"
+  /** The episode is staged in Writer Studio. */
+  | "EPISODE_IN_EDITORIAL_FLOW";
+
+/**
+ * Every code of the mutation guard is a conflict code of the draft tools, one
+ * to one. The record is exhaustive on purpose: a new reason in the guard
+ * fails the type-check here until it has a code to refuse with.
+ */
+const GUARD_CODE_IS_A_CONFLICT_CODE: Record<EpisodeDraftMutationBlock, CatalogDraftWriteCode> = {
+  EPISODE_NOT_DRAFT: "EPISODE_NOT_DRAFT",
+  EPISODE_PURCHASED: "EPISODE_PURCHASED",
+  EPISODE_ENTITLED: "EPISODE_ENTITLED",
+  EPISODE_PACKAGE: "EPISODE_PACKAGE",
+  EPISODE_LEGACY_FILE: "EPISODE_LEGACY_FILE",
+  EPISODE_IN_EDITORIAL_FLOW: "EPISODE_IN_EDITORIAL_FLOW",
+};
+
+/** The guard's own error, rethrown as the draft tools' refusal; anything else passes through. */
+function asCatalogDraftWriteError(error: unknown): unknown {
+  if (error instanceof EpisodeDraftMutationGuardError) {
+    return new CatalogDraftWriteError(GUARD_CODE_IS_A_CONFLICT_CODE[error.code]);
+  }
+  return error;
+}
+
+/** Only an administrator may choose a novel's byline; the account's role is read on its locked row. */
+async function assertBylineAllowed(tx: any, userId: number, authorName: string | undefined): Promise<void> {
+  if (authorName === undefined) return;
+  const actor = await db.lockUserRowForUpdate(userId, tx);
+  if (!actor || actor.role !== "admin") throw new CatalogDraftWriteError("INVALID", AUTHOR_NAME_AUTHOR);
+}
+
+/** Every named category must exist; each is locked until the transaction ends. */
+async function assertCategoriesExist(tx: any, categoryIds: readonly number[]): Promise<void> {
+  if ((await lockPluginCategories(tx, categoryIds)) !== categoryIds.length) {
+    throw new CatalogDraftWriteError("INVALID", CATEGORY_UNKNOWN);
+  }
+}
 
 export class CatalogDraftWriteError extends Error {
   constructor(
@@ -90,6 +148,9 @@ const FREE_WITH_PRICE = "A free episode carries no price: drop price, or set isF
 const BATCH_TOO_LARGE = `The batch's text is longer than ${PLUGIN_CATALOG_DRAFT_BATCH_MAX_TOTAL_CHARS} code units. Send fewer or shorter episodes.`;
 const NO_AUTHOR_NAME =
   "The account has no author name yet. Set the author name in the website's author profile before creating a novel through the plugin.";
+const CATEGORY_UNKNOWN = "A category id does not exist. List the ids with catalog.category.list.";
+const AUTHOR_NAME_AUTHOR =
+  "An author's novels carry the author name of the account. Only an administrator may set the author name of a novel.";
 
 type WriteIdentity = {
   principal: CatalogDraftPrincipal;
@@ -159,15 +220,20 @@ async function accepted<T extends { novelId: number; replayed: boolean }>(
   return answer;
 }
 
-function novelResult(novel: Novel, replayed: boolean): PluginCatalogDraftNovelResult {
+/** The answer of a novel write: the row as written, its byline and its categories. */
+async function novelResult(tx: any, novel: Novel): Promise<PluginCatalogDraftNovelResult> {
+  const categoryIds = await listPluginNovelCategoryIds(tx, novel.id);
   return {
     novelId: novel.id,
     title: novel.title,
     slug: novel.slug,
     publicationStatus: novel.publicationStatus,
     storyStatus: novel.storyStatus,
-    revision: episodeEditorRevision(novel),
-    replayed,
+    authorName: novel.author ?? "",
+    categoryIds,
+    // The same composition as catalog.novel.get reports: the row and its categories.
+    revision: catalogNovelRevision(novel, categoryIds),
+    replayed: false,
   };
 }
 
@@ -183,14 +249,16 @@ function episodeResult(row: Episode, replayed: boolean): PluginCatalogDraftEpiso
 }
 
 /**
- * The durable draft guard. An unpublish only flips isPublished, so publishedAt
- * and firstPublishedAt keep telling that the episode has been published: an
- * episode that was published and then set back to draft stays refused.
+ * The durable draft guard of R1: the row itself (never published, no legacy
+ * file, not a package) and, on locking reads, everything a reader or Writer
+ * Studio may have ever done with the episode. Throws the draft tools' own
+ * refusal code.
  */
-function assertNeverPublished(row: { isPublished: unknown; publishedAt: unknown; firstPublishedAt: unknown }) {
-  const published = row.isPublished === true || row.isPublished === 1;
-  if (published || row.publishedAt != null || row.firstPublishedAt != null) {
-    throw new CatalogDraftWriteError("EPISODE_NOT_DRAFT");
+async function assertEpisodeIsAPlainDraft(tx: any, row: Episode): Promise<void> {
+  try {
+    await assertEpisodeMutableAsDraft(tx, row);
+  } catch (error) {
+    throw asCatalogDraftWriteError(error);
   }
 }
 
@@ -271,14 +339,14 @@ function mapNovelCreateError(error: unknown): unknown {
 }
 
 // ---------------------------------------------------------------------------
-// catalog.novel.create / catalog.novel.update
+// catalog.novel.create_draft / catalog.novel.update_draft
 // ---------------------------------------------------------------------------
 
 export async function createDraftNovel(
   principal: CatalogDraftPrincipal,
   args: CatalogNovelCreateArgs
 ): Promise<PluginCatalogDraftNovelResult> {
-  const identity = identityOf("catalog.novel.create", principal, args);
+  const identity = identityOf("catalog.novel.create_draft", principal, args);
   const database = await db.getDb();
   if (!database) throw new Error("Database not available");
   return database.transaction(async (tx: any) => {
@@ -288,6 +356,11 @@ export async function createDraftNovel(
     const actor = await db.lockUserRowForUpdate(principal.userId, tx);
     if (!actor || (actor.role !== "admin" && actor.role !== "author")) {
       throw new CatalogDraftWriteError("CATALOG_FORBIDDEN");
+    }
+    // The website's rule for a byline, kept: an author's novels carry the
+    // author name of the account, so only an administrator may name one.
+    if (args.authorName !== undefined && actor.role !== "admin") {
+      throw new CatalogDraftWriteError("INVALID", AUTHOR_NAME_AUTHOR);
     }
     return accepted(identity, tx, async () => {
       let created: { id: number };
@@ -302,9 +375,15 @@ export async function createDraftNovel(
       } catch (error) {
         throw mapNovelCreateError(error);
       }
+      // Ownership never changes: the novel is the caller's; only the name shown on it may differ.
+      if (args.authorName !== undefined) await db.updateNovel(created.id, { author: args.authorName }, tx);
+      if (args.categoryIds !== undefined) {
+        await assertCategoriesExist(tx, args.categoryIds);
+        await replacePluginNovelCategories(tx, created.id, args.categoryIds);
+      }
       const novel = await lockPluginCatalogNovel(tx, created.id);
       if (!novel) throw new Error("Created novel is not readable");
-      return novelResult(novel, false);
+      return novelResult(tx, novel);
     });
   });
 }
@@ -313,30 +392,45 @@ export async function updateDraftNovel(
   principal: CatalogDraftPrincipal,
   args: CatalogNovelUpdateArgs
 ): Promise<PluginCatalogDraftNovelResult> {
-  const identity = identityOf("catalog.novel.update", principal, args);
+  const identity = identityOf("catalog.novel.update_draft", principal, args);
   const { novelId, expectedRevision, idempotencyKey: _idempotencyKey, ...changes } = args;
   if (Object.keys(changes).length === 0) throw new CatalogDraftWriteError("INVALID", NO_CHANGES);
   return withCatalogNovelWrite(principal.userId, novelId, async tx => {
     // An admin is allowed every novel by the shared rule alone, existing or not.
     const novel = await lockExistingNovel(tx, novelId);
+    // Who may write a byline is an authorization rule, so it is decided before the replay.
+    await assertBylineAllowed(tx, principal.userId, changes.authorName);
     // A retry of a key this account already used is answered from the ledger
     // before any state is looked at: the row has moved on precisely because
     // the first run applied, and that run's revision is what the retry carries.
     return accepted(identity, tx, async () => {
       if (novel.publicationStatus === "published") throw new CatalogDraftWriteError("NOVEL_NOT_DRAFT");
-      if (episodeEditorRevision(novel) !== expectedRevision) throw new CatalogDraftWriteError("REVISION_CONFLICT");
+      // The revision covers the row AND its categories (catalogNovelRevision),
+      // so a change of categories alone is guarded like any other: two
+      // writers of the same novel cannot both apply, and nothing has to be
+      // written to the row to make the revision move.
+      if (catalogNovelRevision(novel, await listPluginNovelCategoryIds(tx, novelId)) !== expectedRevision) {
+        throw new CatalogDraftWriteError("REVISION_CONFLICT");
+      }
+      const { categoryIds, authorName, ...columns } = changes;
+      const columnNames = Object.keys(columns);
+      // Rules before writes: an unknown category refuses the request as a whole.
+      if (categoryIds !== undefined) await assertCategoriesExist(tx, categoryIds);
       // A retitled novel gets the slug the website would give it.
-      const slug = changes.title === undefined ? undefined : await db.generateUniqueSlug(changes.title, novelId, tx);
-      await db.updateNovel(novelId, slug === undefined ? changes : { ...changes, slug }, tx);
+      const slug = columns.title === undefined ? undefined : await db.generateUniqueSlug(columns.title, novelId, tx);
+      if (columnNames.length > 0 || authorName !== undefined) {
+        await db.updateNovel(novelId, { ...columns, ...(slug === undefined ? {} : { slug }), ...(authorName === undefined ? {} : { author: authorName }) }, tx);
+      }
+      if (categoryIds !== undefined) await replacePluginNovelCategories(tx, novelId, categoryIds);
       const after = await lockPluginCatalogNovel(tx, novelId);
       if (!after) throw new Error("Updated novel is not readable");
-      return novelResult(after, false);
+      return novelResult(tx, after);
     });
   });
 }
 
 // ---------------------------------------------------------------------------
-// catalog.episode.create / catalog.episode.update / catalog.episode.batchCreate
+// catalog.episode.create_draft / catalog.episode.update_draft / catalog.episode.batch_create_drafts
 // ---------------------------------------------------------------------------
 
 /** An episode is written through its novel: the novel row must exist, locked - an admin is allowed every novel, existing or not, by the shared rule alone. */
@@ -350,7 +444,7 @@ export async function createDraftEpisode(
   principal: CatalogDraftPrincipal,
   args: CatalogEpisodeCreateArgs
 ): Promise<PluginCatalogDraftEpisodeResult> {
-  const identity = identityOf("catalog.episode.create", principal, args);
+  const identity = identityOf("catalog.episode.create_draft", principal, args);
   const { novelId, idempotencyKey: _idempotencyKey, ...fields } = args;
   const values = draftEpisodeValues(fields);
   return withCatalogNovelWrite(principal.userId, novelId, async tx => {
@@ -376,7 +470,7 @@ export async function updateDraftEpisode(
   principal: CatalogDraftPrincipal,
   args: CatalogEpisodeUpdateArgs
 ): Promise<PluginCatalogDraftEpisodeResult> {
-  const identity = identityOf("catalog.episode.update", principal, args);
+  const identity = identityOf("catalog.episode.update_draft", principal, args);
   const { episodeId, expectedRevision, idempotencyKey: _idempotencyKey, ...patch } = args;
   if (Object.keys(patch).length === 0) throw new CatalogDraftWriteError("INVALID", NO_CHANGES);
   // The episode write is addressed by the episode, so the shared helper reads
@@ -394,9 +488,11 @@ export async function updateDraftEpisode(
     return accepted(identity, tx, async () => {
       const row = await lockPluginCatalogEpisode(tx, episodeId);
       if (!row) throw new CatalogDraftWriteError("NOT_FOUND");
-      // The draft guard comes before the revision: a published episode is refused
+      // The draft guard comes before the revision: a protected episode is refused
       // whatever revision the caller holds, so the answer does not depend on it.
-      assertNeverPublished(row);
+      // It reads the reader's tables with locking reads (R1): an entitlement that
+      // is being committed for this episode waits for this transaction.
+      await assertEpisodeIsAPlainDraft(tx, row);
       if (episodeEditorRevision(row) !== expectedRevision) throw new CatalogDraftWriteError("REVISION_CONFLICT");
       const terms = patchedSaleTerms(row, patch);
       if (patch.episodeNumber !== undefined || patch.title !== undefined) {
@@ -433,7 +529,7 @@ export async function batchCreateDraftEpisodes(
   principal: CatalogDraftPrincipal,
   args: CatalogEpisodeBatchCreateArgs
 ): Promise<PluginCatalogDraftEpisodeBatchResult> {
-  const identity = identityOf("catalog.episode.batchCreate", principal, args);
+  const identity = identityOf("catalog.episode.batch_create_drafts", principal, args);
   const { novelId, episodes, idempotencyKey: _idempotencyKey } = args;
   if (catalogDraftBatchTotalChars(episodes) > PLUGIN_CATALOG_DRAFT_BATCH_MAX_TOTAL_CHARS) {
     throw new CatalogDraftWriteError("INVALID", BATCH_TOO_LARGE);

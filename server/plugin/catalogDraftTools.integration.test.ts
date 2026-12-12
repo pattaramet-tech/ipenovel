@@ -66,11 +66,11 @@ const PUBLIC_BASE_URL = "https://ipenovel.example";
 const METADATA_URL = `${PUBLIC_BASE_URL}/.well-known/oauth-protected-resource/api/plugin/mcp`;
 
 const DRAFT_TOOLS: Record<string, "catalog:write" | "episode:write"> = {
-  "catalog.novel.create": "catalog:write",
-  "catalog.novel.update": "catalog:write",
-  "catalog.episode.create": "episode:write",
-  "catalog.episode.update": "episode:write",
-  "catalog.episode.batchCreate": "episode:write",
+  "catalog.novel.create_draft": "catalog:write",
+  "catalog.novel.update_draft": "catalog:write",
+  "catalog.episode.create_draft": "episode:write",
+  "catalog.episode.update_draft": "episode:write",
+  "catalog.episode.batch_create_drafts": "episode:write",
 };
 
 const TEXT_SENTINEL = "เนื้อหาลับ-SECRET-TEXT-SENTINEL";
@@ -284,13 +284,13 @@ describe("002C scope challenge - catalog:write and episode:write", () => {
   /** Valid arguments for each write against the admin's draft novel. */
   const argumentsFor = (name: string, episodeId = UNKNOWN_EPISODE, revision = "a".repeat(64)): Record<string, unknown> => {
     switch (name) {
-      case "catalog.novel.create":
+      case "catalog.novel.create_draft":
         return { title: `นิยายใหม่ ${tag}`, idempotencyKey: key("scope") };
-      case "catalog.novel.update":
+      case "catalog.novel.update_draft":
         return { novelId: f.draftAdmin, expectedRevision: revision, title: `เปลี่ยนชื่อ ${tag}`, idempotencyKey: key("scope") };
-      case "catalog.episode.create":
+      case "catalog.episode.create_draft":
         return { novelId: f.draftAdmin, episodeNumber: `s-${keyCounter}`, title: "ตอนใหม่", idempotencyKey: key("scope") };
-      case "catalog.episode.update":
+      case "catalog.episode.update_draft":
         return { episodeId, expectedRevision: revision, title: "เปลี่ยนชื่อ", idempotencyKey: key("scope") };
       default:
         return { novelId: f.draftAdmin, episodes: [{ episodeNumber: `s-${keyCounter}`, title: "ตอนใหม่" }], idempotencyKey: key("scope") };
@@ -361,13 +361,13 @@ describe("002C scope challenge - catalog:write and episode:write", () => {
   it("a link granted before 002C reaches the writes only through a NEW consent, and its old token is never widened", async () => {
     const old = await consent(f.admin, f.upgradeClient, SIXTEEN_SCOPES, "approve", "002C");
     expect(sortedScopes(old.scope)).toEqual(sortedScopes(SIXTEEN_SCOPES));
-    const refused = await callTool(old.accessToken, "catalog.episode.create", argumentsFor("catalog.episode.create"));
+    const refused = await callTool(old.accessToken, "catalog.episode.create_draft", argumentsFor("catalog.episode.create_draft"));
     expect(scopeDenialOf(refused)).toEqual({ code: "INSUFFICIENT_SCOPE", requiredScope: "episode:write" });
 
     const upgraded = await consent(f.admin, f.upgradeClient, ALL_SCOPES, "approve", "002C");
     expect(sortedScopes(upgraded.scope)).toEqual(sortedScopes(ALL_SCOPES));
     expect(upgraded.accessToken).not.toBe(old.accessToken);
-    const result = episodeOf(await ok(upgraded.accessToken, "catalog.episode.create", {
+    const result = episodeOf(await ok(upgraded.accessToken, "catalog.episode.create_draft", {
       novelId: f.draftAdmin,
       episodeNumber: `up-${tag}`,
       title: "ตอนหลังอัปเกรด",
@@ -376,7 +376,7 @@ describe("002C scope challenge - catalog:write and episode:write", () => {
     expect(result.replayed).toBe(false);
 
     // The old token is still refused, and a token refreshed from the old link inherits its sixteen scopes.
-    expect(scopeDenialOf(await callTool(old.accessToken, "catalog.episode.create", argumentsFor("catalog.episode.create")))).toEqual({
+    expect(scopeDenialOf(await callTool(old.accessToken, "catalog.episode.create_draft", argumentsFor("catalog.episode.create_draft")))).toEqual({
       code: "INSUFFICIENT_SCOPE",
       requiredScope: "episode:write",
     });
@@ -384,7 +384,7 @@ describe("002C scope challenge - catalog:write and episode:write", () => {
     expect(refreshed.status).toBe(200);
     expect(sortedScopes(String(refreshed.body.scope))).toEqual(sortedScopes(SIXTEEN_SCOPES));
     expect(
-      scopeDenialOf(await callTool(String(refreshed.body.access_token), "catalog.episode.create", argumentsFor("catalog.episode.create")))
+      scopeDenialOf(await callTool(String(refreshed.body.access_token), "catalog.episode.create_draft", argumentsFor("catalog.episode.create_draft")))
     ).toEqual({ code: "INSUFFICIENT_SCOPE", requiredScope: "episode:write" });
   });
 });
@@ -395,7 +395,7 @@ describe("002C scope challenge - catalog:write and episode:write", () => {
 
 describe("002C authorization - the catalog rule, decided on locked rows", () => {
   it("an author writes their own draft novel; another author gets NOT_FOUND for every write against it, and nothing changes", async () => {
-    const own = novelOf(await ok(f.grantAuthorA, "catalog.novel.update", {
+    const own = novelOf(await ok(f.grantAuthorA, "catalog.novel.update_draft", {
       novelId: f.draftA,
       expectedRevision: await novelRevision(f.grantAuthorA, f.draftA),
       description: "เรื่องย่อที่ A แก้เอง",
@@ -406,9 +406,9 @@ describe("002C authorization - the catalog rule, decided on locked rows", () => 
     const revision = await novelRevision(f.grantAuthorA, f.draftA);
     const before = await novelRow(f.draftA);
     const other = [
-      await callTool(f.grantAuthorB, "catalog.novel.update", { novelId: f.draftA, expectedRevision: revision, title: "ของ B", idempotencyKey: key("x") }),
-      await callTool(f.grantAuthorB, "catalog.episode.create", { novelId: f.draftA, episodeNumber: `b-${tag}`, title: "ของ B", idempotencyKey: key("x") }),
-      await callTool(f.grantAuthorB, "catalog.episode.batchCreate", { novelId: f.draftA, episodes: [{ episodeNumber: `bb-${tag}`, title: "ของ B" }], idempotencyKey: key("x") }),
+      await callTool(f.grantAuthorB, "catalog.novel.update_draft", { novelId: f.draftA, expectedRevision: revision, title: "ของ B", idempotencyKey: key("x") }),
+      await callTool(f.grantAuthorB, "catalog.episode.create_draft", { novelId: f.draftA, episodeNumber: `b-${tag}`, title: "ของ B", idempotencyKey: key("x") }),
+      await callTool(f.grantAuthorB, "catalog.episode.batch_create_drafts", { novelId: f.draftA, episodes: [{ episodeNumber: `bb-${tag}`, title: "ของ B" }], idempotencyKey: key("x") }),
     ];
     for (const read of other) {
       expect(read.marker).toBe("NOT_FOUND");
@@ -422,10 +422,10 @@ describe("002C authorization - the catalog rule, decided on locked rows", () => 
 
   it("an author cannot edit another author's episode, even with its current revision", async () => {
     const created = episodeOf(
-      await ok(f.grantAuthorA, "catalog.episode.create", { novelId: f.draftA, episodeNumber: `a-${tag}`, title: "ของ A", idempotencyKey: key("a1") })
+      await ok(f.grantAuthorA, "catalog.episode.create_draft", { novelId: f.draftA, episodeNumber: `a-${tag}`, title: "ของ A", idempotencyKey: key("a1") })
     );
     const revision = await episodeRevision(f.grantAuthorA, created.novelId, created.episodeId);
-    const read = await callTool(f.grantAuthorB, "catalog.episode.update", {
+    const read = await callTool(f.grantAuthorB, "catalog.episode.update_draft", {
       episodeId: created.episodeId,
       expectedRevision: revision,
       title: "ของ B",
@@ -437,11 +437,11 @@ describe("002C authorization - the catalog rule, decided on locked rows", () => 
 
   it("an account that is neither admin nor author is refused every write at the protocol level - it holds all eighteen scopes", async () => {
     const writes: Array<[string, Record<string, unknown>]> = [
-      ["catalog.novel.create", { title: "ของ user", idempotencyKey: key("u") }],
-      ["catalog.novel.update", { novelId: f.draftA, expectedRevision: "a".repeat(64), title: "ของ user", idempotencyKey: key("u") }],
-      ["catalog.episode.create", { novelId: f.draftA, episodeNumber: `u-${tag}`, title: "ของ user", idempotencyKey: key("u") }],
-      ["catalog.episode.update", { episodeId: UNKNOWN_EPISODE, expectedRevision: "a".repeat(64), title: "ของ user", idempotencyKey: key("u") }],
-      ["catalog.episode.batchCreate", { novelId: f.draftA, episodes: [{ episodeNumber: `uu-${tag}`, title: "ของ user" }], idempotencyKey: key("u") }],
+      ["catalog.novel.create_draft", { title: "ของ user", idempotencyKey: key("u") }],
+      ["catalog.novel.update_draft", { novelId: f.draftA, expectedRevision: "a".repeat(64), title: "ของ user", idempotencyKey: key("u") }],
+      ["catalog.episode.create_draft", { novelId: f.draftA, episodeNumber: `u-${tag}`, title: "ของ user", idempotencyKey: key("u") }],
+      ["catalog.episode.update_draft", { episodeId: UNKNOWN_EPISODE, expectedRevision: "a".repeat(64), title: "ของ user", idempotencyKey: key("u") }],
+      ["catalog.episode.batch_create_drafts", { novelId: f.draftA, episodes: [{ episodeNumber: `uu-${tag}`, title: "ของ user" }], idempotencyKey: key("u") }],
     ];
     for (const [name, args] of writes) {
       const read = await callTool(f.grantPlain, name, args);
@@ -456,11 +456,11 @@ describe("002C authorization - the catalog rule, decided on locked rows", () => 
 
   it("an admin may write any draft novel - another author's included - but not a published one", async () => {
     const episode = episodeOf(
-      await ok(f.grantAdmin, "catalog.episode.create", { novelId: f.draftA, episodeNumber: `adm-${tag}`, title: "ที่ admin สร้าง", idempotencyKey: key("adm") })
+      await ok(f.grantAdmin, "catalog.episode.create_draft", { novelId: f.draftA, episodeNumber: `adm-${tag}`, title: "ที่ admin สร้าง", idempotencyKey: key("adm") })
     );
     expect(episode.novelId).toBe(f.draftA);
     const novel = novelOf(
-      await ok(f.grantAdmin, "catalog.novel.update", {
+      await ok(f.grantAdmin, "catalog.novel.update_draft", {
         novelId: f.draftA,
         expectedRevision: await novelRevision(f.grantAdmin, f.draftA),
         storyStatus: "finished",
@@ -469,7 +469,7 @@ describe("002C authorization - the catalog rule, decided on locked rows", () => 
     );
     expect(novel.storyStatus).toBe("finished");
 
-    const published = await callTool(f.grantAdmin, "catalog.novel.update", {
+    const published = await callTool(f.grantAdmin, "catalog.novel.update_draft", {
       novelId: f.publishedA,
       expectedRevision: await novelRevision(f.grantAdmin, f.publishedA),
       title: "แก้นิยายที่เผยแพร่แล้ว",
@@ -480,20 +480,20 @@ describe("002C authorization - the catalog rule, decided on locked rows", () => 
   });
 
   it("an unknown novel or episode is NOT_FOUND, the same as one outside the caller's scope", async () => {
-    const admin = await callTool(f.grantAdmin, "catalog.episode.create", { novelId: UNKNOWN_NOVEL, episodeNumber: `n-${tag}`, title: "ไม่มีนิยาย", idempotencyKey: key("n") });
+    const admin = await callTool(f.grantAdmin, "catalog.episode.create_draft", { novelId: UNKNOWN_NOVEL, episodeNumber: `n-${tag}`, title: "ไม่มีนิยาย", idempotencyKey: key("n") });
     expect(admin.marker).toBe("NOT_FOUND");
     // episodes.novelId has no foreign key: a write into a novel that does not exist must not leave an orphan row.
     expect(await getTestDb().select({ id: episodes.id }).from(episodes).where(eq(episodes.novelId, UNKNOWN_NOVEL))).toEqual([]);
-    const adminBatch = await callTool(f.grantAdmin, "catalog.episode.batchCreate", {
+    const adminBatch = await callTool(f.grantAdmin, "catalog.episode.batch_create_drafts", {
       novelId: UNKNOWN_NOVEL,
       episodes: [{ episodeNumber: `nn-${tag}`, title: "ไม่มีนิยาย" }],
       idempotencyKey: key("n"),
     });
     expect(adminBatch.marker).toBe("NOT_FOUND");
     expect(await getTestDb().select({ id: episodes.id }).from(episodes).where(eq(episodes.novelId, UNKNOWN_NOVEL))).toEqual([]);
-    const update = await callTool(f.grantAdmin, "catalog.episode.update", { episodeId: UNKNOWN_EPISODE, expectedRevision: "a".repeat(64), title: "ไม่มีตอน", idempotencyKey: key("n") });
+    const update = await callTool(f.grantAdmin, "catalog.episode.update_draft", { episodeId: UNKNOWN_EPISODE, expectedRevision: "a".repeat(64), title: "ไม่มีตอน", idempotencyKey: key("n") });
     expect(update.marker).toBe("NOT_FOUND");
-    const foreign = await callTool(f.grantAuthorA, "catalog.episode.create", { novelId: f.draftB, episodeNumber: `n-${tag}`, title: "นิยายคนอื่น", idempotencyKey: key("n") });
+    const foreign = await callTool(f.grantAuthorA, "catalog.episode.create_draft", { novelId: f.draftB, episodeNumber: `n-${tag}`, title: "นิยายคนอื่น", idempotencyKey: key("n") });
     expect(foreign.marker).toBe("NOT_FOUND");
     // The two answers are the same result, byte for byte: nothing tells them apart.
     expect(JSON.parse(update.wire).result).toEqual(JSON.parse(foreign.wire).result);
@@ -504,25 +504,25 @@ describe("002C authorization - the catalog rule, decided on locked rows", () => 
   it("the role is read from the database at the write: a token issued to an author stops writing the moment the account is demoted", async () => {
     await getTestDb().update(users).set({ role: "user" }).where(eq(users.id, f.authorA.id));
     try {
-      const demoted = await callTool(f.grantAuthorA, "catalog.episode.create", { novelId: f.draftA, episodeNumber: `dem-${tag}`, title: "หลังถูกปลด", idempotencyKey: key("dem") });
+      const demoted = await callTool(f.grantAuthorA, "catalog.episode.create_draft", { novelId: f.draftA, episodeNumber: `dem-${tag}`, title: "หลังถูกปลด", idempotencyKey: key("dem") });
       expect(demoted.errorCode).toBe("CATALOG_FORBIDDEN");
     } finally {
       await getTestDb().update(users).set({ role: "author" }).where(eq(users.id, f.authorA.id));
     }
     const again = episodeOf(
-      await ok(f.grantAuthorA, "catalog.episode.create", { novelId: f.draftA, episodeNumber: `dem-${tag}`, title: "หลังได้สิทธิ์คืน", idempotencyKey: key("dem") })
+      await ok(f.grantAuthorA, "catalog.episode.create_draft", { novelId: f.draftA, episodeNumber: `dem-${tag}`, title: "หลังได้สิทธิ์คืน", idempotencyKey: key("dem") })
     );
     expect(again.replayed).toBe(false);
   });
 
   it("ownership is read from the database at the write: a novel that changed hands is no longer writable by its former author", async () => {
     const created = episodeOf(
-      await ok(f.grantAuthorA, "catalog.episode.create", { novelId: f.draftA, episodeNumber: `hand-${tag}`, title: "ก่อนย้ายเจ้าของ", idempotencyKey: key("hand") })
+      await ok(f.grantAuthorA, "catalog.episode.create_draft", { novelId: f.draftA, episodeNumber: `hand-${tag}`, title: "ก่อนย้ายเจ้าของ", idempotencyKey: key("hand") })
     );
     const revision = await episodeRevision(f.grantAuthorA, created.novelId, created.episodeId);
     await getTestDb().update(novels).set({ authorUserId: f.authorB.id }).where(eq(novels.id, f.draftA));
     try {
-      const former = await callTool(f.grantAuthorA, "catalog.episode.update", { episodeId: created.episodeId, expectedRevision: revision, title: "อดีตเจ้าของ", idempotencyKey: key("hand") });
+      const former = await callTool(f.grantAuthorA, "catalog.episode.update_draft", { episodeId: created.episodeId, expectedRevision: revision, title: "อดีตเจ้าของ", idempotencyKey: key("hand") });
       expect(former.marker).toBe("NOT_FOUND");
       expect((await episodeRow(created.episodeId)).title).toBe("ก่อนย้ายเจ้าของ");
     } finally {
@@ -532,13 +532,13 @@ describe("002C authorization - the catalog rule, decided on locked rows", () => 
 });
 
 // ---------------------------------------------------------------------------
-// 3a. catalog.novel.create
+// 3a. catalog.novel.create_draft
 // ---------------------------------------------------------------------------
 
-describe("catalog.novel.create", () => {
+describe("catalog.novel.create_draft", () => {
   it("creates an UNPUBLISHED novel owned by the caller, under the account's own author name, and answers with its identity and revision", async () => {
     const args = { title: `  นิยายร่างของ A ${tag}  `, description: "เรื่องย่อร่าง", storyStatus: "ongoing", idempotencyKey: key("nc") };
-    const result = novelOf(await ok(f.grantAuthorA, "catalog.novel.create", args));
+    const result = novelOf(await ok(f.grantAuthorA, "catalog.novel.create_draft", args));
     createdNovelIds.push(result.novelId);
     expect(result).toMatchObject({ title: `นิยายร่างของ A ${tag}`, publicationStatus: "archived", storyStatus: "ongoing", replayed: false });
     expect(result.slug.length).toBeGreaterThan(0);
@@ -561,7 +561,7 @@ describe("catalog.novel.create", () => {
   });
 
   it("honours storyStatus, and an admin creating a novel becomes its author too", async () => {
-    const result = novelOf(await ok(f.grantAdmin, "catalog.novel.create", { title: `นิยายของ admin ${tag}`, storyStatus: "finished", idempotencyKey: key("nc") }));
+    const result = novelOf(await ok(f.grantAdmin, "catalog.novel.create_draft", { title: `นิยายของ admin ${tag}`, storyStatus: "finished", idempotencyKey: key("nc") }));
     createdNovelIds.push(result.novelId);
     expect(result.storyStatus).toBe("finished");
     expect((await novelRow(result.novelId)).authorUserId).toBe(f.admin.id);
@@ -569,18 +569,19 @@ describe("catalog.novel.create", () => {
 
   it("records the write on the ledger: one row, keyed by account + client + tool + key, holding a hash and the answer - never the arguments", async () => {
     const args = { title: `นิยายที่บันทึก ${tag}`, description: `คำโปรย์ ${TEXT_SENTINEL}`, idempotencyKey: key("ledger") };
-    const result = novelOf(await ok(f.grantAuthorA, "catalog.novel.create", args));
+    const result = novelOf(await ok(f.grantAuthorA, "catalog.novel.create_draft", args));
     createdNovelIds.push(result.novelId);
     const rows = await ledgerRows(f.authorA.id);
-    const mine = rows.find(row => row.capability === "catalog.novel.create" && row.idempotencyKey === args.idempotencyKey);
+    const mine = rows.find(row => row.capability === "catalog.novel.create_draft" && row.idempotencyKey === args.idempotencyKey);
     expect(mine).toBeDefined();
     expect(mine!.actorUserId).toBe(f.authorA.id);
     expect(mine!.clientId.length).toBeGreaterThan(0);
     expect(mine!.novelId).toBe(result.novelId);
     expect(mine!.payloadSha256).toMatch(/^[0-9a-f]{64}$/);
-    // The stored answer is what the first call returned, without the replay flag - identity and revision, nothing more.
+    // The stored answer is what the first call returned, without the replay flag: identity, byline,
+    // categories and revision - nothing that was sent as prose (the description is not on it either).
     expect(Object.keys(JSON.parse(mine!.responseJson) as Record<string, unknown>).sort()).toEqual(
-      ["novelId", "publicationStatus", "revision", "slug", "storyStatus", "title"].sort()
+      ["authorName", "categoryIds", "novelId", "publicationStatus", "revision", "slug", "storyStatus", "title"].sort()
     );
     expect(JSON.parse(mine!.responseJson)).toEqual({ ...result, replayed: undefined });
     // The arguments as such are never stored: the blurb is not on the ledger.
@@ -604,7 +605,7 @@ describe("catalog.novel.create", () => {
     }
     expect(stripped).toBe(true);
     const token = (await consent(nameless, await harness.createTestPluginClient(`identity:read catalog:write`), `identity:read catalog:write`, "approve", "002C")).accessToken;
-    const read = await callTool(token, "catalog.novel.create", { title: `นิยายที่ไม่มีชื่อ ${tag}`, idempotencyKey: key("nameless") });
+    const read = await callTool(token, "catalog.novel.create_draft", { title: `นิยายที่ไม่มีชื่อ ${tag}`, idempotencyKey: key("nameless") });
     expect(read.errorCode).toBe("INVALID_PARAMS");
     expect(pluginTestErrorMessage(read)).toBe(
       "The account has no author name yet. Set the author name in the website's author profile before creating a novel through the plugin."
@@ -616,7 +617,7 @@ describe("catalog.novel.create", () => {
 
   it("takes no argument the website keeps for itself: publication status, ownership, the byline or a cover", async () => {
     for (const extra of [{ publicationStatus: "published" }, { authorUserId: f.authorB.id }, { author: "คนอื่น" }, { coverImageUrl: "https://x/c.jpg" }, { slug: "chosen-slug" }]) {
-      const read = await callTool(f.grantAuthorA, "catalog.novel.create", { title: `ไม่รับฟิลด์นี้ ${tag}`, idempotencyKey: key("strict"), ...extra });
+      const read = await callTool(f.grantAuthorA, "catalog.novel.create_draft", { title: `ไม่รับฟิลด์นี้ ${tag}`, idempotencyKey: key("strict"), ...extra });
       expect(read.errorCode, JSON.stringify(extra)).toBe("INVALID_PARAMS");
     }
     const found = await getTestDb().select({ id: novels.id }).from(novels).where(eq(novels.title, `ไม่รับฟิลด์นี้ ${tag}`));
@@ -625,15 +626,15 @@ describe("catalog.novel.create", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 3b. catalog.novel.update
+// 3b. catalog.novel.update_draft
 // ---------------------------------------------------------------------------
 
-describe("catalog.novel.update", () => {
+describe("catalog.novel.update_draft", () => {
   let draft = 0;
   let firstRevision = "";
 
   beforeAll(async () => {
-    const result = novelOf(await ok(f.grantAuthorB, "catalog.novel.create", { title: `นิยายที่จะแก้ ${tag}`, description: "เดิม", idempotencyKey: key("nu") }));
+    const result = novelOf(await ok(f.grantAuthorB, "catalog.novel.create_draft", { title: `นิยายที่จะแก้ ${tag}`, description: "เดิม", idempotencyKey: key("nu") }));
     draft = result.novelId;
     createdNovelIds.push(draft);
     firstRevision = result.revision;
@@ -642,7 +643,7 @@ describe("catalog.novel.update", () => {
   it("changes the named fields, follows a new title with a new slug, and answers with the revision to use next", async () => {
     const oldSlug = (await novelRow(draft)).slug;
     const result = novelOf(
-      await ok(f.grantAuthorB, "catalog.novel.update", { novelId: draft, expectedRevision: firstRevision, title: `นิยายที่แก้แล้ว ${tag}`, description: "ใหม่", idempotencyKey: key("nu") })
+      await ok(f.grantAuthorB, "catalog.novel.update_draft", { novelId: draft, expectedRevision: firstRevision, title: `นิยายที่แก้แล้ว ${tag}`, description: "ใหม่", idempotencyKey: key("nu") })
     );
     expect(result.replayed).toBe(false);
     expect(result.revision).not.toBe(firstRevision);
@@ -652,7 +653,7 @@ describe("catalog.novel.update", () => {
     expect(row).toMatchObject({ title: `นิยายที่แก้แล้ว ${tag}`, slug: result.slug, description: "ใหม่", storyStatus: "ongoing", publicationStatus: "archived" });
     expect(await novelRevision(f.grantAuthorB, draft)).toBe(result.revision);
 
-    const status = novelOf(await ok(f.grantAuthorB, "catalog.novel.update", { novelId: draft, expectedRevision: result.revision, storyStatus: "finished", idempotencyKey: key("nu") }));
+    const status = novelOf(await ok(f.grantAuthorB, "catalog.novel.update_draft", { novelId: draft, expectedRevision: result.revision, storyStatus: "finished", idempotencyKey: key("nu") }));
     expect(status.storyStatus).toBe("finished");
     // Only the named field moved.
     expect((await novelRow(draft)).description).toBe("ใหม่");
@@ -661,19 +662,19 @@ describe("catalog.novel.update", () => {
   it("refuses a revision the row no longer has, and changes nothing", async () => {
     const current = await novelRevision(f.grantAuthorB, draft);
     const before = await novelRow(draft);
-    const stale = await callTool(f.grantAuthorB, "catalog.novel.update", { novelId: draft, expectedRevision: firstRevision, title: "ด้วยรีวิชันเก่า", idempotencyKey: key("stale") });
+    const stale = await callTool(f.grantAuthorB, "catalog.novel.update_draft", { novelId: draft, expectedRevision: firstRevision, title: "ด้วยรีวิชันเก่า", idempotencyKey: key("stale") });
     expect(stale.marker).toBe("CONFLICT");
     expect(stale.result).toEqual({ code: "REVISION_CONFLICT" });
     expect(await novelRow(draft)).toEqual(before);
     // A made-up revision is the same refusal.
-    const forged = await callTool(f.grantAuthorB, "catalog.novel.update", { novelId: draft, expectedRevision: "0".repeat(64), title: "รีวิชันปลอม", idempotencyKey: key("stale") });
+    const forged = await callTool(f.grantAuthorB, "catalog.novel.update_draft", { novelId: draft, expectedRevision: "0".repeat(64), title: "รีวิชันปลอม", idempotencyKey: key("stale") });
     expect(forged.result).toEqual({ code: "REVISION_CONFLICT" });
     expect(await novelRow(draft)).toEqual(before);
     expect(current.length).toBe(64);
   });
 
   it("refuses a published novel, whoever the caller is", async () => {
-    const owner = await callTool(f.grantAuthorA, "catalog.novel.update", {
+    const owner = await callTool(f.grantAuthorA, "catalog.novel.update_draft", {
       novelId: f.publishedA,
       expectedRevision: await novelRevision(f.grantAuthorA, f.publishedA),
       title: "แก้นิยายที่เผยแพร่",
@@ -682,7 +683,7 @@ describe("catalog.novel.update", () => {
     expect(owner.marker).toBe("CONFLICT");
     expect(owner.result).toEqual({ code: "NOVEL_NOT_DRAFT" });
     expect(owner.wire).not.toContain("NOVEL_PUBLISH");
-    const admin = await callTool(f.grantAdmin, "catalog.novel.update", {
+    const admin = await callTool(f.grantAdmin, "catalog.novel.update_draft", {
       novelId: f.publishedAdmin,
       expectedRevision: await novelRevision(f.grantAdmin, f.publishedAdmin),
       description: "admin ก็ไม่ได้",
@@ -694,10 +695,10 @@ describe("catalog.novel.update", () => {
 
   it("takes no field it does not have, and no empty change", async () => {
     const revision = await novelRevision(f.grantAuthorB, draft);
-    const publication = await callTool(f.grantAuthorB, "catalog.novel.update", { novelId: draft, expectedRevision: revision, publicationStatus: "published", idempotencyKey: key("nu") });
+    const publication = await callTool(f.grantAuthorB, "catalog.novel.update_draft", { novelId: draft, expectedRevision: revision, publicationStatus: "published", idempotencyKey: key("nu") });
     expect(publication.errorCode).toBe("INVALID_PARAMS");
     expect(pluginTestErrorMessage(publication)).toContain("publicationStatus");
-    const nothing = await callTool(f.grantAuthorB, "catalog.novel.update", { novelId: draft, expectedRevision: revision, idempotencyKey: key("nu") });
+    const nothing = await callTool(f.grantAuthorB, "catalog.novel.update_draft", { novelId: draft, expectedRevision: revision, idempotencyKey: key("nu") });
     expect(nothing.errorCode).toBe("INVALID_PARAMS");
     expect(pluginTestErrorMessage(nothing)).toBe("Name at least one field to change.");
     expect((await novelRow(draft)).publicationStatus).toBe("archived");
@@ -705,11 +706,11 @@ describe("catalog.novel.update", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 3c. catalog.episode.create
+// 3c. catalog.episode.create_draft
 // ---------------------------------------------------------------------------
 
-describe("catalog.episode.create", () => {
-  const create = (args: Record<string, unknown>) => ok(f.grantAuthorB, "catalog.episode.create", { novelId: f.draftB, ...args });
+describe("catalog.episode.create_draft", () => {
+  const create = (args: Record<string, unknown>) => ok(f.grantAuthorB, "catalog.episode.create_draft", { novelId: f.draftB, ...args });
 
   it("creates an UNPUBLISHED chapter draft with the given text, free by default, and answers with the revision the read tools report", async () => {
     const result = episodeOf(await create({ episodeNumber: `c1-${tag}`, title: "ตอนแรกของร่าง", description: "คำโปรย์", content: `เนื้อหา ${TEXT_SENTINEL} 👍🏽`, idempotencyKey: key("ec") }));
@@ -755,7 +756,7 @@ describe("catalog.episode.create", () => {
     ];
     const before = await episodeCount(f.draftB);
     for (const [args, sentence] of refused) {
-      const read = await callTool(f.grantAuthorB, "catalog.episode.create", { novelId: f.draftB, ...args, idempotencyKey: key("bad") });
+      const read = await callTool(f.grantAuthorB, "catalog.episode.create_draft", { novelId: f.draftB, ...args, idempotencyKey: key("bad") });
       expect(read.errorCode, String(args.title)).toBe("INVALID_PARAMS");
       expect(pluginTestErrorMessage(read), String(args.title)).toContain(sentence);
     }
@@ -769,15 +770,15 @@ describe("catalog.episode.create", () => {
     await insertEpisode(f.draftB, publishedNumber, true);
     const before = await episodeCount(f.draftB);
     for (const number of [`c7-${tag}`]) {
-      const same = await callTool(f.grantAuthorB, "catalog.episode.create", { novelId: f.draftB, episodeNumber: number, title: "เลขซ้ำ", idempotencyKey: key("dup") });
+      const same = await callTool(f.grantAuthorB, "catalog.episode.create_draft", { novelId: f.draftB, episodeNumber: number, title: "เลขซ้ำ", idempotencyKey: key("dup") });
       expect(same.marker).toBe("CONFLICT");
       expect(same.result).toEqual({ code: "EPISODE_NUMBER_CONFLICT" });
     }
-    const onPublished = await callTool(f.grantAuthorB, "catalog.episode.create", { novelId: f.draftB, episodeNumber: publishedNumber, title: "ทับตอนที่เผยแพร่", idempotencyKey: key("dup") });
+    const onPublished = await callTool(f.grantAuthorB, "catalog.episode.create_draft", { novelId: f.draftB, episodeNumber: publishedNumber, title: "ทับตอนที่เผยแพร่", idempotencyKey: key("dup") });
     expect(onPublished.result).toEqual({ code: "EPISODE_NUMBER_CONFLICT" });
     // Aliases: 009 and 9 are one number.
     await insertEpisode(f.draftB, "9", false);
-    const alias = await callTool(f.grantAuthorB, "catalog.episode.create", { novelId: f.draftB, episodeNumber: "009", title: "เลขแฝง", idempotencyKey: key("dup") });
+    const alias = await callTool(f.grantAuthorB, "catalog.episode.create_draft", { novelId: f.draftB, episodeNumber: "009", title: "เลขแฝง", idempotencyKey: key("dup") });
     expect(alias.result).toEqual({ code: "EPISODE_NUMBER_CONFLICT" });
     expect(await episodeCount(f.draftB)).toBe(before + 1);
     expect((await episodeRow(first.episodeId)).title).toBe("เลขที่ใช้แล้ว");
@@ -785,10 +786,10 @@ describe("catalog.episode.create", () => {
 
   it("takes no publication field: nothing a caller sends can publish the draft or stamp a date on it", async () => {
     for (const extra of [{ isPublished: true }, { publishedAt: "2026-01-01T00:00:00.000Z" }, { firstPublishedAt: null }, { saleMode: "package" }, { wordCount: 5 }, { id: 99 }]) {
-      const read = await callTool(f.grantAuthorB, "catalog.episode.create", { novelId: f.draftB, episodeNumber: `c9-${tag}`, title: "ไม่รับฟิลด์นี้", idempotencyKey: key("strict"), ...extra });
+      const read = await callTool(f.grantAuthorB, "catalog.episode.create_draft", { novelId: f.draftB, episodeNumber: `c9-${tag}`, title: "ไม่รับฟิลด์นี้", idempotencyKey: key("strict"), ...extra });
       expect(read.errorCode, JSON.stringify(extra)).toBe("INVALID_PARAMS");
     }
-    const tooLong = await callTool(f.grantAuthorB, "catalog.episode.create", { novelId: f.draftB, episodeNumber: `c10-${tag}`, title: "ยาวเกิน", content: "x".repeat(100_001), idempotencyKey: key("strict") });
+    const tooLong = await callTool(f.grantAuthorB, "catalog.episode.create_draft", { novelId: f.draftB, episodeNumber: `c10-${tag}`, title: "ยาวเกิน", content: "x".repeat(100_001), idempotencyKey: key("strict") });
     expect(tooLong.errorCode).toBe("INVALID_PARAMS");
     expect(pluginTestErrorMessage(tooLong)).toContain("content");
     expect(await getTestDb().select({ id: episodes.id }).from(episodes).where(eq(episodes.title, "ไม่รับฟิลด์นี้"))).toEqual([]);
@@ -797,18 +798,18 @@ describe("catalog.episode.create", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 3d. catalog.episode.update
+// 3d. catalog.episode.update_draft
 // ---------------------------------------------------------------------------
 
-describe("catalog.episode.update", () => {
+describe("catalog.episode.update_draft", () => {
   const update = (episodeId: number, expectedRevision: string, patch: Record<string, unknown>, idempotencyKey: string) =>
-    callTool(f.grantAuthorB, "catalog.episode.update", { episodeId, expectedRevision, ...patch, idempotencyKey });
+    callTool(f.grantAuthorB, "catalog.episode.update_draft", { episodeId, expectedRevision, ...patch, idempotencyKey });
   let draft = 0;
   let draftRevision = "";
 
   beforeAll(async () => {
     const created = episodeOf(
-      await ok(f.grantAuthorB, "catalog.episode.create", { novelId: f.draftB, episodeNumber: `u1-${tag}`, title: "ตอนที่จะแก้", description: "คำโปรย์เดิม", content: "เนื้อหาเดิม", idempotencyKey: key("eu") })
+      await ok(f.grantAuthorB, "catalog.episode.create_draft", { novelId: f.draftB, episodeNumber: `u1-${tag}`, title: "ตอนที่จะแก้", description: "คำโปรย์เดิม", content: "เนื้อหาเดิม", idempotencyKey: key("eu") })
     );
     draft = created.episodeId;
     draftRevision = created.revision;
@@ -816,7 +817,7 @@ describe("catalog.episode.update", () => {
 
   it("changes only the named fields and answers with the revision to use next", async () => {
     const result = episodeOf(
-      await ok(f.grantAuthorB, "catalog.episode.update", { episodeId: draft, expectedRevision: draftRevision, title: "ตอนที่แก้แล้ว", content: "เนื้อหาใหม่", contentFormat: "markdown", idempotencyKey: key("eu") })
+      await ok(f.grantAuthorB, "catalog.episode.update_draft", { episodeId: draft, expectedRevision: draftRevision, title: "ตอนที่แก้แล้ว", content: "เนื้อหาใหม่", contentFormat: "markdown", idempotencyKey: key("eu") })
     );
     expect(result.replayed).toBe(false);
     expect(result.revision).not.toBe(draftRevision);
@@ -848,7 +849,7 @@ describe("catalog.episode.update", () => {
   });
 
   it("keeps refusing an episode that was published and then set back to draft - the case the marker exists for", async () => {
-    const created = episodeOf(await ok(f.grantAuthorB, "catalog.episode.create", { novelId: f.draftB, episodeNumber: `u3-${tag}`, title: "ก่อนเผยแพร่", idempotencyKey: key("eu") }));
+    const created = episodeOf(await ok(f.grantAuthorB, "catalog.episode.create_draft", { novelId: f.draftB, episodeNumber: `u3-${tag}`, title: "ก่อนเผยแพร่", idempotencyKey: key("eu") }));
     // The website publishes it and takes it back to draft the way its own
     // write path does (db.updateEpisode - what the admin episode routes use).
     await db.updateEpisode(created.episodeId, { isPublished: true });
@@ -867,7 +868,7 @@ describe("catalog.episode.update", () => {
   it("renumbers to a free number, and refuses one the novel holds - exactly or as an alias", async () => {
     await insertEpisode(f.draftB, "900", false);
     const moved = episodeOf(
-      await ok(f.grantAuthorB, "catalog.episode.update", { episodeId: draft, expectedRevision: draftRevision, episodeNumber: `  u1-moved-${tag}  `, idempotencyKey: key("eu") })
+      await ok(f.grantAuthorB, "catalog.episode.update_draft", { episodeId: draft, expectedRevision: draftRevision, episodeNumber: `  u1-moved-${tag}  `, idempotencyKey: key("eu") })
     );
     expect(moved.episodeNumber).toBe(`u1-moved-${tag}`);
     draftRevision = moved.revision;
@@ -882,10 +883,10 @@ describe("catalog.episode.update", () => {
 
   it("keeps free and price one meaning on a change too", async () => {
     const priced = episodeOf(
-      await ok(f.grantAuthorB, "catalog.episode.update", { episodeId: draft, expectedRevision: draftRevision, isFree: false, price: "30.00", idempotencyKey: key("eu") })
+      await ok(f.grantAuthorB, "catalog.episode.update_draft", { episodeId: draft, expectedRevision: draftRevision, isFree: false, price: "30.00", idempotencyKey: key("eu") })
     );
     expect((await episodeRow(draft)).price).toBe("30.00");
-    const free = episodeOf(await ok(f.grantAuthorB, "catalog.episode.update", { episodeId: draft, expectedRevision: priced.revision, isFree: true, idempotencyKey: key("eu") }));
+    const free = episodeOf(await ok(f.grantAuthorB, "catalog.episode.update_draft", { episodeId: draft, expectedRevision: priced.revision, isFree: true, idempotencyKey: key("eu") }));
     expect(await episodeRow(draft)).toMatchObject({ isFree: true, price: "0.00" });
     const noPrice = await update(draft, free.revision, { isFree: false }, key("bad"));
     expect(noPrice.errorCode).toBe("INVALID_PARAMS");
@@ -897,10 +898,10 @@ describe("catalog.episode.update", () => {
   it("takes no field it does not have, and no empty change", async () => {
     const revision = await episodeRevision(f.grantAuthorB, f.draftB, draft);
     for (const extra of [{ isPublished: true }, { publishedAt: "2026-01-01T00:00:00.000Z" }, { saleMode: "package" }, { novelId: f.draftA }, { fileUrl: "https://x/f.pdf" }]) {
-      const read = await callTool(f.grantAuthorB, "catalog.episode.update", { episodeId: draft, expectedRevision: revision, idempotencyKey: key("strict"), ...extra });
+      const read = await callTool(f.grantAuthorB, "catalog.episode.update_draft", { episodeId: draft, expectedRevision: revision, idempotencyKey: key("strict"), ...extra });
       expect(read.errorCode, JSON.stringify(extra)).toBe("INVALID_PARAMS");
     }
-    const nothing = await callTool(f.grantAuthorB, "catalog.episode.update", { episodeId: draft, expectedRevision: revision, idempotencyKey: key("strict") });
+    const nothing = await callTool(f.grantAuthorB, "catalog.episode.update_draft", { episodeId: draft, expectedRevision: revision, idempotencyKey: key("strict") });
     expect(nothing.errorCode).toBe("INVALID_PARAMS");
     expect(pluginTestErrorMessage(nothing)).toBe("Name at least one field to change.");
     expect(await episodeRow(draft)).toMatchObject({ isPublished: false, saleMode: "chapter", firstPublishedAt: null });

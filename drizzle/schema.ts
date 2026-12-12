@@ -381,7 +381,11 @@ export const episodes = mysqlTable(
     // cleared by an unpublish, so "was this ever published" is durable
     // (publishedAt alone is not: it is nullable and client-suppliable). The
     // plugin draft tools refuse any episode where it is set. Migration 0084
-    // backfills it from publishedAt / updatedAt for rows that already exist.
+    // backfills it and FAILS CLOSED: a row that already exists keeps NULL
+    // only when nothing in the database says a reader was ever offered,
+    // ordered, paid for, was granted or read it, and it is not a package or a
+    // legacy file. The backfill leaves every other column of every row as it
+    // was, updatedAt included.
     firstPublishedAt: timestamp("firstPublishedAt"),
     wordCount: int("wordCount"), // For metadata/analytics
     sortOrder: int("sortOrder"), // Manual sort order within novel

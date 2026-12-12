@@ -248,9 +248,10 @@ jobs:
       # atomicity) against this job's disposable database.
       # IPE-PLUGIN-002C: the unit half also runs the server-wide tripwire that
       # keeps every publish path stamping episodes.firstPublishedAt (it lives
-      # outside server/plugin because it pins writers across the server).
+      # outside server/plugin because it pins writers across the server), and
+      # - 002C-R1 - the episode draft mutation guard's unit and parity tests.
       - name: Plugin MCP foundation and editorial intelligence unit qualification
-        run: pnpm exec vitest run -c vitest.config.ts server/plugin server/episodeFirstPublishedAt.static.test.ts
+        run: pnpm exec vitest run -c vitest.config.ts server/plugin server/episodeFirstPublishedAt.static.test.ts server/services/episodeDraftMutationGuard.test.ts
 
       - name: Plugin MCP OAuth and tools integration qualification
         run: pnpm exec vitest run -c vitest.integration.config.ts server/plugin
@@ -487,9 +488,10 @@ jobs:
       # `verify` job, so both engines stay on one bar for the thirty-eight tools
       # (the four 001E tables, and - IPE-PLUGIN-002C - the ledger table and the
       # episodes.firstPublishedAt marker, arrive through this job's
-      # test:db:prepare above).
+      # test:db:prepare above). The last path is the 002C-R1 mutation guard's
+      # unit and parity tests, the same ones the MySQL job runs.
       - name: Plugin MCP foundation and editorial intelligence unit qualification (MariaDB)
-        run: pnpm exec vitest run -c vitest.config.ts server/plugin server/episodeFirstPublishedAt.static.test.ts
+        run: pnpm exec vitest run -c vitest.config.ts server/plugin server/episodeFirstPublishedAt.static.test.ts server/services/episodeDraftMutationGuard.test.ts
 
       - name: Plugin MCP OAuth and tools integration qualification (MariaDB)
         run: pnpm exec vitest run -c vitest.integration.config.ts server/plugin

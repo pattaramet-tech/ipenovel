@@ -134,17 +134,17 @@ describe("plugin read-only HTTP surface lock", () => {
     expect([...Object.keys(PLUGIN_CAPABILITIES)].sort()).toEqual(
       [
         "catalog.category.list",
-        "catalog.episode.batchCreate",
-        "catalog.episode.create",
+        "catalog.episode.batch_create_drafts",
+        "catalog.episode.create_draft",
         "catalog.episode.get",
         "catalog.episode.list",
         "catalog.episode.read",
         "catalog.episode.scan",
-        "catalog.episode.update",
-        "catalog.novel.create",
+        "catalog.episode.update_draft",
+        "catalog.novel.create_draft",
         "catalog.novel.get",
         "catalog.novel.list",
-        "catalog.novel.update",
+        "catalog.novel.update_draft",
         "checker.get",
         "checker.run",
         "chapter.get",
@@ -185,11 +185,11 @@ describe("plugin read-only HTTP surface lock", () => {
   it("keeps the mutation surface at exactly the two 001D manuscript mutations + the six 001E knowledge writes + the five 002C catalog drafts (002B adds reads only)", () => {
     const mutations = Object.entries(PLUGIN_CAPABILITIES).filter(([, definition]) => definition.effect === "MUTATION");
     expect(mutations.map(([name]) => name).sort()).toEqual([
-      "catalog.episode.batchCreate",
-      "catalog.episode.create",
-      "catalog.episode.update",
-      "catalog.novel.create",
-      "catalog.novel.update",
+      "catalog.episode.batch_create_drafts",
+      "catalog.episode.create_draft",
+      "catalog.episode.update_draft",
+      "catalog.novel.create_draft",
+      "catalog.novel.update_draft",
       "checker.run",
       "draft.edit",
       "issue.log",
@@ -201,9 +201,14 @@ describe("plugin read-only HTTP surface lock", () => {
     ]);
   });
 
+  // The draft writes are told apart by the scope they require, never by a
+  // name pattern: the approved names (…_draft, …_drafts) share no suffix rule
+  // with the reads that is worth pinning twice.
+  const WRITE_SCOPES = ["catalog:write", "episode:write"];
+
   it("the 002B catalog tools are reads only, behind their own three read scopes", () => {
     const catalog = Object.entries(PLUGIN_CAPABILITIES).filter(
-      ([name]) => name.startsWith("catalog.") && !name.endsWith(".create") && !name.endsWith(".update") && !name.endsWith(".batchCreate")
+      ([name, definition]) => name.startsWith("catalog.") && !WRITE_SCOPES.includes(definition.requiredScope)
     );
     expect(catalog.map(([name]) => name).sort()).toEqual([
       "catalog.category.list",
@@ -222,14 +227,14 @@ describe("plugin read-only HTTP surface lock", () => {
 
   it("the 002C catalog tools are the five draft writes, each behind its own write scope and never a read scope", () => {
     const drafts = Object.entries(PLUGIN_CAPABILITIES).filter(
-      ([name]) => name.startsWith("catalog.") && (name.endsWith(".create") || name.endsWith(".update") || name.endsWith(".batchCreate"))
+      ([name, definition]) => name.startsWith("catalog.") && WRITE_SCOPES.includes(definition.requiredScope)
     );
     const expectedScope: Record<string, string> = {
-      "catalog.novel.create": "catalog:write",
-      "catalog.novel.update": "catalog:write",
-      "catalog.episode.create": "episode:write",
-      "catalog.episode.update": "episode:write",
-      "catalog.episode.batchCreate": "episode:write",
+      "catalog.novel.create_draft": "catalog:write",
+      "catalog.novel.update_draft": "catalog:write",
+      "catalog.episode.create_draft": "episode:write",
+      "catalog.episode.update_draft": "episode:write",
+      "catalog.episode.batch_create_drafts": "episode:write",
     };
     expect(drafts.map(([name]) => name).sort()).toEqual(Object.keys(expectedScope).sort());
     for (const [name, definition] of drafts) {

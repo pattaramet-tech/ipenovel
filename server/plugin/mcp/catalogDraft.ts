@@ -23,6 +23,14 @@ export const PLUGIN_CATALOG_DRAFT_BATCH_MAX_EPISODES = 20;
 export const PLUGIN_CATALOG_DRAFT_BATCH_MAX_TOTAL_CHARS = 1_000_000;
 export const PLUGIN_CATALOG_DRAFT_IDEMPOTENCY_KEY_MIN_CHARS = 8;
 export const PLUGIN_CATALOG_DRAFT_IDEMPOTENCY_KEY_MAX_CHARS = 255;
+/**
+ * Categories of one novel. The reader's catalog search takes at most eight
+ * category ids in one filter (server/services/novelSearchCatalog.ts); no novel
+ * needs more to be found by every category it belongs to.
+ */
+export const PLUGIN_CATALOG_DRAFT_MAX_CATEGORIES = 8;
+/** novels.author is a varchar(255). */
+export const PLUGIN_CATALOG_DRAFT_AUTHOR_NAME_MAX_CHARS = 255;
 
 // ---------------------------------------------------------------------------
 // Argument schemas
@@ -87,11 +95,48 @@ const price = z
   .describe('Price as a decimal string, e.g. "45.00". Must be above 0 when isFree is false.');
 const sortOrder = positiveInt.optional().describe("Position in the novel's table of contents; lower comes first.");
 
+/**
+ * The novel's WHOLE set of categories. The list is the complete desired set:
+ * on create it is what the novel gets, on update it replaces what the novel
+ * had (an empty list removes every category). Duplicates are dropped and the
+ * order is irrelevant - [2, 1] and [1, 2] are the same argument, so they are
+ * one idempotent request.
+ */
+const categoryIds = z
+  .array(positiveInt.describe("A category id from catalog.category.list."))
+  .max(PLUGIN_CATALOG_DRAFT_MAX_CATEGORIES)
+  .transform(ids => Array.from(new Set(ids)).sort((a, b) => a - b))
+  .optional()
+  .describe(
+    `The novel's whole set of categories, at most ${PLUGIN_CATALOG_DRAFT_MAX_CATEGORIES} ids from catalog.category.list. ` +
+      "On create they are the novel's categories (default none); on update they REPLACE the current set (an empty list clears them). " +
+      "Omit the field to leave the categories as they are."
+  );
+
+/**
+ * The author name shown on the novel (novels.author) - a byline, never an
+ * owner. The website's rule is kept: an author's novels always carry the
+ * author name of the account, which an administrator sets through the author
+ * profile; only an administrator may write a byline of their own choosing.
+ */
+const authorName = z
+  .string()
+  .trim()
+  .min(1)
+  .max(PLUGIN_CATALOG_DRAFT_AUTHOR_NAME_MAX_CHARS)
+  .optional()
+  .describe(
+    "The author name shown on the novel (its byline). Administrators only: an author's novels always carry the author name " +
+      "of the account. It never changes who owns the novel. On create the default is the author name of the calling account."
+  );
+
 export const CatalogNovelCreateArgsSchema = z
   .object({
     title: title.describe("Title of the new novel."),
     description: description.describe("The novel's blurb or synopsis."),
     storyStatus: storyStatus.optional().describe('Default "ongoing" for a new novel.'),
+    categoryIds,
+    authorName,
     idempotencyKey,
   })
   .strict();
@@ -104,6 +149,8 @@ export const CatalogNovelUpdateArgsSchema = z
     title: title.optional().describe("New title. The novel's slug follows the title."),
     description: description.describe("New blurb or synopsis. An empty string clears it."),
     storyStatus: storyStatus.optional(),
+    categoryIds,
+    authorName,
     idempotencyKey,
   })
   .strict();
@@ -158,11 +205,11 @@ export const CatalogEpisodeBatchCreateArgsSchema = z
 export type CatalogEpisodeBatchCreateArgs = z.infer<typeof CatalogEpisodeBatchCreateArgsSchema>;
 
 export const CATALOG_DRAFT_TOOL_SCHEMAS = {
-  "catalog.novel.create": CatalogNovelCreateArgsSchema,
-  "catalog.novel.update": CatalogNovelUpdateArgsSchema,
-  "catalog.episode.create": CatalogEpisodeCreateArgsSchema,
-  "catalog.episode.update": CatalogEpisodeUpdateArgsSchema,
-  "catalog.episode.batchCreate": CatalogEpisodeBatchCreateArgsSchema,
+  "catalog.novel.create_draft": CatalogNovelCreateArgsSchema,
+  "catalog.novel.update_draft": CatalogNovelUpdateArgsSchema,
+  "catalog.episode.create_draft": CatalogEpisodeCreateArgsSchema,
+  "catalog.episode.update_draft": CatalogEpisodeUpdateArgsSchema,
+  "catalog.episode.batch_create_drafts": CatalogEpisodeBatchCreateArgsSchema,
 } as const satisfies Record<string, z.ZodType>;
 
 export type CatalogDraftCapability = keyof typeof CATALOG_DRAFT_TOOL_SCHEMAS;

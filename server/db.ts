@@ -9955,6 +9955,12 @@ export const ADMIN_USER_DELETE_CHECKS: Array<{
   { table: "workspaceEditorialReviewIssues", reference: "Editorial Issue Log Authors", category: "audit_or_actor", coversColumns: ["createdByUserId"], from: workspaceEditorialReviewIssues, condition: (id) => eq(workspaceEditorialReviewIssues.createdByUserId, id) },
   { table: "workspaceEditorialReviewIssues", reference: "Editorial Issue Log Writers", category: "audit_or_actor", coversColumns: ["updatedByUserId"], from: workspaceEditorialReviewIssues, condition: (id) => eq(workspaceEditorialReviewIssues.updatedByUserId, id) },
   { table: "workspaceEditorialReviewCheckpoints", reference: "Review Checkpoint Writers", category: "audit_or_actor", coversColumns: ["updatedByUserId"], from: workspaceEditorialReviewCheckpoints, condition: (id) => eq(workspaceEditorialReviewCheckpoints.updatedByUserId, id) },
+  // IPE-PLUGIN-002C (migration 0084, R1) - the catalog draft write tools'
+  // idempotency ledger: the account's own retry tokens and stored replay
+  // answers, user_owned in adminUserDeletionClassification.ts. Its users
+  // foreign key cascades, so the database alone would not stop a hard delete
+  // from taking those rows with the account.
+  { table: "pluginCatalogWriteRequests", reference: "Plugin Catalog Write Requests", category: "user_owned", from: pluginCatalogWriteRequests, condition: (id) => eq(pluginCatalogWriteRequests.actorUserId, id) },
   {
     table: "workspaceAuditEvents",
     reference: "Workspace Audit Actor References",

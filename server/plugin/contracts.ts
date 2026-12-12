@@ -355,7 +355,7 @@ export type PluginCatalogNovelDetail = {
   stats: PluginCatalogEpisodeStats;
   createdAt: string;
   updatedAt: string;
-  /** Hash of the whole novel row as read - the expectedRevision of catalog.novel.update (IPE-PLUGIN-002C). */
+  /** Hash of the whole novel row as read - the expectedRevision of catalog.novel.update_draft (IPE-PLUGIN-002C). */
   revision: string;
 };
 
@@ -489,7 +489,11 @@ export type PluginCatalogDraftNovelResult = {
   slug: string;
   publicationStatus: "published" | "archived";
   storyStatus: "ongoing" | "finished";
-  /** Hash of the whole novel row as written - the expectedRevision of the next catalog.novel.update. */
+  /** The author name shown on the novel (its byline) - for an author's novel, the author name of the account. */
+  authorName: string;
+  /** The novel's categories after the write, ascending. */
+  categoryIds: number[];
+  /** Hash of the whole novel row as written - the expectedRevision of the next catalog.novel.update_draft. */
   revision: string;
   /** true: this call did not write; it returned the answer of an earlier call with the same idempotency key. */
   replayed: boolean;
@@ -500,7 +504,7 @@ export type PluginCatalogDraftEpisodeResult = {
   episodeId: number;
   episodeNumber: string;
   title: string;
-  /** Hash of the whole episode row as written - the editorRevision of catalog.episode.get and the expectedRevision of the next catalog.episode.update. */
+  /** Hash of the whole episode row as written - the editorRevision of catalog.episode.get and the expectedRevision of the next catalog.episode.update_draft. */
   revision: string;
   replayed: boolean;
 };

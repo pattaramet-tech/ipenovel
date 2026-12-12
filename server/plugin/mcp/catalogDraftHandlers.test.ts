@@ -1,3 +1,5 @@
+import path from "node:path";
+import fs from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { InMemoryPluginAuditSink } from "../controlPlane";
 import { CatalogDraftWriteError } from "../catalogDraftWrite";
@@ -73,11 +75,11 @@ const READS = ["identity:read", "catalog:read", "episode:read", "episode_content
 
 /** Valid arguments and the write each tool must reach. */
 const TOOLS: Array<[string, Record<string, unknown>, keyof CatalogDraftToolDeps, "catalog:write" | "episode:write"]> = [
-  ["catalog.novel.create", { title: "นิยายใหม่", idempotencyKey: KEY }, "createDraftNovel", "catalog:write"],
-  ["catalog.novel.update", { novelId: 9, expectedRevision: REVISION, title: "นิยายใหม่", idempotencyKey: KEY }, "updateDraftNovel", "catalog:write"],
-  ["catalog.episode.create", { novelId: 9, episodeNumber: "1", title: "ตอนที่ 1", idempotencyKey: KEY }, "createDraftEpisode", "episode:write"],
-  ["catalog.episode.update", { episodeId: 41, expectedRevision: REVISION, title: "ตอนที่ 1", idempotencyKey: KEY }, "updateDraftEpisode", "episode:write"],
-  ["catalog.episode.batchCreate", { novelId: 9, episodes: [{ episodeNumber: "1", title: "ตอนที่ 1" }], idempotencyKey: KEY }, "batchCreateDraftEpisodes", "episode:write"],
+  ["catalog.novel.create_draft", { title: "นิยายใหม่", idempotencyKey: KEY }, "createDraftNovel", "catalog:write"],
+  ["catalog.novel.update_draft", { novelId: 9, expectedRevision: REVISION, title: "นิยายใหม่", idempotencyKey: KEY }, "updateDraftNovel", "catalog:write"],
+  ["catalog.episode.create_draft", { novelId: 9, episodeNumber: "1", title: "ตอนที่ 1", idempotencyKey: KEY }, "createDraftEpisode", "episode:write"],
+  ["catalog.episode.update_draft", { episodeId: 41, expectedRevision: REVISION, title: "ตอนที่ 1", idempotencyKey: KEY }, "updateDraftEpisode", "episode:write"],
+  ["catalog.episode.batch_create_drafts", { novelId: 9, episodes: [{ episodeNumber: "1", title: "ตอนที่ 1" }], idempotencyKey: KEY }, "batchCreateDraftEpisodes", "episode:write"],
 ];
 
 const WRITE_OF = Object.fromEntries(TOOLS.map(([name, , write]) => [name, write])) as Record<string, keyof CatalogDraftToolDeps>;
@@ -136,12 +138,12 @@ describe("002C tools over the MCP protocol (writes faked)", () => {
 
   it("arguments are validated before any write is reached: publication state, an actor, a malformed revision or oversized text never reach the write", async () => {
     const refused: Array<[string, unknown, string]> = [
-      ["catalog.episode.create", { novelId: 9, episodeNumber: "1", title: "a", isPublished: true, idempotencyKey: KEY }, "isPublished"],
-      ["catalog.episode.update", { episodeId: 41, expectedRevision: REVISION, authorUserId: 7, idempotencyKey: KEY }, "authorUserId"],
-      ["catalog.novel.update", { novelId: 9, expectedRevision: "not-a-revision", title: "a", idempotencyKey: KEY }, "expectedRevision"],
-      ["catalog.novel.create", { title: "a", idempotencyKey: "short" }, "idempotencyKey"],
-      ["catalog.episode.create", { novelId: 9, episodeNumber: "1", title: "a", content: "x".repeat(PLUGIN_CATALOG_DRAFT_CONTENT_MAX_CHARS + 1), idempotencyKey: KEY }, "content"],
-      ["catalog.episode.batchCreate", { novelId: 9, episodes: [], idempotencyKey: KEY }, "episodes"],
+      ["catalog.episode.create_draft", { novelId: 9, episodeNumber: "1", title: "a", isPublished: true, idempotencyKey: KEY }, "isPublished"],
+      ["catalog.episode.update_draft", { episodeId: 41, expectedRevision: REVISION, authorUserId: 7, idempotencyKey: KEY }, "authorUserId"],
+      ["catalog.novel.update_draft", { novelId: 9, expectedRevision: "not-a-revision", title: "a", idempotencyKey: KEY }, "expectedRevision"],
+      ["catalog.novel.create_draft", { title: "a", idempotencyKey: "short" }, "idempotencyKey"],
+      ["catalog.episode.create_draft", { novelId: 9, episodeNumber: "1", title: "a", content: "x".repeat(PLUGIN_CATALOG_DRAFT_CONTENT_MAX_CHARS + 1), idempotencyKey: KEY }, "content"],
+      ["catalog.episode.batch_create_drafts", { novelId: 9, episodes: [], idempotencyKey: KEY }, "episodes"],
     ];
     for (const [name, args, path] of refused) {
       const deps = fakeDeps();
@@ -158,7 +160,7 @@ describe("002C tools over the MCP protocol (writes faked)", () => {
 
   it("a title that is only whitespace is not a title", async () => {
     const deps = fakeDeps();
-    const { body } = await call("catalog.novel.create", { title: "   ", idempotencyKey: KEY }, ["identity:read", "catalog:write"], deps);
+    const { body } = await call("catalog.novel.create_draft", { title: "   ", idempotencyKey: KEY }, ["identity:read", "catalog:write"], deps);
     expect((body as Wire).error?.code).toBe(-32602);
     expect(deps.createDraftNovel).not.toHaveBeenCalled();
   });
@@ -169,35 +171,79 @@ describe("002C refusals reach the model by code only", () => {
   const SCOPES = ["identity:read", "catalog:write"];
 
   it("every conflict is an in-band failure carrying its code - recoverable by reading the row again, never a leaked message", async () => {
-    for (const code of ["REVISION_CONFLICT", "NOVEL_NOT_DRAFT", "EPISODE_NOT_DRAFT", "IDEMPOTENCY_CONFLICT", "EPISODE_NUMBER_CONFLICT"]) {
+    for (const code of [
+      "REVISION_CONFLICT",
+      "NOVEL_NOT_DRAFT",
+      "EPISODE_NOT_DRAFT",
+      "IDEMPOTENCY_CONFLICT",
+      "EPISODE_NUMBER_CONFLICT",
+      "EPISODE_PURCHASED",
+      "EPISODE_ENTITLED",
+      "EPISODE_PACKAGE",
+      "EPISODE_LEGACY_FILE",
+      "EPISODE_IN_EDITORIAL_FLOW",
+    ]) {
       const deps = fakeDeps({
         updateDraftNovel: vi.fn(async () => {
           throw new CatalogDraftWriteError(code as never, "private detail that must not travel");
         }),
       });
-      const { body, audit } = await call("catalog.novel.update", update, SCOPES, deps);
+      const { body, audit } = await call("catalog.novel.update_draft", update, SCOPES, deps);
       const wire = body as Wire;
       expect(wire.error, code).toBeUndefined();
       expect(wire.result?.isError, code).toBe(true);
       expect(wire.result?.structuredContent, code).toEqual({ code });
       expect(wire.result?.content?.[0]?.text, code).toBe("CONFLICT");
       expect(JSON.stringify(body), code).not.toContain("private detail");
-      // A refused write is not an allowed one.
-      expect(audit.records, code).toEqual([]);
+      // R1: a refused write is recorded as a deny that names the tool and the code - nothing else.
+      expect(audit.records.map(record => [record.eventType, record.actorUserId, record.clientId, record.safeMetadata]), code).toEqual([
+        ["mcp_tool_denied", 42, "plg_client", JSON.stringify({ capability: "catalog.novel.update_draft", reason: code })],
+      ]);
     }
   });
 
-  it("an invalid write names its fixed sentence, as an invalid-params error", async () => {
+  it("every draft write records its refusals the same way", async () => {
+    for (const [name, args, write] of TOOLS) {
+      for (const [error, reason] of [
+        [new CatalogDraftWriteError("NOVEL_NOT_DRAFT", "private"), "NOVEL_NOT_DRAFT"],
+        [new CatalogDraftWriteError("CATALOG_FORBIDDEN"), "CATALOG_FORBIDDEN"],
+        [new Error("ER_LOCK_DEADLOCK: private driver text"), "SERVER_ERROR"],
+      ] as const) {
+        const deps = fakeDeps({ [write]: vi.fn(async () => Promise.reject(error)) });
+        const { audit } = await call(name, args, ["identity:read", SCOPE_OF[name]!], deps);
+        expect(audit.records.map(record => JSON.parse(record.safeMetadata)), name).toEqual([{ capability: name, reason }]);
+        expect(audit.records[0]?.eventType).toBe("mcp_tool_denied");
+        expect(audit.records[0]?.correlationId.startsWith("plg-")).toBe(true);
+        expect(JSON.stringify(audit.records), name).not.toContain("private");
+      }
+    }
+  });
+
+  it("a code that is not one of the fixed tokens never reaches the audit trail as itself", async () => {
+    const deps = fakeDeps({
+      updateDraftNovel: vi.fn(async () => {
+        throw new CatalogDraftWriteError("private detail 42" as never, "private detail 42");
+      }),
+    });
+    const { audit } = await call("catalog.novel.update_draft", update, SCOPES, deps);
+    expect(audit.records.map(record => record.safeMetadata)).toEqual([
+      JSON.stringify({ capability: "catalog.novel.update_draft", reason: "UNCLASSIFIED" }),
+    ]);
+  });
+
+  it("an invalid write names its fixed sentence, as an invalid-params error, and is not audited", async () => {
     const deps = fakeDeps({
       updateDraftNovel: vi.fn(async () => {
         throw new CatalogDraftWriteError("INVALID", "Name at least one field to change.");
       }),
     });
-    const { body } = await call("catalog.novel.update", update, SCOPES, deps);
+    const { body, audit } = await call("catalog.novel.update_draft", update, SCOPES, deps);
     const wire = body as Wire;
     expect(wire.error?.code).toBe(-32602);
     expect(wire.error?.message).toBe("Name at least one field to change.");
     expect(wire.result).toBeUndefined();
+    // Refused before any transaction: a client error, not a decision about stored content.
+    expect(audit.records).toEqual([]);
   });
 
   it("no access to the novel is a protocol denial, with or without the write module's own error type", async () => {
@@ -207,11 +253,14 @@ describe("002C refusals reach the model by code only", () => {
           throw error;
         }),
       });
-      const { body } = await call("catalog.novel.update", update, SCOPES, deps);
+      const { body, audit } = await call("catalog.novel.update_draft", update, SCOPES, deps);
       const wire = body as Wire;
       expect(wire.error?.code).toBe(-32000);
       expect(wire.error?.data).toEqual({ reason: "CATALOG_FORBIDDEN" });
       expect(JSON.stringify(body)).not.toContain("Catalog access is no longer valid");
+      expect(audit.records.map(record => [record.eventType, record.safeMetadata])).toEqual([
+        ["mcp_tool_denied", JSON.stringify({ capability: "catalog.novel.update_draft", reason: "CATALOG_FORBIDDEN" })],
+      ]);
     }
   });
 
@@ -222,7 +271,7 @@ describe("002C refusals reach the model by code only", () => {
           throw error;
         }),
       });
-      const { body, audit } = await call("catalog.novel.update", update, SCOPES, deps);
+      const { body, audit } = await call("catalog.novel.update_draft", update, SCOPES, deps);
       const wire = body as Wire;
       expect(wire.error).toBeUndefined();
       expect(wire.result?.isError).toBe(true);
@@ -238,11 +287,15 @@ describe("002C refusals reach the model by code only", () => {
         throw Object.assign(new Error("ER_LOCK_DEADLOCK: Lock wait timeout exceeded; restart transaction"), { errno: 1213 });
       }),
     });
-    const { body } = await call("catalog.novel.update", update, SCOPES, deps);
+    const { body, audit } = await call("catalog.novel.update_draft", update, SCOPES, deps);
     const wire = body as Wire;
     expect(wire.error?.code).toBe(-32001);
     expect(wire.error?.message).toBe("The tool call failed server-side.");
     expect(JSON.stringify(body)).not.toContain("ER_LOCK_DEADLOCK");
+    // R1: a write that failed is no longer invisible - and the record is still only the fixed token.
+    expect(audit.records.map(record => [record.eventType, record.safeMetadata])).toEqual([
+      ["mcp_tool_denied", JSON.stringify({ capability: "catalog.novel.update_draft", reason: "SERVER_ERROR" })],
+    ]);
   });
 
   it("mapCatalogDraftWriteError maps every code of the write module to one status", () => {
@@ -255,7 +308,18 @@ describe("002C refusals reach the model by code only", () => {
       NOVEL_NOT_DRAFT: { status: "conflict", code: "NOVEL_NOT_DRAFT" },
       IDEMPOTENCY_CONFLICT: { status: "conflict", code: "IDEMPOTENCY_CONFLICT" },
       EPISODE_NUMBER_CONFLICT: { status: "conflict", code: "EPISODE_NUMBER_CONFLICT" },
+      EPISODE_PURCHASED: { status: "conflict", code: "EPISODE_PURCHASED" },
+      EPISODE_ENTITLED: { status: "conflict", code: "EPISODE_ENTITLED" },
+      EPISODE_PACKAGE: { status: "conflict", code: "EPISODE_PACKAGE" },
+      EPISODE_LEGACY_FILE: { status: "conflict", code: "EPISODE_LEGACY_FILE" },
+      EPISODE_IN_EDITORIAL_FLOW: { status: "conflict", code: "EPISODE_IN_EDITORIAL_FLOW" },
     };
+    // Every code the write module can raise is mapped (the guard codes included).
+    const declared: string[] = [];
+    const source = fs.readFileSync(path.resolve(import.meta.dirname, "../catalogDraftWrite.ts"), "utf8");
+    const union = source.slice(source.indexOf("export type CatalogDraftWriteCode ="), source.indexOf("const GUARD_CODE_IS_A_CONFLICT_CODE"));
+    for (const match of Array.from(union.matchAll(/"([A-Z_]+)"/g))) declared.push(match[1]!);
+    expect(Object.keys(expected).sort()).toEqual(declared.sort());
     for (const [code, status] of Object.entries(expected)) {
       expect(mapCatalogDraftWriteError(new CatalogDraftWriteError(code as never, "Name at least one field to change.")), code).toEqual(status);
     }
@@ -264,7 +328,7 @@ describe("002C refusals reach the model by code only", () => {
   });
 
   it("a handler returns whatever its write returns, unchanged", async () => {
-    const value = { novelId: 9, title: "a", slug: "a", publicationStatus: "archived" as const, storyStatus: "ongoing" as const, revision: REVISION, replayed: true };
+    const value = { novelId: 9, title: "a", slug: "a", publicationStatus: "archived" as const, storyStatus: "ongoing" as const, authorName: "a", categoryIds: [], revision: REVISION, replayed: true };
     const outcome = await handleCatalogNovelUpdate(CALLER, { ...update, expectedRevision: REVISION }, fakeDeps({ updateDraftNovel: vi.fn(async () => value) }));
     expect(outcome).toEqual({ status: "ok", value });
   });

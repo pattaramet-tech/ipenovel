@@ -142,7 +142,7 @@ function countsOf(reads: ToolRead[]): { ok: number; replayed: number; conflicts:
 }
 
 const episodeCreate = (novelId: number, episodeNumber: string, idempotencyKey: string, title = "ตอนแข่งกันเขียน") =>
-  callTool(f.grantAuthorA, "catalog.episode.create", { novelId, episodeNumber, title, idempotencyKey });
+  callTool(f.grantAuthorA, "catalog.episode.create_draft", { novelId, episodeNumber, title, idempotencyKey });
 
 beforeAll(async () => {
   await harness.start();
@@ -155,9 +155,9 @@ beforeAll(async () => {
     (await harness.consent(user, await harness.createTestPluginClient(ALL_SCOPES), ALL_SCOPES, "approve", "002Ci")).accessToken;
 
   const grantAuthorA = await grantOf(authorA);
-  const novelA = novelOf(await ok(grantAuthorA, "catalog.novel.create", { title: `นิยาย A ${tag}`, idempotencyKey: key("seed") }));
+  const novelA = novelOf(await ok(grantAuthorA, "catalog.novel.create_draft", { title: `นิยาย A ${tag}`, idempotencyKey: key("seed") }));
   const grantAuthorB = await grantOf(authorB);
-  const novelB = novelOf(await ok(grantAuthorB, "catalog.novel.create", { title: `นิยาย B ${tag}`, idempotencyKey: key("seed") }));
+  const novelB = novelOf(await ok(grantAuthorB, "catalog.novel.create_draft", { title: `นิยาย B ${tag}`, idempotencyKey: key("seed") }));
   createdNovelIds.push(novelA.novelId, novelB.novelId);
 
   f = {
@@ -200,21 +200,21 @@ describe("002C durable idempotency - one key, one write", () => {
       written: number;
     }> = [
       {
-        name: "catalog.novel.create",
-        run: idempotencyKey => ok(f.grantAuthorA, "catalog.novel.create", { title: `นิยายซ้ำ ${tag} ${idempotencyKey}`, idempotencyKey }),
+        name: "catalog.novel.create_draft",
+        run: idempotencyKey => ok(f.grantAuthorA, "catalog.novel.create_draft", { title: `นิยายซ้ำ ${tag} ${idempotencyKey}`, idempotencyKey }),
         count: async () => (await getTestDb().select({ id: novels.id }).from(novels).where(eq(novels.authorUserId, f.authorA.id))).length,
         written: 1,
       },
       {
-        name: "catalog.episode.create",
-        run: idempotencyKey => ok(f.grantAuthorA, "catalog.episode.create", { novelId: f.novelA, episodeNumber: `i-${tag}`, title: "ตอนเดียว", idempotencyKey }),
+        name: "catalog.episode.create_draft",
+        run: idempotencyKey => ok(f.grantAuthorA, "catalog.episode.create_draft", { novelId: f.novelA, episodeNumber: `i-${tag}`, title: "ตอนเดียว", idempotencyKey }),
         count: () => episodeCount(f.novelA),
         written: 1,
       },
       {
-        name: "catalog.episode.batchCreate",
+        name: "catalog.episode.batch_create_drafts",
         run: idempotencyKey =>
-          ok(f.grantAuthorA, "catalog.episode.batchCreate", {
+          ok(f.grantAuthorA, "catalog.episode.batch_create_drafts", {
             novelId: f.novelA,
             episodes: [{ episodeNumber: `ib1-${tag}`, title: "หนึ่ง" }, { episodeNumber: `ib2-${tag}`, title: "สอง" }],
             idempotencyKey,
@@ -229,7 +229,7 @@ describe("002C durable idempotency - one key, one write", () => {
       const first = await scenario.run(idempotencyKey);
       expect(first.replayed, scenario.name).toBe(false);
       expect(await scenario.count(), scenario.name).toBe(before + scenario.written);
-      if (scenario.name === "catalog.novel.create") createdNovelIds.push(Number(first.novelId));
+      if (scenario.name === "catalog.novel.create_draft") createdNovelIds.push(Number(first.novelId));
 
       const written = await scenario.count();
       const second = await scenario.run(idempotencyKey);
@@ -242,16 +242,16 @@ describe("002C durable idempotency - one key, one write", () => {
 
   it("an update replays too - recognized before the revision, so a retry of an applied edit is not a conflict", async () => {
     const idempotencyKey = key("update");
-    const created = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create", { novelId: f.novelA, episodeNumber: `iu-${tag}`, title: "ก่อนแก้", idempotencyKey: key("seed") }));
+    const created = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create_draft", { novelId: f.novelA, episodeNumber: `iu-${tag}`, title: "ก่อนแก้", idempotencyKey: key("seed") }));
     const args = { episodeId: created.episodeId, expectedRevision: created.revision, title: "แก้ครั้งเดียว", idempotencyKey };
-    const first = episodeOf(await ok(f.grantAuthorA, "catalog.episode.update", args));
+    const first = episodeOf(await ok(f.grantAuthorA, "catalog.episode.update_draft", args));
     expect(first.replayed).toBe(false);
     expect(await titleOfEpisode(created.episodeId)).toBe("แก้ครั้งเดียว");
 
     // The row has moved on since (its revision changed), and the retry still
     // carries the OLD revision: it is the same request, so it is answered, not refused.
     expect(first.revision).not.toBe(created.revision);
-    const again = await callTool(f.grantAuthorA, "catalog.episode.update", args);
+    const again = await callTool(f.grantAuthorA, "catalog.episode.update_draft", args);
     expect(again.marker).toBeNull();
     expect(again.result).toEqual({ ...first, replayed: true });
     expect(await titleOfEpisode(created.episodeId)).toBe("แก้ครั้งเดียว");
@@ -261,14 +261,14 @@ describe("002C durable idempotency - one key, one write", () => {
   it("the same key with DIFFERENT arguments is IDEMPOTENCY_CONFLICT, nothing more is written and the first write stands", async () => {
     const revision = String((await ok(f.grantAuthorA, "catalog.novel.get", { novelId: f.novelA })).revision);
     const scenarios: Array<{ name: string; firstArgs: Record<string, unknown>; changed: Record<string, unknown> }> = [
-      { name: "catalog.novel.create", firstArgs: { title: `ชื่อแรก ${tag}`, idempotencyKey: key("diff") }, changed: { title: `ชื่อที่สอง ${tag}` } },
+      { name: "catalog.novel.create_draft", firstArgs: { title: `ชื่อแรก ${tag}`, idempotencyKey: key("diff") }, changed: { title: `ชื่อที่สอง ${tag}` } },
       {
-        name: "catalog.episode.create",
+        name: "catalog.episode.create_draft",
         firstArgs: { novelId: f.novelA, episodeNumber: `d-${tag}`, title: "แรก", idempotencyKey: key("diff") },
         changed: { title: "ต่างจากแรก" },
       },
       {
-        name: "catalog.novel.update",
+        name: "catalog.novel.update_draft",
         firstArgs: { novelId: f.novelA, expectedRevision: revision, description: "คำโปรย์แรก", idempotencyKey: key("diff") },
         changed: { description: "คำโปรย์ที่สอง" },
       },
@@ -286,7 +286,7 @@ describe("002C durable idempotency - one key, one write", () => {
       // The retry did not write: same ledger, same episodes, and - for the update - the novel still says what the first write put there.
       expect(await ledgerCount(), scenario.name).toBe(ledgerBefore + 1);
       expect(await episodeCount(f.novelA), scenario.name).toBe(rowsBefore);
-      if (scenario.name === "catalog.novel.update") {
+      if (scenario.name === "catalog.novel.update_draft") {
         expect((await ok(f.grantAuthorA, "catalog.novel.get", { novelId: f.novelA })).description, scenario.name).toBe("คำโปรย์แรก");
       }
     }
@@ -299,31 +299,31 @@ describe("002C durable idempotency - one key, one write", () => {
   it("a key is scoped to the tool, the OAuth client and the account - the same key elsewhere is another write", async () => {
     const idempotencyKey = key("scope");
     // The same key on another tool ...
-    await ok(f.grantAuthorA, "catalog.episode.create", { novelId: f.novelA, episodeNumber: `sc1-${tag}`, title: "เครื่องมือแรก", idempotencyKey });
-    const otherTool = await ok(f.grantAuthorA, "catalog.episode.batchCreate", {
+    await ok(f.grantAuthorA, "catalog.episode.create_draft", { novelId: f.novelA, episodeNumber: `sc1-${tag}`, title: "เครื่องมือแรก", idempotencyKey });
+    const otherTool = await ok(f.grantAuthorA, "catalog.episode.batch_create_drafts", {
       novelId: f.novelA,
       episodes: [{ episodeNumber: `sc2-${tag}`, title: "เครื่องมือที่สอง" }],
       idempotencyKey,
     });
     expect(batchOf(otherTool).replayed).toBe(false);
     // ... on another client of the same account ...
-    const otherClient = await ok(f.grantAuthorAOtherClient, "catalog.episode.create", { novelId: f.novelA, episodeNumber: `sc3-${tag}`, title: "ไคลเอนต์อื่น", idempotencyKey });
+    const otherClient = await ok(f.grantAuthorAOtherClient, "catalog.episode.create_draft", { novelId: f.novelA, episodeNumber: `sc3-${tag}`, title: "ไคลเอนต์อื่น", idempotencyKey });
     expect(episodeOf(otherClient).replayed).toBe(false);
     // ... and under another account.
-    const otherAccount = await ok(f.grantAuthorB, "catalog.episode.create", { novelId: f.novelB, episodeNumber: `sc4-${tag}`, title: "บัญชีอื่น", idempotencyKey });
+    const otherAccount = await ok(f.grantAuthorB, "catalog.episode.create_draft", { novelId: f.novelB, episodeNumber: `sc4-${tag}`, title: "บัญชีอื่น", idempotencyKey });
     expect(episodeOf(otherAccount).replayed).toBe(false);
 
     const ledger = await ledgerFor(idempotencyKey);
     expect(ledger).toHaveLength(4);
-    expect(ledger.map(row => row.capability).sort()).toEqual(["catalog.episode.batchCreate", "catalog.episode.create", "catalog.episode.create", "catalog.episode.create"]);
+    expect(ledger.map(row => row.capability).sort()).toEqual(["catalog.episode.batch_create_drafts", "catalog.episode.create_draft", "catalog.episode.create_draft", "catalog.episode.create_draft"]);
     expect(new Set(ledger.map(row => `${row.actorUserId}:${row.clientId}:${row.capability}`)).size).toBe(4);
     expect(ledger.filter(row => row.actorUserId === f.authorB.id)).toHaveLength(1);
   });
 
   it("upper and lower case are one key", async () => {
     const upper = key("Case").toUpperCase();
-    const first = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create", { novelId: f.novelA, episodeNumber: `case-${tag}`, title: "คีย์เดียวกัน", idempotencyKey: upper }));
-    const lower = await callTool(f.grantAuthorA, "catalog.episode.create", { novelId: f.novelA, episodeNumber: `case-${tag}`, title: "คีย์เดียวกัน", idempotencyKey: upper.toLowerCase() });
+    const first = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create_draft", { novelId: f.novelA, episodeNumber: `case-${tag}`, title: "คีย์เดียวกัน", idempotencyKey: upper }));
+    const lower = await callTool(f.grantAuthorA, "catalog.episode.create_draft", { novelId: f.novelA, episodeNumber: `case-${tag}`, title: "คีย์เดียวกัน", idempotencyKey: upper.toLowerCase() });
     expect(lower.result).toEqual({ ...first, replayed: true });
     expect(await ledgerFor(upper)).toHaveLength(1);
   });
@@ -331,14 +331,14 @@ describe("002C durable idempotency - one key, one write", () => {
   it("the ledger outlives the process: a server started fresh answers the first server's write as a replay", async () => {
     const idempotencyKey = key("restart");
     const args = { novelId: f.novelA, episodeNumber: `restart-${tag}`, title: "ข้ามการรีสตาร์ต", idempotencyKey };
-    const first = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create", args));
+    const first = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create_draft", args));
 
     const restarted: PluginMcpHarness = createPluginMcpHarness();
     await restarted.start();
     try {
       // A new process would have an empty cache by definition; here it is a
       // second server that shares nothing with the first but the database.
-      const again = await restarted.callTool(f.grantAuthorA, "catalog.episode.create", args);
+      const again = await restarted.callTool(f.grantAuthorA, "catalog.episode.create_draft", args);
       expect(again.marker).toBeNull();
       expect(again.result).toEqual({ ...first, replayed: true });
     } finally {
@@ -348,7 +348,7 @@ describe("002C durable idempotency - one key, one write", () => {
   });
 
   it("a refused write is not recorded, so the corrected call with the same key is a first write", async () => {
-    const taken = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create", { novelId: f.novelA, episodeNumber: `taken-${tag}`, title: "เลขที่ถูกใช้", idempotencyKey: key("seed") }));
+    const taken = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create_draft", { novelId: f.novelA, episodeNumber: `taken-${tag}`, title: "เลขที่ถูกใช้", idempotencyKey: key("seed") }));
     void taken;
 
     const idempotencyKey = key("retry");
@@ -360,12 +360,12 @@ describe("002C durable idempotency - one key, one write", () => {
     expect(await ledgerFor(idempotencyKey)).toHaveLength(1);
 
     // The same for a revision refusal.
-    const draft = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create", { novelId: f.novelA, episodeNumber: `rev-${tag}`, title: "ก่อนแก้", idempotencyKey: key("seed") }));
+    const draft = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create_draft", { novelId: f.novelA, episodeNumber: `rev-${tag}`, title: "ก่อนแก้", idempotencyKey: key("seed") }));
     const staleKey = key("stale");
-    const stale = await callTool(f.grantAuthorA, "catalog.episode.update", { episodeId: draft.episodeId, expectedRevision: "0".repeat(64), title: "รีวิชันผิด", idempotencyKey: staleKey });
+    const stale = await callTool(f.grantAuthorA, "catalog.episode.update_draft", { episodeId: draft.episodeId, expectedRevision: "0".repeat(64), title: "รีวิชันผิด", idempotencyKey: staleKey });
     expect(stale.result).toEqual({ code: "REVISION_CONFLICT" });
     expect(await ledgerFor(staleKey)).toEqual([]);
-    const fixed = await callTool(f.grantAuthorA, "catalog.episode.update", { episodeId: draft.episodeId, expectedRevision: draft.revision, title: "รีวิชันถูก", idempotencyKey: staleKey });
+    const fixed = await callTool(f.grantAuthorA, "catalog.episode.update_draft", { episodeId: draft.episodeId, expectedRevision: draft.revision, title: "รีวิชันถูก", idempotencyKey: staleKey });
     expect(episodeOf(fixed.result!).replayed).toBe(false);
     expect(await titleOfEpisode(draft.episodeId)).toBe("รีวิชันถูก");
   });
@@ -377,7 +377,7 @@ describe("002C durable idempotency - one key, one write", () => {
 
 describe("002C batch atomicity - all of a batch or none", () => {
   const batch = (numbers: string[], idempotencyKey: string) =>
-    callTool(f.grantAuthorA, "catalog.episode.batchCreate", {
+    callTool(f.grantAuthorA, "catalog.episode.batch_create_drafts", {
       novelId: f.novelA,
       episodes: numbers.map((episodeNumber, index) => ({ episodeNumber, title: `ตอนที่ ${index + 1} ของชุด`, content: `เนื้อหา ${index + 1}` })),
       idempotencyKey,
@@ -416,7 +416,7 @@ describe("002C batch atomicity - all of a batch or none", () => {
   });
 
   it("a number the novel already holds refuses the whole batch - the items that were fine included", async () => {
-    const held = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create", { novelId: f.novelA, episodeNumber: `held-${tag}`, title: "เลขที่มีอยู่", idempotencyKey: key("seed") }));
+    const held = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create_draft", { novelId: f.novelA, episodeNumber: `held-${tag}`, title: "เลขที่มีอยู่", idempotencyKey: key("seed") }));
     void held;
     const before = await episodeCount(f.novelA);
     const ledgerBefore = await ledgerCount();
@@ -444,7 +444,7 @@ describe("002C batch atomicity - all of a batch or none", () => {
   it("an item that breaks the catalog rules refuses the batch with a fixed sentence, before any row is written", async () => {
     const before = await episodeCount(f.novelA);
     const ledgerBefore = await ledgerCount();
-    const read = await callTool(f.grantAuthorA, "catalog.episode.batchCreate", {
+    const read = await callTool(f.grantAuthorA, "catalog.episode.batch_create_drafts", {
       novelId: f.novelA,
       episodes: [
         { episodeNumber: `okb-${tag}`, title: "ปกติ" },
@@ -459,20 +459,20 @@ describe("002C batch atomicity - all of a batch or none", () => {
 
   it("more items than the bound are refused by validation, and an empty batch too", async () => {
     const before = await episodeCount(f.novelA);
-    const tooMany = await callTool(f.grantAuthorA, "catalog.episode.batchCreate", {
+    const tooMany = await callTool(f.grantAuthorA, "catalog.episode.batch_create_drafts", {
       novelId: f.novelA,
       episodes: Array.from({ length: 21 }, (_, index) => ({ episodeNumber: `tm${index}-${tag}`, title: "เกินจำนวน" })),
       idempotencyKey: key("batch-max"),
     });
     expect(tooMany.errorCode).toBe("INVALID_PARAMS");
-    const empty = await callTool(f.grantAuthorA, "catalog.episode.batchCreate", { novelId: f.novelA, episodes: [], idempotencyKey: key("batch-max") });
+    const empty = await callTool(f.grantAuthorA, "catalog.episode.batch_create_drafts", { novelId: f.novelA, episodes: [], idempotencyKey: key("batch-max") });
     expect(empty.errorCode).toBe("INVALID_PARAMS");
     expect(await episodeCount(f.novelA)).toBe(before);
   });
 
   it("a batch into a novel that does not exist writes nothing - for an admin too", async () => {
     const unknownNovel = 2_000_000_000;
-    const read = await callTool(f.grantAdmin, "catalog.episode.batchCreate", {
+    const read = await callTool(f.grantAdmin, "catalog.episode.batch_create_drafts", {
       novelId: unknownNovel,
       episodes: [{ episodeNumber: `nb-${tag}`, title: "ไม่มีนิยาย" }],
       idempotencyKey: key("batch-unknown"),
@@ -514,7 +514,7 @@ describe("002C concurrent duplicates - requests that race still write once", () 
   it("eight identical novel creates racing on one key: one novel", async () => {
     const idempotencyKey = key("race-novel");
     const novelsBefore = await getTestDb().select({ id: novels.id }).from(novels).where(eq(novels.authorUserId, f.authorA.id));
-    const reads = await race(() => callTool(f.grantAuthorA, "catalog.novel.create", { title: `นิยายแข่งกันสร้าง ${tag}`, idempotencyKey }));
+    const reads = await race(() => callTool(f.grantAuthorA, "catalog.novel.create_draft", { title: `นิยายแข่งกันสร้าง ${tag}`, idempotencyKey }));
     const tally = countsOf(reads);
     expect(tally).toEqual({ ok: RACERS, replayed: RACERS - 1, conflicts: {} });
     const ids = new Set(reads.map(read => String(read.result?.novelId)));
@@ -527,7 +527,7 @@ describe("002C concurrent duplicates - requests that race still write once", () 
   it("two batches racing on overlapping numbers: one whole batch is written, none of the other", async () => {
     const before = await episodeCount(f.novelA);
     const batchOfTool = (extra: string) =>
-      callTool(f.grantAuthorA, "catalog.episode.batchCreate", {
+      callTool(f.grantAuthorA, "catalog.episode.batch_create_drafts", {
         novelId: f.novelA,
         episodes: [{ episodeNumber: `ov-shared-${tag}`, title: "ซ้อนกัน" }, { episodeNumber: extra, title: "ของฝั่งนั้น" }],
         idempotencyKey: key("race-batch"),
@@ -542,10 +542,10 @@ describe("002C concurrent duplicates - requests that race still write once", () 
   });
 
   it("eight updates racing on one episode with the SAME revision and different keys: one is applied, the rest are revision conflicts", async () => {
-    const draft = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create", { novelId: f.novelA, episodeNumber: `raceu-${tag}`, title: "ก่อนแก้", idempotencyKey: key("seed") }));
+    const draft = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create_draft", { novelId: f.novelA, episodeNumber: `raceu-${tag}`, title: "ก่อนแก้", idempotencyKey: key("seed") }));
     const ledgerBefore = await ledgerCount();
     const reads = await race(() =>
-      callTool(f.grantAuthorA, "catalog.episode.update", { episodeId: draft.episodeId, expectedRevision: draft.revision, title: "แก้ครั้งเดียว", idempotencyKey: key("race-update") })
+      callTool(f.grantAuthorA, "catalog.episode.update_draft", { episodeId: draft.episodeId, expectedRevision: draft.revision, title: "แก้ครั้งเดียว", idempotencyKey: key("race-update") })
     );
     const tally = countsOf(reads);
     expect(tally.ok).toBe(1);
@@ -555,11 +555,11 @@ describe("002C concurrent duplicates - requests that race still write once", () 
   });
 
   it("eight identical updates racing on one key: applied once, answered eight times, recorded once", async () => {
-    const draft = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create", { novelId: f.novelA, episodeNumber: `raceuk-${tag}`, title: "ก่อนแก้", idempotencyKey: key("seed") }));
+    const draft = episodeOf(await ok(f.grantAuthorA, "catalog.episode.create_draft", { novelId: f.novelA, episodeNumber: `raceuk-${tag}`, title: "ก่อนแก้", idempotencyKey: key("seed") }));
     const ledgerBefore = await ledgerCount();
     const idempotencyKey = key("race-update-key");
     const reads = await race(() =>
-      callTool(f.grantAuthorA, "catalog.episode.update", { episodeId: draft.episodeId, expectedRevision: draft.revision, title: "แก้ด้วยคีย์เดียว", idempotencyKey })
+      callTool(f.grantAuthorA, "catalog.episode.update_draft", { episodeId: draft.episodeId, expectedRevision: draft.revision, title: "แก้ด้วยคีย์เดียว", idempotencyKey })
     );
     const tally = countsOf(reads);
     expect(tally).toEqual({ ok: RACERS, replayed: RACERS - 1, conflicts: {} });

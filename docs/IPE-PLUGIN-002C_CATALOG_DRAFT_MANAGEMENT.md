@@ -2,6 +2,17 @@
 
 Status: **LOCAL CANDIDATE — not pushed, no Draft PR, for review by the
 technical lead.**
+
+> **R1 supersedes parts of this document.** It describes the first candidate
+> (`dcd371fb4200d062a0d9d4a833c77969c32bb398`).
+> [IPE-PLUGIN-002C-R1_CONTRACT_AND_FINANCIAL_SAFETY.md](IPE-PLUGIN-002C-R1_CONTRACT_AND_FINANCIAL_SAFETY.md)
+> is current wherever the two differ: the tool names are now the Approved
+> Specification's five and both novel writes take `categoryIds` and
+> `authorName`; `catalog.episode.update_draft` runs a Transactional Mutation
+> Guard; the backfill of migration 0084 keeps `updatedAt` and fails closed on
+> the legacy publication history; a refused write is audited; the ledger has
+> its check in the hard-delete registry. The paragraphs this touches carry an
+> **R1** note.
 Base: `main` @ `a4b9015ec5e15ebdb3e66fa6f55eb58b414a8beb`.
 Branch: `feat/ipe-plugin-catalog-draft`, worktree
 `C:\ai-workspace\ipenovel-plugin-catalog-draft`.
@@ -26,11 +37,11 @@ publishes, unpublishes or deletes.
 
 | Tool | Scope | Args (strict) |
 | --- | --- | --- |
-| `catalog.novel.create` | `catalog:write` | `title` (≤ 500), `description?` (≤ 5,000), `storyStatus?`, `idempotencyKey` |
-| `catalog.novel.update` | `catalog:write` | `novelId`, `expectedRevision`, `title?`, `description?`, `storyStatus?`, `idempotencyKey` |
-| `catalog.episode.create` | `episode:write` | `novelId`, `episodeNumber` (≤ 100), `title` (≤ 500), `description?`, `content?` (≤ 100,000 code units), `contentFormat?`, `isFree?`, `price?`, `sortOrder?`, `idempotencyKey` |
-| `catalog.episode.update` | `episode:write` | `episodeId`, `expectedRevision`, then any of `episodeNumber`, `title`, `description`, `content`, `contentFormat`, `isFree`, `price`, `sortOrder`, and `idempotencyKey` |
-| `catalog.episode.batchCreate` | `episode:write` | `novelId`, `episodes` (1–20 items shaped like `catalog.episode.create` without `novelId`; ≤ 1,000,000 code units of text in total), `idempotencyKey` |
+| `catalog.novel.create_draft` | `catalog:write` | `title` (≤ 500), `description?` (≤ 5,000), `storyStatus?`, `categoryIds?` (≤ 8, **R1**), `authorName?` (administrators only, **R1**), `idempotencyKey` |
+| `catalog.novel.update_draft` | `catalog:write` | `novelId`, `expectedRevision`, `title?`, `description?`, `storyStatus?`, `categoryIds?` (**R1**), `authorName?` (**R1**), `idempotencyKey` |
+| `catalog.episode.create_draft` | `episode:write` | `novelId`, `episodeNumber` (≤ 100), `title` (≤ 500), `description?`, `content?` (≤ 100,000 code units), `contentFormat?`, `isFree?`, `price?`, `sortOrder?`, `idempotencyKey` |
+| `catalog.episode.update_draft` | `episode:write` | `episodeId`, `expectedRevision`, then any of `episodeNumber`, `title`, `description`, `content`, `contentFormat`, `isFree`, `price`, `sortOrder`, and `idempotencyKey` |
+| `catalog.episode.batch_create_drafts` | `episode:write` | `novelId`, `episodes` (1–20 items shaped like `catalog.episode.create_draft` without `novelId`; ≤ 1,000,000 code units of text in total), `idempotencyKey` |
 
 Two new scopes - `catalog:write` and `episode:write` - so the registry is
 38 tools and 18 scopes (33 and 16 before). They do not imply each other and
@@ -41,16 +52,18 @@ for NEW clients. One additive migration: `0084_plugin_catalog_draft`.
 An answer is the identity of the row written and the revision to use next -
 `{ novelId, …, revision, replayed }` - never episode text. `catalog.novel.get`
 gained one field, `revision`, so a novel has a revision token to hand to
-`catalog.novel.update` (an episode's token is the `editorRevision` 002B
-already returns).
+`catalog.novel.update_draft` (an episode's token is the `editorRevision` 002B
+already returns). **R1:** a novel's revision covers its categories too, and a
+novel's answer carries `authorName` and `categoryIds`.
 
 **How CI runs it.** No new step was needed for the suites: the M29.3 gate's
 two plugin steps take the `server/plugin` directory, so both jobs (`verify`
-on MySQL 8.0 and `verify-mariadb`) already run the three new integration
-suites and the two new unit suites. One workflow line changed: the server-wide
-tripwire `server/episodeFirstPublishedAt.static.test.ts` lives outside
-`server/plugin` (it pins writers across the server), so the plugin unit step
-of **both** jobs now lists it.
+on MySQL 8.0 and `verify-mariadb`) already run the integration suites (three
+at first, **R1:** six) and the unit suites. One workflow line changed: the
+server-wide tripwire `server/episodeFirstPublishedAt.static.test.ts` lives
+outside `server/plugin` (it pins writers across the server), so the plugin unit
+step of **both** jobs now lists it (**R1:** together with the mutation guard's
+unit and parity tests, `server/services/episodeDraftMutationGuard.test.ts`).
 
 ## Tool contract
 
@@ -73,6 +86,7 @@ database message, a row, or stored text:
 | `CONFLICT NOVEL_NOT_DRAFT` | the novel is published | edit it on the website |
 | `CONFLICT EPISODE_NUMBER_CONFLICT` | the number is taken in this novel (aliases count: `1` and `001` are one number) | choose another number |
 | `CONFLICT IDEMPOTENCY_CONFLICT` | this key was already used with different arguments | use a new key |
+| **R1:** `CONFLICT EPISODE_PURCHASED`, `EPISODE_ENTITLED`, `EPISODE_PACKAGE`, `EPISODE_LEGACY_FILE`, `EPISODE_IN_EDITORIAL_FLOW` | the episode is not a plain draft: money, a gift, a package, a legacy file or Writer Studio has touched it | edit it on the website |
 | `NOT_FOUND` | no such novel / episode, or not the caller's | re-read the list |
 | `INVALID_PARAMS` + sentence | a catalog rule: nothing to change, a free episode with a price, a priced episode without one, a batch over its text bound, an account with no author name | fix the arguments |
 | `INSUFFICIENT_SCOPE` (in-band, with the challenge) | the link lacks `catalog:write` / `episode:write` | consent again (R4A) |
@@ -95,8 +109,10 @@ draft.** `episodes.firstPublishedAt` (migration 0084) is stamped the first
 time an episode is published and is never cleared, so an unpublish - which
 only flips `isPublished` - cannot hide that the episode was out. The guard
 refuses when `firstPublishedAt`, `publishedAt` or `isPublished` says
-"published": `server/plugin/catalogDraftWrite.ts` (`assertNeverPublished`).
-The marker is written at every publish transition:
+"published" (**R1:** that rule is now the row half of the Transactional
+Mutation Guard, `server/services/episodeDraftMutationGuard.ts`, which also
+refuses an episode that money, a gift, a package, a legacy file, a reader or
+Writer Studio has touched). The marker is written at every publish transition:
 
 - centrally in `db.createEpisode` / `db.updateEpisode`, which the admin
   episode routes and both package imports go through;
@@ -129,6 +145,10 @@ Two points a reviewer will ask about:
   it cannot see are those published by a path that never stamped `publishedAt`
   and then unpublished before this deploy - no evidence of it survives in the
   row, so they start out as drafts.
+  **R1:** the backfill now has a second pass that fails closed on the legacy
+  publication history - a purchase, an order, a cart line, an upgrade credit,
+  a gift, a package mapping, reading progress, an editorial stage, a package
+  or a legacy file - and leaves `updatedAt` where it was. See the R1 document.
 
 **2. One transaction across authorization, revision check and mutation.**
 Each write is one transaction opened through the catalog's own helpers
@@ -155,11 +175,13 @@ requests after one episode number or one revision - write once.
 
 **5. Migration compatibility.** `drizzle/0084_plugin_catalog_draft.sql` adds
 the column through the `information_schema` + `PREPARE` guard the repair
-migrations use (re-running it is safe), backfills it in one pass
-(`COALESCE(publishedAt, updatedAt)` for rows that are published or carry a
-`publishedAt`; never-published rows stay NULL), and creates the ledger with
+migrations use (re-running it is safe) and creates the ledger with
 `CREATE TABLE IF NOT EXISTS`. No CHECK constraint, no explicit collation, no
 generated column - one file for MySQL 8.0, MySQL 8.4 and MariaDB 11.4.
+**R1:** the backfill is two passes - `COALESCE(publishedAt, updatedAt)` for
+rows that are published or carry a `publishedAt`, then the same for
+unpublished rows the legacy publication history names - and both assign
+`updatedAt` its own value, so no row's timestamp moves.
 
 **6. OAuth scope challenge for the two write scopes.** Nothing new was
 needed: R4A derives the Protected Resource Metadata, the per-tool
@@ -175,22 +197,29 @@ keeps its scopes and is still refused.
 `engagementIdempotencyRecords.userId`: the rows are an account's own retry
 tokens. Consequences, all fail-closed: an account holding a ledger row is not
 auto-recovered, is refused by Advanced Account Merge
-(`IPE007_UNSUPPORTED_DIRECT_TABLES`), and blocks a hard delete. An account
-that never wrote through these tools holds no row and is not affected.
+(`IPE007_UNSUPPORTED_DIRECT_TABLES`), and blocks a hard delete (**R1:** the
+inventory already said so; the registry the assessment reads now has the
+check - the first candidate had classified the table without adding it). An
+account that never wrote through these tools holds no row and is not affected.
 
 ## Deployment notes
 
-- Migration 0084 adds a nullable column, one table, and runs one `UPDATE`
-  over `episodes`. On a large table run it in a quiet window.
+- Migration 0084 adds a nullable column, one table, and runs two `UPDATE`s
+  over `episodes` (**R1**; measured: about 6-10 seconds for 200,000 synthetic
+  rows on each engine - see the R1 document). On a large table run it in a
+  quiet window.
 - Adding a column changes `episodeEditorRevision` for every episode once: a
   Writer Studio tab open across the deploy gets one `CONFLICT`, and the
   plugin's episode-text cursors issued before are stale once.
 - Existing OAuth clients are not widened: a client registered with 13 or 16
   scopes is refused the two write scopes (`invalid_scope`) until an operator
   widens its `allowedScopes` deliberately.
-- A refused write (conflict, denial) is not written to `pluginAuditLogs` -
-  the dispatcher audits allowed calls and `NOT_FOUND` only, as for every
-  earlier tool. The ledger holds accepted writes only.
+- **R1: a refused write IS written to `pluginAuditLogs`** - for the five
+  draft tools, as `mcp_tool_denied` with the tool and a fixed code only
+  (never an id, an argument, stored content or a credential). Before R1 the
+  dispatcher audited allowed calls and `NOT_FOUND` only, as for every earlier
+  tool; it still does for all the other tools. The ledger holds accepted
+  writes only.
 - The marker is only as good as the publish paths: a row flipped by hand in
   the database (`UPDATE episodes SET isPublished = 1`) leaves no marker.
 - **Followers are not notified when a plugin-created novel is first
@@ -221,9 +250,10 @@ before a push:
 3. **Limits**: 100,000 code units of text per episode, 20 episodes and
    1,000,000 code units of text per batch.
 4. **No publish, unpublish or delete tool**, and no argument can carry
-   publication state, a file, an owner or a byline (the argument schemas are
-   closed).
-5. **Novels have no "ever published" marker**: `catalog.novel.update` is
+   publication state, a file or an owner (the argument schemas are closed).
+   **R1:** an administrator may name the author shown on a novel
+   (`authorName`); ownership is still never an argument.
+5. **Novels have no "ever published" marker**: `catalog.novel.update_draft` is
    refused while the novel is published and allowed again once it is
    archived. The ticket's wording is about episodes.
 6. **Key namespace** includes the OAuth client, and keys compare without
@@ -319,6 +349,13 @@ are untouched, so the dependency-freeze policy has nothing to evaluate;
 migration 0060 is untouched.
 
 ### The suites of this ticket
+
+**R1:** the counts below are the first candidate's. The R1 round added three
+integration suites - the mutation guard (23 tests), the tool contract (18)
+and the account lifecycle with retry semantics (19) - grew the marker suite
+to 18 tests with the rewritten backfill, and the plugin integration step is
+now 12 files / 311 tests on each engine. The evidence of the R1 round is in
+the R1 document.
 
 The three integration suites ran on every engine inside the plugin step; the
 unit suites take no database and ran once.

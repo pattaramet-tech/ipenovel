@@ -33,9 +33,9 @@
 // surface is still draft.edit + checker.run + the six 001E knowledge writes.
 //
 // 002C (Catalog Draft Management) adds five MUTATION tools over the same
-// catalog behind two new scopes: catalog.novel.create / catalog.novel.update
-// (catalog:write) and catalog.episode.create / catalog.episode.update /
-// catalog.episode.batchCreate (episode:write). Same authorization as the 002B
+// catalog behind two new scopes: catalog.novel.create_draft / catalog.novel.update_draft
+// (catalog:write) and catalog.episode.create_draft / catalog.episode.update_draft /
+// catalog.episode.batch_create_drafts (episode:write). Same authorization as the 002B
 // reads, on locked rows. They only ever create or change DRAFTS: an episode
 // that is published, or ever was, is refused, and nothing here publishes,
 // unpublishes or deletes - publishing stays on the website.
@@ -277,36 +277,39 @@ export const PLUGIN_CAPABILITIES = {
   // Five writes over the same catalog, behind catalog:write / episode:write.
   // Authorization is the 002B rule decided on locked rows; a write happens at
   // most once per idempotencyKey, only against the revision the caller read,
-  // and only while its target has never been published.
-  "catalog.novel.create": {
+  // and only while its target has never been published. R1: an episode is
+  // also refused while any reader could ever have reached it - sold, ordered,
+  // granted, packaged, mapped, filed or staged (server/services/
+  // episodeDraftMutationGuard.ts).
+  "catalog.novel.create_draft": {
     requiredScope: "catalog:write",
     effect: "MUTATION",
     description:
-      "Create a novel in the WEBSITE CATALOG as an unpublished draft (publicationStatus 'archived': readers do not see it until it is published on the website). Fields: title, description, storyStatus. The novel belongs to the calling account, which must be an admin or an author (the byline is the account's own author name). Nothing else changes and nothing is published. The answer names the novel (novelId, slug) and gives its revision, which catalog.novel.update needs. idempotencyKey: a retry with the same key and the same arguments returns the first answer instead of creating a second novel; the same key with different arguments is CONFLICT IDEMPOTENCY_CONFLICT.",
+      "Create a novel in the WEBSITE CATALOG as an unpublished draft (publicationStatus 'archived': readers do not see it until it is published on the website). Fields: title, description, storyStatus, categoryIds (at most 8 ids from catalog.category.list; default none) and authorName (the name shown on the novel; administrators only - an author's novels always carry the author name of the account, which is also an administrator's default). The novel BELONGS to the calling account, which must be an admin or an author; nothing in this tool changes who owns a novel. Nothing is published. The answer names the novel (novelId, slug, authorName, categoryIds) and gives its revision, which catalog.novel.update_draft needs. idempotencyKey: a retry with the same key and the same arguments returns the first answer instead of creating a second novel; the same key with different arguments is CONFLICT IDEMPOTENCY_CONFLICT.",
   },
-  "catalog.novel.update": {
+  "catalog.novel.update_draft": {
     requiredScope: "catalog:write",
     effect: "MUTATION",
     description:
-      "Change the title, description or storyStatus of ONE catalog novel while it is not published (publicationStatus 'archived'). An admin may change any novel, an author only the novels they own; anyone else, or a novel outside that scope, is refused or NOT_FOUND. CONFLICT NOVEL_NOT_DRAFT: the novel is published - this tool never publishes, unpublishes, or changes a published novel. Send expectedRevision, the revision of catalog.novel.get or of the last write: CONFLICT REVISION_CONFLICT means the novel changed since it was read - read it again. A new title gives the novel a new slug. idempotencyKey as in catalog.novel.create.",
+      "Change the title, description, storyStatus, categories or author name of ONE catalog novel while it is not published (publicationStatus 'archived'). categoryIds is the novel's WHOLE new set of categories (it replaces the current set; an empty list clears them; omitted leaves them). authorName is for administrators only and never changes the owner. An admin may change any novel, an author only the novels they own; anyone else, or a novel outside that scope, is refused or NOT_FOUND. CONFLICT NOVEL_NOT_DRAFT: the novel is published - this tool never publishes, unpublishes, or changes a published novel. Send expectedRevision, the revision of catalog.novel.get or of the last write: CONFLICT REVISION_CONFLICT means the novel changed since it was read - read it again. A new title gives the novel a new slug. idempotencyKey as in catalog.novel.create_draft.",
   },
-  "catalog.episode.create": {
+  "catalog.episode.create_draft": {
     requiredScope: "episode:write",
     effect: "MUTATION",
     description:
-      "Create ONE episode of a catalog novel as an unpublished draft: episodeNumber, title, description, content (plain_text, markdown or html - default plain_text), isFree and price, sortOrder. A plugin draft is always a single chapter (saleMode 'chapter') and is never published - publishing stays on the website. Access to the novel as catalog.novel.update. The number must be free in the novel, aliases counting as the same number (1 and 001): CONFLICT EPISODE_NUMBER_CONFLICT. The answer names the episode and gives its revision. idempotencyKey as in catalog.novel.create.",
+      "Create ONE episode of a catalog novel as an unpublished draft: episodeNumber, title, description, content (plain_text, markdown or html - default plain_text), isFree and price, sortOrder. A plugin draft is always a single chapter (saleMode 'chapter') and is never published - publishing stays on the website. Access to the novel as catalog.novel.update_draft. The number must be free in the novel, aliases counting as the same number (1 and 001): CONFLICT EPISODE_NUMBER_CONFLICT. The answer names the episode and gives its revision. idempotencyKey as in catalog.novel.create_draft.",
   },
-  "catalog.episode.update": {
+  "catalog.episode.update_draft": {
     requiredScope: "episode:write",
     effect: "MUTATION",
     description:
-      "Change ONE catalog episode's number, title, description, content, contentFormat, free flag / price or sortOrder - only while the episode has NEVER been published. CONFLICT EPISODE_NOT_DRAFT: it is published, or it was published and later set back to draft; no revision makes that editable here. Access to its novel as catalog.novel.update. Send expectedRevision, the editorRevision of catalog.episode.get or the revision of the last write: CONFLICT REVISION_CONFLICT means the episode changed since it was read - read it again. A new number must be free in the novel: CONFLICT EPISODE_NUMBER_CONFLICT. idempotencyKey as in catalog.novel.create.",
+      "Change ONE catalog episode's number, title, description, content, contentFormat, free flag / price or sortOrder - only while the episode is a plain draft that no reader could ever have reached. CONFLICT EPISODE_NOT_DRAFT: it is published, or it was published and later set back to draft; no revision makes that editable here. CONFLICT EPISODE_PURCHASED: a purchase, order, cart line or package-upgrade credit names it. CONFLICT EPISODE_ENTITLED: an administrator granted it to a reader. CONFLICT EPISODE_PACKAGE: it is a package or is mapped into one. CONFLICT EPISODE_LEGACY_FILE: it carries a legacy file. CONFLICT EPISODE_IN_EDITORIAL_FLOW: it is staged in Writer Studio - continue there. Each of them is final for this tool: edit such an episode on the website. Access to its novel as catalog.novel.update_draft. Send expectedRevision, the editorRevision of catalog.episode.get or the revision of the last write: CONFLICT REVISION_CONFLICT means the episode changed since it was read - read it again. A new number must be free in the novel: CONFLICT EPISODE_NUMBER_CONFLICT. idempotencyKey as in catalog.novel.create_draft.",
   },
-  "catalog.episode.batchCreate": {
+  "catalog.episode.batch_create_drafts": {
     requiredScope: "episode:write",
     effect: "MUTATION",
     description:
-      "Create several draft episodes of ONE catalog novel in a single write - all of them or none. episodes holds 1 to 20 items with the fields of catalog.episode.create (no novelId), at most 1,000,000 code units of text in total. Every number must be free in the novel, also against the other items of the same batch: CONFLICT EPISODE_NUMBER_CONFLICT and the whole batch is not written. Access to the novel as catalog.novel.update. One idempotencyKey covers the whole batch. The answer lists the episodes in the order given, each with its revision.",
+      "Create several draft episodes of ONE catalog novel in a single write - all of them or none. episodes holds 1 to 20 items with the fields of catalog.episode.create_draft (no novelId), at most 1,000,000 code units of text in total. Every number must be free in the novel, also against the other items of the same batch: CONFLICT EPISODE_NUMBER_CONFLICT and the whole batch is not written. Access to the novel as catalog.novel.update_draft. One idempotencyKey covers the whole batch. The answer lists the episodes in the order given, each with its revision.",
   },
 } as const satisfies Record<string, PluginCapabilityDefinition>;
 
@@ -444,11 +447,11 @@ export const PLUGIN_V1_ENABLED_CAPABILITIES = [
   "catalog.episode.get",
   "catalog.episode.read",
   "catalog.episode.scan",
-  "catalog.novel.create",
-  "catalog.novel.update",
-  "catalog.episode.create",
-  "catalog.episode.update",
-  "catalog.episode.batchCreate",
+  "catalog.novel.create_draft",
+  "catalog.novel.update_draft",
+  "catalog.episode.create_draft",
+  "catalog.episode.update_draft",
+  "catalog.episode.batch_create_drafts",
 ] as const satisfies readonly PluginCapability[];
 
 /** The bounded 001D mutation allowlist - the ONLY edit commands a plugin may carry. */

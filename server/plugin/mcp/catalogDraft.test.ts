@@ -31,11 +31,11 @@ const REVISION = "a".repeat(64);
 const episode = { episodeNumber: "1", title: "ตอนที่ 1" };
 
 const valid: Record<string, Record<string, unknown>> = {
-  "catalog.novel.create": { title: "นิยายใหม่", idempotencyKey: KEY },
-  "catalog.novel.update": { novelId: 9, expectedRevision: REVISION, title: "นิยายใหม่", idempotencyKey: KEY },
-  "catalog.episode.create": { novelId: 9, ...episode, idempotencyKey: KEY },
-  "catalog.episode.update": { episodeId: 41, expectedRevision: REVISION, title: "ตอนที่ 1 ใหม่", idempotencyKey: KEY },
-  "catalog.episode.batchCreate": { novelId: 9, episodes: [episode], idempotencyKey: KEY },
+  "catalog.novel.create_draft": { title: "นิยายใหม่", idempotencyKey: KEY },
+  "catalog.novel.update_draft": { novelId: 9, expectedRevision: REVISION, title: "นิยายใหม่", idempotencyKey: KEY },
+  "catalog.episode.create_draft": { novelId: 9, ...episode, idempotencyKey: KEY },
+  "catalog.episode.update_draft": { episodeId: 41, expectedRevision: REVISION, title: "ตอนที่ 1 ใหม่", idempotencyKey: KEY },
+  "catalog.episode.batch_create_drafts": { novelId: 9, episodes: [episode], idempotencyKey: KEY },
 };
 
 describe("002C argument schemas", () => {
@@ -88,9 +88,9 @@ describe("002C argument schemas", () => {
     }
     for (const name of forbidden) expect(propertyNames.has(name), name).toBe(false);
     // Nothing can smuggle one in either: every object is closed.
-    expect(CatalogNovelCreateArgsSchema.safeParse({ ...valid["catalog.novel.create"], publicationStatus: "published" }).success).toBe(false);
-    expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create"], isPublished: true }).success).toBe(false);
-    expect(CatalogEpisodeUpdateArgsSchema.safeParse({ ...valid["catalog.episode.update"], authorUserId: 7 }).success).toBe(false);
+    expect(CatalogNovelCreateArgsSchema.safeParse({ ...valid["catalog.novel.create_draft"], publicationStatus: "published" }).success).toBe(false);
+    expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create_draft"], isPublished: true }).success).toBe(false);
+    expect(CatalogEpisodeUpdateArgsSchema.safeParse({ ...valid["catalog.episode.update_draft"], authorUserId: 7 }).success).toBe(false);
     expect(
       CatalogEpisodeBatchCreateArgsSchema.safeParse({ novelId: 9, episodes: [{ ...episode, saleMode: "package" }], idempotencyKey: KEY }).success
     ).toBe(false);
@@ -103,14 +103,14 @@ describe("002C argument schemas", () => {
       expect(schema.safeParse(withoutKey).success, `${name} without a key`).toBe(false);
     }
     for (const bad of ["", "short", "has space", "thai-ไทย", "line\nbreak", "x".repeat(256), "quote\"key"]) {
-      expect(CatalogNovelCreateArgsSchema.safeParse({ ...valid["catalog.novel.create"], idempotencyKey: bad }).success, bad).toBe(false);
+      expect(CatalogNovelCreateArgsSchema.safeParse({ ...valid["catalog.novel.create_draft"], idempotencyKey: bad }).success, bad).toBe(false);
     }
-    expect(CatalogNovelCreateArgsSchema.safeParse({ ...valid["catalog.novel.create"], idempotencyKey: "a.b_C:9-x" }).success).toBe(true);
-    expect(CatalogNovelCreateArgsSchema.safeParse({ ...valid["catalog.novel.create"], idempotencyKey: "x".repeat(255) }).success).toBe(true);
+    expect(CatalogNovelCreateArgsSchema.safeParse({ ...valid["catalog.novel.create_draft"], idempotencyKey: "a.b_C:9-x" }).success).toBe(true);
+    expect(CatalogNovelCreateArgsSchema.safeParse({ ...valid["catalog.novel.create_draft"], idempotencyKey: "x".repeat(255) }).success).toBe(true);
   });
 
   it("requires expectedRevision on both updates, as the 64-hex digest the read tools return", () => {
-    for (const name of ["catalog.novel.update", "catalog.episode.update"]) {
+    for (const name of ["catalog.novel.update_draft", "catalog.episode.update_draft"]) {
       const { expectedRevision: _revision, ...withoutRevision } = valid[name];
       const schema = CATALOG_DRAFT_TOOL_SCHEMAS[name as keyof typeof CATALOG_DRAFT_TOOL_SCHEMAS];
       expect(schema.safeParse(withoutRevision).success, `${name} without a revision`).toBe(false);
@@ -123,41 +123,41 @@ describe("002C argument schemas", () => {
   it("requires the id of the novel or episode the write is about - the caller never names an account", () => {
     const create = CatalogEpisodeCreateArgsSchema.safeParse({ ...episode, idempotencyKey: KEY });
     expect(create.success).toBe(false);
-    const update = CatalogEpisodeUpdateArgsSchema.safeParse({ ...valid["catalog.episode.update"], episodeId: 0 });
+    const update = CatalogEpisodeUpdateArgsSchema.safeParse({ ...valid["catalog.episode.update_draft"], episodeId: 0 });
     expect(update.success).toBe(false);
-    expect(CatalogNovelUpdateArgsSchema.safeParse({ ...valid["catalog.novel.update"], novelId: 1.5 }).success).toBe(false);
+    expect(CatalogNovelUpdateArgsSchema.safeParse({ ...valid["catalog.novel.update_draft"], novelId: 1.5 }).success).toBe(false);
   });
 
   it("bounds a title, a description and one episode's text, and keeps the price a decimal string", () => {
-    expect(CatalogNovelCreateArgsSchema.safeParse({ ...valid["catalog.novel.create"], title: " " }).success).toBe(false);
+    expect(CatalogNovelCreateArgsSchema.safeParse({ ...valid["catalog.novel.create_draft"], title: " " }).success).toBe(false);
     expect(
-      CatalogNovelCreateArgsSchema.safeParse({ ...valid["catalog.novel.create"], title: "x".repeat(PLUGIN_CATALOG_DRAFT_TITLE_MAX_CHARS + 1) }).success
+      CatalogNovelCreateArgsSchema.safeParse({ ...valid["catalog.novel.create_draft"], title: "x".repeat(PLUGIN_CATALOG_DRAFT_TITLE_MAX_CHARS + 1) }).success
     ).toBe(false);
-    expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create"], content: "x".repeat(PLUGIN_CATALOG_DRAFT_CONTENT_MAX_CHARS) }).success).toBe(true);
+    expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create_draft"], content: "x".repeat(PLUGIN_CATALOG_DRAFT_CONTENT_MAX_CHARS) }).success).toBe(true);
     expect(
-      CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create"], content: "x".repeat(PLUGIN_CATALOG_DRAFT_CONTENT_MAX_CHARS + 1) }).success
+      CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create_draft"], content: "x".repeat(PLUGIN_CATALOG_DRAFT_CONTENT_MAX_CHARS + 1) }).success
     ).toBe(false);
     // The schema bounds the SHAPE of a price; whether it may be 0 is decided per write (free or not).
     for (const price of ["45", "45.5", "45.50", "0", "0.00"]) {
-      expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create"], price }).success, price).toBe(true);
+      expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create_draft"], price }).success, price).toBe(true);
     }
     for (const price of ["-1.00", "1,000", "abc", "1.234", "123456789.00", ""]) {
-      expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create"], price }).success, price).toBe(false);
+      expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create_draft"], price }).success, price).toBe(false);
     }
   });
 
   it("takes the content format the website knows, and a positive sort order", () => {
     for (const format of ["plain_text", "markdown", "html"]) {
-      expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create"], contentFormat: format }).success, format).toBe(true);
+      expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create_draft"], contentFormat: format }).success, format).toBe(true);
     }
-    expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create"], contentFormat: "pdf" }).success).toBe(false);
-    expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create"], sortOrder: 1 }).success).toBe(true);
+    expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create_draft"], contentFormat: "pdf" }).success).toBe(false);
+    expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create_draft"], sortOrder: 1 }).success).toBe(true);
     for (const sortOrder of [0, -1, 1.5]) {
-      expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create"], sortOrder }).success, String(sortOrder)).toBe(false);
+      expect(CatalogEpisodeCreateArgsSchema.safeParse({ ...valid["catalog.episode.create_draft"], sortOrder }).success, String(sortOrder)).toBe(false);
     }
   });
 
-  it("bounds a batch: 1 to 20 closed items, each shaped like catalog.episode.create", () => {
+  it("bounds a batch: 1 to 20 closed items, each shaped like catalog.episode.create_draft", () => {
     const batch = (count: number) => ({
       novelId: 9,
       episodes: Array.from({ length: count }, (_, index) => ({ ...episode, episodeNumber: String(index + 1) })),
@@ -179,11 +179,11 @@ describe("002C argument schemas", () => {
   it("derives a closed tools/list inputSchema from each argument schema, naming exactly what is required", () => {
     type JsonSchema = { type: string; additionalProperties: boolean; required: string[]; properties: Record<string, Record<string, unknown>> };
     const required: Record<string, string[]> = {
-      "catalog.novel.create": ["idempotencyKey", "title"],
-      "catalog.novel.update": ["expectedRevision", "idempotencyKey", "novelId"],
-      "catalog.episode.create": ["episodeNumber", "idempotencyKey", "novelId", "title"],
-      "catalog.episode.update": ["episodeId", "expectedRevision", "idempotencyKey"],
-      "catalog.episode.batchCreate": ["episodes", "idempotencyKey", "novelId"],
+      "catalog.novel.create_draft": ["idempotencyKey", "title"],
+      "catalog.novel.update_draft": ["expectedRevision", "idempotencyKey", "novelId"],
+      "catalog.episode.create_draft": ["episodeNumber", "idempotencyKey", "novelId", "title"],
+      "catalog.episode.update_draft": ["episodeId", "expectedRevision", "idempotencyKey"],
+      "catalog.episode.batch_create_drafts": ["episodes", "idempotencyKey", "novelId"],
     };
     for (const name of DRAFT_TOOLS) {
       const schema = CATALOG_DRAFT_TOOL_JSON_SCHEMAS[name as keyof typeof CATALOG_DRAFT_TOOL_JSON_SCHEMAS] as unknown as JsonSchema;
@@ -196,12 +196,12 @@ describe("002C argument schemas", () => {
       }
       expect(JSON.stringify(schema), name).not.toContain("$schema");
     }
-    const key = (CATALOG_DRAFT_TOOL_JSON_SCHEMAS["catalog.novel.create"].properties as Record<string, Record<string, unknown>>).idempotencyKey;
+    const key = (CATALOG_DRAFT_TOOL_JSON_SCHEMAS["catalog.novel.create_draft"].properties as Record<string, Record<string, unknown>>).idempotencyKey;
     expect(key.minLength).toBe(8);
     expect(key.maxLength).toBe(255);
-    const revision = (CATALOG_DRAFT_TOOL_JSON_SCHEMAS["catalog.novel.update"].properties as Record<string, Record<string, unknown>>).expectedRevision;
+    const revision = (CATALOG_DRAFT_TOOL_JSON_SCHEMAS["catalog.novel.update_draft"].properties as Record<string, Record<string, unknown>>).expectedRevision;
     expect(revision.pattern).toBe("^[0-9a-f]{64}$");
-    const batch = CATALOG_DRAFT_TOOL_JSON_SCHEMAS["catalog.episode.batchCreate"];
+    const batch = CATALOG_DRAFT_TOOL_JSON_SCHEMAS["catalog.episode.batch_create_drafts"];
     const episodesSchema = (batch.properties as Record<string, Record<string, unknown>>).episodes;
     expect(episodesSchema.minItems).toBe(1);
     expect(episodesSchema.maxItems).toBe(PLUGIN_CATALOG_DRAFT_BATCH_MAX_EPISODES);

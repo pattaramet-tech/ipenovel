@@ -2,7 +2,21 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { episodes, novels, pluginCatalogWriteRequests, users } from "../../drizzle/schema";
+import {
+  adminGiftEntitlements,
+  cartItems,
+  episodes,
+  episodePurchases,
+  novels,
+  orderItems,
+  packageChapterMappings,
+  packageUpgradeCreditItems,
+  pluginCatalogWriteRequests,
+  purchases,
+  readingProgress,
+  users,
+  workspaceEditorialEpisodeStages,
+} from "../../drizzle/schema";
 import * as db from "../db";
 import { getTestDb } from "../test-helpers/testDb";
 import { createTestUser, deleteFixtures, uniqueTestTag, type TestUserFixture } from "../test-helpers/fixtures";
@@ -13,9 +27,11 @@ import { CatalogDraftWriteError, updateDraftEpisode } from "./catalogDraftWrite"
 // MariaDB 11.4 like every integration suite):
 //
 //   1. migration 0084 can be applied again on a database that already has it,
-//      and its backfill marks exactly what had already been published,
+//      and its backfill (R1) marks everything that was ever reachable, fails
+//      closed on the legacy publication history, and moves nothing but the
+//      new column - updatedAt included;
 //   2. the shared episode helpers every website write goes through stamp the
-//      marker at the publish transition and never clear it,
+//      marker at the publish transition and never clear it;
 //   3. the plugin draft write refuses an episode that was published and then
 //      set back to draft - the case the marker exists for.
 //
@@ -43,14 +59,22 @@ const createdEpisodeIds: number[] = [];
 let author: TestUserFixture;
 let novelId = 0;
 
-async function insertRawEpisode(values: { episodeNumber: string; isPublished: boolean; publishedAt: Date | null }) {
+/** A row written the way a pre-migration row looks: no marker, whatever its flag says. */
+async function insertRawEpisode(values: {
+  episodeNumber: string;
+  isPublished: boolean;
+  publishedAt: Date | null;
+  saleMode?: "chapter" | "package";
+  fileUrl?: string;
+}) {
   const result = await getTestDb().insert(episodes).values({
     novelId,
     episodeNumber: values.episodeNumber,
     title: `ตอน ${values.episodeNumber} ${tag}`,
     price: "0.00",
     isFree: true,
-    saleMode: "chapter",
+    saleMode: values.saleMode ?? "chapter",
+    fileUrl: values.fileUrl,
     isPublished: values.isPublished,
     publishedAt: values.publishedAt,
   });
@@ -108,18 +132,46 @@ afterAll(async () => {
 // 1. migration 0084
 // ---------------------------------------------------------------------------
 
+/** Both backfill passes of migration 0084, in order: direct evidence, then the legacy publication history. */
+function backfillStatements(): string[] {
+  const passes = migrationStatements().filter(statement => statement.startsWith("UPDATE `episodes`"));
+  if (passes.length !== 2) throw new Error(`migration 0084 has ${passes.length} backfill passes, expected 2`);
+  return passes;
+}
+
+async function runBackfill() {
+  for (const statement of backfillStatements()) await getTestDb().execute(sql.raw(statement));
+}
+
+/** Every column of one episode row, as the driver returns it. */
+async function rowOf(episodeId: number) {
+  const rows = await getTestDb().select().from(episodes).where(eq(episodes.id, episodeId)).limit(1);
+  if (!rows[0]) throw new Error(`episode ${episodeId} is missing`);
+  return rows[0];
+}
+
+type EpisodeRow = Awaited<ReturnType<typeof rowOf>>;
+
+/** The row without the one column the migration is allowed to fill. */
+function withoutMarker(row: EpisodeRow): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...row };
+  delete copy.firstPublishedAt;
+  return copy;
+}
+
 describe("migration 0084 on a database that already has it", () => {
-  it("is a journal-tagged file whose statements are the guarded column, the backfill and the ledger table", () => {
+  it("is a journal-tagged file whose statements are the guarded column, two backfill passes and the ledger table", () => {
     const statements = migrationStatements();
-    expect(statements).toHaveLength(7);
+    expect(statements).toHaveLength(8);
     expect(statements[0]).toContain("information_schema.columns");
     expect(statements[0]).toContain("column_name = 'firstPublishedAt'");
     expect(statements[1]).toContain("'ALTER TABLE `episodes` ADD `firstPublishedAt` timestamp NULL'");
     expect(statements[1]).toContain("'DO 0'");
     expect(statements[2]).toMatch(/^PREPARE ipenovel_0084_col_stmt/);
     expect(statements[4]).toMatch(/^DEALLOCATE PREPARE ipenovel_0084_col_stmt/);
-    expect(statements[5]).toMatch(/^UPDATE `episodes`/);
-    expect(statements[6]).toMatch(/^CREATE TABLE IF NOT EXISTS `pluginCatalogWriteRequests`/);
+    expect(statements[5]).toMatch(/^UPDATE `episodes`\r?\nSET `firstPublishedAt`/);
+    expect(statements[6]).toMatch(/^UPDATE `episodes` AS `e`/);
+    expect(statements[7]).toMatch(/^CREATE TABLE IF NOT EXISTS `pluginCatalogWriteRequests`/);
     // What MySQL and MariaDB do not share is absent, so the file is one for every engine.
     const whole = statements.join("\n");
     expect(whole).not.toMatch(/\bCHECK\s*\(/i);
@@ -134,7 +186,7 @@ describe("migration 0084 on a database that already has it", () => {
     const ledger = await database.insert(pluginCatalogWriteRequests).values({
       actorUserId: author.id,
       clientId: `plg_${tag}`,
-      capability: "catalog.novel.create",
+      capability: "catalog.novel.create_draft",
       idempotencyKey: `marker-replay-${tag}`,
       payloadSha256: "0".repeat(64),
       novelId,
@@ -191,30 +243,168 @@ describe("migration 0084 on a database that already has it", () => {
     expect(String(rules[0].deleteRule).toUpperCase()).toBe("CASCADE");
   }, 30_000);
 
-  it("the backfill marks what had already been published, in one pass, and leaves a never-published row alone", async () => {
-    const at = (minute: number) => new Date(Date.UTC(2026, 0, 5, 10, minute, 0));
-    // Four rows as they look BEFORE migration 0084 (no marker at all).
-    const published = await insertRawEpisode({ episodeNumber: `m-pub-${tag}`, isPublished: true, publishedAt: at(10) });
-    const publishedThenUnpublished = await insertRawEpisode({ episodeNumber: `m-unpub-${tag}`, isPublished: false, publishedAt: at(20) });
-    const publishedWithoutDate = await insertRawEpisode({ episodeNumber: `m-nodate-${tag}`, isPublished: true, publishedAt: null });
-    const neverPublished = await insertRawEpisode({ episodeNumber: `m-draft-${tag}`, isPublished: false, publishedAt: null });
-    const before = await markerOf(publishedWithoutDate);
+  describe("the backfill (R1): it fails closed, and it moves nothing but the new column", () => {
+    // A date nothing else in the database has: if a row's updatedAt moved, it is no longer this.
+    const old = new Date(Date.UTC(2024, 2, 4, 5, 6, 7));
+    const date = (minute: number) => new Date(Date.UTC(2026, 0, 5, 10, minute, 0));
+    // Rows the backfill must mark through a row in another table.
+    const byHistory = ["walletBought", "orderBought", "ordered", "inCart", "credited", "gifted", "mappedChapter", "mappedPackage", "readBySomeone", "staged"];
+    // Rows it must mark through the episode row itself, published or not by the flag.
+    const byRow = ["packageColumn", "legacyRange", "legacyFile"];
+    const ids: Record<string, number> = {};
+    const episodeIds: number[] = [];
+    let buyerId = 0;
+    let before: Record<string, EpisodeRow> = {};
 
-    const backfill = migrationStatements().find(statement => statement.startsWith("UPDATE `episodes`"));
-    if (!backfill) throw new Error("migration 0084 has no backfill statement");
-    await getTestDb().execute(sql.raw(backfill));
+    async function episode(key: string, values: Parameters<typeof insertRawEpisode>[0]) {
+      const id = await insertRawEpisode(values);
+      ids[key] = id;
+      episodeIds.push(id);
+      return id;
+    }
 
-    expect((await markerOf(published)).firstPublishedAt?.toISOString()).toBe(at(10).toISOString());
-    expect((await markerOf(publishedThenUnpublished)).firstPublishedAt?.toISOString()).toBe(at(20).toISOString());
-    // Published with no date to keep: the row's own update time is the best there is.
-    expect((await markerOf(publishedWithoutDate)).firstPublishedAt?.toISOString()).toBe(before.updatedAt.toISOString());
-    expect((await markerOf(neverPublished)).firstPublishedAt).toBeNull();
+    beforeAll(async () => {
+      const buyer = await createTestUser({ role: "user", name: `002C marker buyer ${tag}` });
+      createdUserIds.push(buyer.id);
+      buyerId = buyer.id;
 
-    // Running it again changes nothing - it only fills NULLs.
-    await getTestDb().execute(sql.raw(backfill));
-    expect((await markerOf(published)).firstPublishedAt?.toISOString()).toBe(at(10).toISOString());
-    expect((await markerOf(neverPublished)).firstPublishedAt).toBeNull();
-  }, 30_000);
+      // Rows as they look BEFORE migration 0084: no marker at all, whatever their flag says.
+      await episode("publishedNow", { episodeNumber: `b-pub-${tag}`, isPublished: true, publishedAt: date(10) });
+      await episode("datedDraft", { episodeNumber: `b-dated-${tag}`, isPublished: false, publishedAt: date(20) });
+      await episode("publishedNoDate", { episodeNumber: `b-nodate-${tag}`, isPublished: true, publishedAt: null });
+      await episode("plainDraft", { episodeNumber: `b-plain-${tag}`, isPublished: false, publishedAt: null });
+      await episode("walletBought", { episodeNumber: `b-wallet-${tag}`, isPublished: false, publishedAt: null });
+      await episode("orderBought", { episodeNumber: `b-order-${tag}`, isPublished: false, publishedAt: null });
+      await episode("ordered", { episodeNumber: `b-pending-${tag}`, isPublished: false, publishedAt: null });
+      await episode("inCart", { episodeNumber: `b-cart-${tag}`, isPublished: false, publishedAt: null });
+      await episode("credited", { episodeNumber: `b-credit-${tag}`, isPublished: false, publishedAt: null });
+      await episode("gifted", { episodeNumber: `b-gift-${tag}`, isPublished: false, publishedAt: null });
+      await episode("mappedChapter", { episodeNumber: `b-mapped-${tag}`, isPublished: false, publishedAt: null });
+      await episode("mappedPackage", { episodeNumber: `b-covers-${tag}`, isPublished: false, publishedAt: null });
+      await episode("packageColumn", { episodeNumber: `b-package-${tag}`, isPublished: false, publishedAt: null, saleMode: "package" });
+      await episode("legacyRange", { episodeNumber: "436 - 508", isPublished: false, publishedAt: null });
+      await episode("legacyFile", { episodeNumber: `b-file-${tag}`, isPublished: false, publishedAt: null, fileUrl: `legacy/${tag}.pdf` });
+      await episode("readBySomeone", { episodeNumber: `b-read-${tag}`, isPublished: false, publishedAt: null });
+      await episode("staged", { episodeNumber: `b-staged-${tag}`, isPublished: false, publishedAt: null });
+      // A hyphen that is not a range must not be taken for one.
+      await episode("hyphenNotRange", { episodeNumber: `SP-${tag}`, isPublished: false, publishedAt: null });
+
+      // Every row carries an old update time, so a backfill that let ON UPDATE CURRENT_TIMESTAMP fire would show.
+      await getTestDb().update(episodes).set({ updatedAt: old, firstPublishedAt: null }).where(inArray(episodes.id, episodeIds));
+
+      const database = getTestDb();
+      await database.insert(episodePurchases).values({ userId: buyerId, novelId, episodeId: ids.walletBought, pricePaid: "5.00" });
+      await database.insert(purchases).values({ userId: buyerId, novelId, episodeId: ids.orderBought, orderId: 2_000_000_001 });
+      await database.insert(orderItems).values({ orderId: 2_000_000_001, novelId, episodeId: ids.ordered, unitPrice: "5.00", finalPrice: "5.00" });
+      await database.insert(cartItems).values({ cartId: 2_000_000_001, novelId, episodeId: ids.inCart, price: "5.00" });
+      await database.insert(packageUpgradeCreditItems).values({
+        upgradeId: 2_000_000_001,
+        userId: buyerId,
+        novelId,
+        chapterEpisodeId: ids.credited,
+        source: "wallet_purchase",
+        sourceRefId: 2_000_000_001,
+        pricePaidSnapshot: "5.00",
+        creditApplied: "5.00",
+      });
+      await database.insert(adminGiftEntitlements).values({
+        userId: buyerId,
+        novelId,
+        episodeId: ids.gifted,
+        actorAdminId: author.id,
+        reason: `IPE-PLUGIN-002C fixture ${tag}`,
+        idempotencyKey: `gift-${tag}`,
+      });
+      await database.insert(packageChapterMappings).values([
+        { novelId, packageEpisodeId: ids.packageColumn, chapterEpisodeId: ids.mappedChapter },
+        { novelId, packageEpisodeId: ids.mappedPackage, chapterEpisodeId: ids.mappedChapter },
+      ]);
+      await database.insert(readingProgress).values({ userId: buyerId, novelId, episodeId: ids.readBySomeone });
+      // An editorial stage names a work item, an approval and a draft that a full Writer Studio
+      // fixture would create; the guard and the migration read only its episode id, so the
+      // parents are left out here. The check is off on this one connection and back on before
+      // the connection is released.
+      await database.transaction(async (tx: any) => {
+        await tx.execute(sql.raw("SET FOREIGN_KEY_CHECKS = 0"));
+        try {
+          await tx.insert(workspaceEditorialEpisodeStages).values({
+            workItemId: 2_000_000_001,
+            approvalId: 2_000_000_001,
+            draftId: 2_000_000_001,
+            stagedDraftSha256: "a".repeat(64),
+            qcEvidenceSha256: "b".repeat(64),
+            episodeId: ids.staged,
+            novelId,
+            episodeNumber: `b-staged-${tag}`,
+            episodeTitle: `ตอน ${tag}`,
+            contentSha256: "c".repeat(64),
+            episodeStateSha256: "d".repeat(64),
+            payloadSha256: "e".repeat(64),
+            idempotencyKey: `stage-${tag}`,
+            stagedByUserId: author.id,
+          });
+        } finally {
+          await tx.execute(sql.raw("SET FOREIGN_KEY_CHECKS = 1"));
+        }
+      });
+
+      for (const id of episodeIds) before[id] = await rowOf(id);
+      await runBackfill();
+    }, 60_000);
+
+    afterAll(async () => {
+      const database = getTestDb();
+      await database.delete(cartItems).where(inArray(cartItems.episodeId, episodeIds));
+      await database.delete(readingProgress).where(inArray(readingProgress.episodeId, episodeIds));
+      await database.delete(packageChapterMappings).where(inArray(packageChapterMappings.chapterEpisodeId, episodeIds));
+      await database.delete(packageChapterMappings).where(inArray(packageChapterMappings.packageEpisodeId, episodeIds));
+      await database.delete(packageUpgradeCreditItems).where(inArray(packageUpgradeCreditItems.chapterEpisodeId, episodeIds));
+      await database.delete(adminGiftEntitlements).where(inArray(adminGiftEntitlements.episodeId, episodeIds));
+      await database.delete(orderItems).where(inArray(orderItems.episodeId, episodeIds));
+      await database.delete(purchases).where(inArray(purchases.episodeId, episodeIds));
+      await database.delete(episodePurchases).where(inArray(episodePurchases.episodeId, episodeIds));
+      await database.delete(workspaceEditorialEpisodeStages).where(eq(workspaceEditorialEpisodeStages.episodeId, ids.staged));
+    }, 30_000);
+
+    it("leaves every column of every row exactly as it was - updatedAt, publishedAt and createdAt included", async () => {
+      for (const id of episodeIds) {
+        const after = await rowOf(id);
+        expect(withoutMarker(after), `episode ${id}`).toEqual(withoutMarker(before[id]));
+        expect(after.updatedAt.toISOString(), `episode ${id} updatedAt`).toBe(old.toISOString());
+      }
+    }, 30_000);
+
+    it("marks by direct evidence: published now, or carrying a publishedAt", async () => {
+      expect((await rowOf(ids.publishedNow)).firstPublishedAt?.toISOString()).toBe(date(10).toISOString());
+      expect((await rowOf(ids.datedDraft)).firstPublishedAt?.toISOString()).toBe(date(20).toISOString());
+      // Published with no date to keep: the row's own update time is the best there is.
+      expect((await rowOf(ids.publishedNoDate)).firstPublishedAt?.toISOString()).toBe(old.toISOString());
+    }, 30_000);
+
+    it("fails closed: a row in any reader table marks the episode, whatever the episode's flag says", async () => {
+      for (const key of byHistory) {
+        expect((await rowOf(ids[key])).firstPublishedAt?.toISOString(), key).toBe(old.toISOString());
+      }
+    }, 30_000);
+
+    it("fails closed on a package, a legacy range number and a legacy file", async () => {
+      for (const key of byRow) {
+        expect((await rowOf(ids[key])).firstPublishedAt?.toISOString(), key).toBe(old.toISOString());
+      }
+    }, 30_000);
+
+    it("leaves alone only what the database proves was never reachable: a plain draft, and a hyphen that is no range", async () => {
+      expect((await rowOf(ids.plainDraft)).firstPublishedAt).toBeNull();
+      expect((await rowOf(ids.hyphenNotRange)).firstPublishedAt).toBeNull();
+    }, 30_000);
+
+    it("is idempotent: both passes again change nothing, the new column included", async () => {
+      const snapshot: Record<string, EpisodeRow> = {};
+      for (const id of episodeIds) snapshot[id] = await rowOf(id);
+      await runBackfill();
+      for (const id of episodeIds) expect(await rowOf(id), `episode ${id}`).toEqual(snapshot[id]);
+    }, 30_000);
+  });
 });
 
 // ---------------------------------------------------------------------------

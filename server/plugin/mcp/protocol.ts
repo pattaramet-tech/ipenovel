@@ -764,38 +764,38 @@ function pluginToolDispatch(
     // ---- IPE-PLUGIN-002C Catalog Draft Management ----
     // The draft handlers get the client id too: an idempotency key is scoped
     // to the caller (user + OAuth client) as well as the tool.
-    "catalog.novel.create": {
-      argsSchema: CATALOG_DRAFT_TOOL_SCHEMAS["catalog.novel.create"],
+    "catalog.novel.create_draft": {
+      argsSchema: CATALOG_DRAFT_TOOL_SCHEMAS["catalog.novel.create_draft"],
       run: async args => {
-        const parsed = CATALOG_DRAFT_TOOL_SCHEMAS["catalog.novel.create"].parse(args);
+        const parsed = CATALOG_DRAFT_TOOL_SCHEMAS["catalog.novel.create_draft"].parse(args);
         return toToolOutcome(await handleCatalogNovelCreate(catalogPrincipal, parsed, deps.catalogDraftTools));
       },
     },
-    "catalog.novel.update": {
-      argsSchema: CATALOG_DRAFT_TOOL_SCHEMAS["catalog.novel.update"],
+    "catalog.novel.update_draft": {
+      argsSchema: CATALOG_DRAFT_TOOL_SCHEMAS["catalog.novel.update_draft"],
       run: async args => {
-        const parsed = CATALOG_DRAFT_TOOL_SCHEMAS["catalog.novel.update"].parse(args);
+        const parsed = CATALOG_DRAFT_TOOL_SCHEMAS["catalog.novel.update_draft"].parse(args);
         return toToolOutcome(await handleCatalogNovelUpdate(catalogPrincipal, parsed, deps.catalogDraftTools));
       },
     },
-    "catalog.episode.create": {
-      argsSchema: CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.create"],
+    "catalog.episode.create_draft": {
+      argsSchema: CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.create_draft"],
       run: async args => {
-        const parsed = CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.create"].parse(args);
+        const parsed = CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.create_draft"].parse(args);
         return toToolOutcome(await handleCatalogEpisodeCreate(catalogPrincipal, parsed, deps.catalogDraftTools));
       },
     },
-    "catalog.episode.update": {
-      argsSchema: CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.update"],
+    "catalog.episode.update_draft": {
+      argsSchema: CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.update_draft"],
       run: async args => {
-        const parsed = CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.update"].parse(args);
+        const parsed = CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.update_draft"].parse(args);
         return toToolOutcome(await handleCatalogEpisodeUpdate(catalogPrincipal, parsed, deps.catalogDraftTools));
       },
     },
-    "catalog.episode.batchCreate": {
-      argsSchema: CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.batchCreate"],
+    "catalog.episode.batch_create_drafts": {
+      argsSchema: CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.batch_create_drafts"],
       run: async args => {
-        const parsed = CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.batchCreate"].parse(args);
+        const parsed = CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.batch_create_drafts"].parse(args);
         return toToolOutcome(await handleCatalogEpisodeBatchCreate(catalogPrincipal, parsed, deps.catalogDraftTools));
       },
     },
@@ -905,9 +905,37 @@ async function executeAuthorizedTool(
   }
   if (outcome.kind === "ok") {
     await audit("mcp_tool_allowed", "ALLOW");
+  } else if (outcome.kind === "conflict") {
+    await auditRefusedWrite(outcome.code);
+  } else if (outcome.kind === "denied") {
+    await auditRefusedWrite(outcome.reason);
+  } else if (outcome.kind === "server_error") {
+    await auditRefusedWrite("SERVER_ERROR");
   }
   return outcome;
+
+  /**
+   * IPE-PLUGIN-002C-R1: the catalog draft writes are the only tools that
+   * change catalog content, so every one of their refusals leaves a record:
+   * a write conflict (a stale revision, or a draft that a purchase, a gift, a
+   * package, a legacy file or the editorial flow protects) and a handler
+   * denial are audited as a deny whose reason is the handler's own code. The
+   * code has to look like one of the fixed upper-case tokens - anything else
+   * is recorded as UNCLASSIFIED - so no id, argument, stored content or error
+   * message can reach the audit trail through a handler mistake. An
+   * unexpected failure of a write is recorded the same way. Invalid arguments
+   * are not recorded, as for every other tool: they are refused before any
+   * transaction starts. The other tools keep exactly their three records
+   * (allowed, tenant miss, scope).
+   */
+  async function auditRefusedWrite(code: string): Promise<void> {
+    if (!(capability in CATALOG_DRAFT_TOOL_SCHEMAS)) return;
+    await audit("mcp_tool_denied", FIXED_AUDIT_REASON.test(code) ? code : "UNCLASSIFIED");
+  }
 }
+
+/** An audit reason is always a fixed upper-case token, never free text. */
+const FIXED_AUDIT_REASON = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 /**
  * Handles ONE already-parsed JSON-RPC message (bearer-validated principal

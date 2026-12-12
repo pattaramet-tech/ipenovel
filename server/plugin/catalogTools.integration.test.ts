@@ -99,11 +99,11 @@ const TOOLS_BEFORE_002B = [
 ];
 /** The five IPE-PLUGIN-002C catalog draft writes, listed by tools/list after the catalog reads (their own suite covers them). */
 const CATALOG_DRAFT_TOOLS = [
-  "catalog.novel.create",
-  "catalog.novel.update",
-  "catalog.episode.create",
-  "catalog.episode.update",
-  "catalog.episode.batchCreate",
+  "catalog.novel.create_draft",
+  "catalog.novel.update_draft",
+  "catalog.episode.create_draft",
+  "catalog.episode.update_draft",
+  "catalog.episode.batch_create_drafts",
 ];
 
 const TEXT_SENTINEL = "เนื้อหาลับ-SECRET-TEXT-SENTINEL";
