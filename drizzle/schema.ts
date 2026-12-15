@@ -3939,6 +3939,9 @@ export const pluginAuditLogs = mysqlTable(
  * answer back instead of a second write; the same key with different
  * arguments is a conflict. No expiry: a key stays taken while the account
  * exists. Only the hash of the arguments is kept, never the arguments.
+ * IPE-PLUGIN-002D: the two workspace binding writes keep their keys in this
+ * same ledger (capability names their tool; novelId is the bound novel), so
+ * a key means the same thing for every idempotent plugin write.
  */
 export const pluginCatalogWriteRequests = mysqlTable(
   "pluginCatalogWriteRequests",

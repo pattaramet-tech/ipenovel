@@ -129,7 +129,7 @@ describe("buildPluginAuthorizationServerMetadata", () => {
   it("builds absolute URLs from the configured base only", () => {
     const metadata = buildPluginAuthorizationServerMetadata("https://ipenovel.com") as Record<string, unknown>;
     expect(metadata.issuer).toBe("https://ipenovel.com");
-    // IPE-PLUGIN-002B/002C: the thirteen scopes of 001B-001E, the three catalog read scopes and the two catalog write scopes.
+    // IPE-PLUGIN-002B/002C/002D: the thirteen scopes of 001B-001E, the three catalog read scopes, the two catalog write scopes and the binding scope.
     expect([...(metadata.scopes_supported as string[])].sort()).toEqual([
       "catalog:read",
       "catalog:write",
@@ -149,6 +149,7 @@ describe("buildPluginAuthorizationServerMetadata", () => {
       "story:read",
       "story:write",
       "workspace:read",
+      "workspace:write",
     ]);
     expect(JSON.stringify(metadata)).not.toContain("undefined");
   });

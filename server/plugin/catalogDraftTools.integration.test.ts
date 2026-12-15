@@ -60,7 +60,8 @@ const CATALOG_READ_SCOPES = "catalog:read episode:read episode_content:read";
 const DRAFT_SCOPES = "catalog:write episode:write";
 /** The sixteen scopes a link could hold before 002C. */
 const SIXTEEN_SCOPES = `${OLD_SCOPES} ${CATALOG_READ_SCOPES}`;
-const ALL_SCOPES = `${SIXTEEN_SCOPES} ${DRAFT_SCOPES}`;
+const BINDING_SCOPE = "workspace:write";
+const ALL_SCOPES = `${SIXTEEN_SCOPES} ${DRAFT_SCOPES} ${BINDING_SCOPE}`;
 
 const PUBLIC_BASE_URL = "https://ipenovel.example";
 const METADATA_URL = `${PUBLIC_BASE_URL}/.well-known/oauth-protected-resource/api/plugin/mcp`;
@@ -105,7 +106,7 @@ type Fixture = {
   draftA: number;
   publishedA: number;
   draftB: number;
-  /** An admin link with all eighteen scopes, one per account below. */
+  /** An admin link with all nineteen scopes, one per account below. */
   grantAdmin: string;
   grantAuthorA: string;
   grantAuthorB: string;
@@ -435,7 +436,7 @@ describe("002C authorization - the catalog rule, decided on locked rows", () => 
     expect((await episodeRow(created.episodeId)).title).toBe("ของ A");
   });
 
-  it("an account that is neither admin nor author is refused every write at the protocol level - it holds all eighteen scopes", async () => {
+  it("an account that is neither admin nor author is refused every write at the protocol level - it holds all nineteen scopes", async () => {
     const writes: Array<[string, Record<string, unknown>]> = [
       ["catalog.novel.create_draft", { title: "ของ user", idempotencyKey: key("u") }],
       ["catalog.novel.update_draft", { novelId: f.draftA, expectedRevision: "a".repeat(64), title: "ของ user", idempotencyKey: key("u") }],

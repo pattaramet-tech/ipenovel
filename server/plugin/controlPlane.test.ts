@@ -69,9 +69,14 @@ const ALL_CATALOG_DRAFT_CAPABILITIES = [
 
 const ALL_THIRTY_EIGHT_CAPABILITIES = [...ALL_THIRTY_THREE_CAPABILITIES, ...ALL_CATALOG_DRAFT_CAPABILITIES].sort();
 
-describe("plugin capability registry (identity + tenant slice + editorial intelligence + catalog reads + catalog drafts)", () => {
-  it("registers exactly the thirty-eight tools and nothing else", () => {
-    expect(Object.keys(PLUGIN_CAPABILITIES).sort()).toEqual(ALL_THIRTY_EIGHT_CAPABILITIES);
+// The three IPE-PLUGIN-002D tools: the binding of a catalog novel to a Workspace.
+const ALL_BINDING_CAPABILITIES = ["workspace.binding.get", "workspace.binding.bind", "workspace.binding.unbind"];
+
+const ALL_FORTY_ONE_CAPABILITIES = [...ALL_THIRTY_EIGHT_CAPABILITIES, ...ALL_BINDING_CAPABILITIES].sort();
+
+describe("plugin capability registry (identity + tenant slice + editorial intelligence + catalog reads + catalog drafts + workspace binding)", () => {
+  it("registers exactly the forty-one tools and nothing else", () => {
+    expect(Object.keys(PLUGIN_CAPABILITIES).sort()).toEqual(ALL_FORTY_ONE_CAPABILITIES);
   });
 
   it("keeps every 001B-001D capability registered (no regression from 001E)", () => {
@@ -95,7 +100,7 @@ describe("plugin capability registry (identity + tenant slice + editorial intell
     }
   });
 
-  it("keeps the MUTATION effect at exactly draft.edit + checker.run + the six 001E knowledge writes + the five 002C catalog drafts", () => {
+  it("keeps the MUTATION effect at exactly draft.edit + checker.run + the six 001E knowledge writes + the five 002C catalog drafts + the two 002D binding writes", () => {
     const mutations = Object.entries(PLUGIN_CAPABILITIES).filter(([, d]) => d.effect === "MUTATION");
     expect(mutations.map(([name]) => name).sort()).toEqual([
       "catalog.episode.batch_create_drafts",
@@ -111,6 +116,8 @@ describe("plugin capability registry (identity + tenant slice + editorial intell
       "review_checkpoint.set",
       "story_data.upsert",
       "story_standards.set",
+      "workspace.binding.bind",
+      "workspace.binding.unbind",
     ]);
   });
 
@@ -169,8 +176,9 @@ describe("plugin capability registry (identity + tenant slice + editorial intell
     }
   });
 
-  // IPE-PLUGIN-002B: three catalog scopes after the first thirteen; 002C: two write scopes after those.
-  it("adds the three 002B catalog scopes and the two 002C write scopes after the thirteen existing ones, in their original order", () => {
+  // IPE-PLUGIN-002B: three catalog scopes after the first thirteen; 002C: two write scopes after those;
+  // 002D: the binding write scope after those.
+  it("adds the three 002B catalog scopes, the two 002C write scopes and the 002D binding scope after the thirteen existing ones, in their original order", () => {
     expect(PLUGIN_PERMISSION_SCOPES).toEqual([
       "identity:read",
       "workspace:read",
@@ -190,6 +198,7 @@ describe("plugin capability registry (identity + tenant slice + editorial intell
       "episode_content:read",
       "catalog:write",
       "episode:write",
+      "workspace:write",
     ]);
   });
 
@@ -245,8 +254,8 @@ describe("plugin capability registry (identity + tenant slice + editorial intell
     expect(PLUGIN_CAPABILITIES["catalog.novel.update_draft"].description).toContain("NOVEL_NOT_DRAFT");
   });
 
-  it("enable allowlist covers all thirty-eight and nothing else", () => {
-    expect([...PLUGIN_V1_ENABLED_CAPABILITIES].sort()).toEqual(ALL_THIRTY_EIGHT_CAPABILITIES);
+  it("enable allowlist covers all forty-one and nothing else", () => {
+    expect([...PLUGIN_V1_ENABLED_CAPABILITIES].sort()).toEqual(ALL_FORTY_ONE_CAPABILITIES);
   });
 
   // IPE-PLUGIN-001E-R1: the consent page reads this copy and this split.
@@ -260,7 +269,7 @@ describe("plugin capability registry (identity + tenant slice + editorial intell
 
   it("a scope changes data exactly when a MUTATION capability sits behind it - never a :read scope", () => {
     const changing = PLUGIN_PERMISSION_SCOPES.filter(scope => pluginScopeChangesData(scope)).sort();
-    expect(changing).toEqual(["catalog:write", "checker:run", "draft:write", "episode:write", "review:write", "story:write"]);
+    expect(changing).toEqual(["catalog:write", "checker:run", "draft:write", "episode:write", "review:write", "story:write", "workspace:write"]);
     // Derived from the registry, capability by capability - not a typed list.
     for (const scope of PLUGIN_PERMISSION_SCOPES) {
       const byRegistry = Object.values(PLUGIN_CAPABILITIES).some(
@@ -457,6 +466,50 @@ describe("authorizePluginCapability", () => {
         requiredScope,
       });
     }
+  });
+
+  // IPE-PLUGIN-002D: the binding read sits with the novel reads; the two
+  // binding writes sit behind their own scope, which reaches nothing else and
+  // is reached by nothing else.
+  it("002D tools: the read behind novel:read, the two writes MUTATION behind exactly workspace:write", () => {
+    expect(PLUGIN_CAPABILITIES["workspace.binding.get"].requiredScope).toBe("novel:read");
+    expect(PLUGIN_CAPABILITIES["workspace.binding.get"].effect).toBe("READ_ONLY");
+    for (const name of ["workspace.binding.bind", "workspace.binding.unbind"]) {
+      expect(PLUGIN_CAPABILITIES[name as keyof typeof PLUGIN_CAPABILITIES].requiredScope, name).toBe("workspace:write");
+      expect(PLUGIN_CAPABILITIES[name as keyof typeof PLUGIN_CAPABILITIES].effect, name).toBe("MUTATION");
+    }
+  });
+
+  it("no scope but workspace:write reaches a 002D write, and workspace:write reaches nothing but the two writes", () => {
+    for (const name of ["workspace.binding.bind", "workspace.binding.unbind"]) {
+      for (const scope of PLUGIN_PERMISSION_SCOPES) {
+        expect(authorizePluginCapability({ capability: name, grantedScopes: [scope] }), `${name} ${scope}`).toMatchObject(
+          scope === "workspace:write" ? { allowed: true } : { allowed: false, reason: "INSUFFICIENT_SCOPE", requiredScope: "workspace:write" }
+        );
+      }
+    }
+    for (const name of ALL_THIRTY_EIGHT_CAPABILITIES) {
+      expect(authorizePluginCapability({ capability: name, grantedScopes: ["workspace:write"] }), name).toMatchObject({
+        allowed: false,
+        reason: "INSUFFICIENT_SCOPE",
+      });
+    }
+  });
+
+  it("a 002D write description names the two proofs, the once-only pair and idempotencyKey, and never promises publishing", () => {
+    for (const name of ["workspace.binding.bind", "workspace.binding.unbind"]) {
+      const description: string = PLUGIN_CAPABILITIES[name as keyof typeof PLUGIN_CAPABILITIES].description;
+      expect(description, name).toContain("idempotencyKey");
+      expect(description, name).toContain("IDEMPOTENCY_CONFLICT");
+      expect(description, name).toContain("NOT_FOUND");
+      expect(description, name).not.toMatch(/unpublish/i);
+    }
+    expect(PLUGIN_CAPABILITIES["workspace.binding.bind"].description).toContain("created false");
+    expect(PLUGIN_CAPABILITIES["workspace.binding.unbind"].description).toContain("BINDING_NOT_ACTIVE");
+    // The scope's consent copy says what it changes - and that it is not publication.
+    const detail: string = PLUGIN_SCOPE_CONSENT_COPY["workspace:write"].detail;
+    expect(detail).toContain("เชื่อม");
+    expect(detail).toContain("ไม่เปิดหรือปิดการเผยแพร่");
   });
 });
 

@@ -105,6 +105,8 @@ const CATALOG_DRAFT_TOOLS = [
   "catalog.episode.update_draft",
   "catalog.episode.batch_create_drafts",
 ];
+/** The three IPE-PLUGIN-002D binding tools, listed by tools/list after the catalog drafts (their own suite covers them). */
+const BINDING_TOOLS = ["workspace.binding.get", "workspace.binding.bind", "workspace.binding.unbind"];
 
 const TEXT_SENTINEL = "เนื้อหาลับ-SECRET-TEXT-SENTINEL";
 const FILE_SENTINEL = "https://r2.example/private/episode.pdf?X-Amz-Signature=SECRET-FILE-SENTINEL";
@@ -649,11 +651,16 @@ afterAll(async () => {
 // ---------------------------------------------------------------------------
 
 describe("002B discovery, consent and scopes", () => {
-  it("tools/list advertises 38 tools: the 26 of 001B-001E unchanged + the 7 catalog tools + the 5 catalog draft writes of 002C, as closed objects", async () => {
+  it("tools/list advertises 41 tools: the 26 of 001B-001E unchanged + the 7 catalog tools + the 5 catalog draft writes of 002C + the 3 binding tools of 002D, as closed objects", async () => {
     const tools = await listTools(f.grantAdmin);
-    expect(tools.map(tool => tool.name).sort()).toEqual([...TOOLS_BEFORE_002B, ...CATALOG_TOOLS, ...CATALOG_DRAFT_TOOLS].sort());
+    expect(tools.map(tool => tool.name).sort()).toEqual([...TOOLS_BEFORE_002B, ...CATALOG_TOOLS, ...CATALOG_DRAFT_TOOLS, ...BINDING_TOOLS].sort());
     const byName = Object.fromEntries(tools.map(tool => [tool.name, tool]));
     for (const name of CATALOG_TOOLS) {
+      expect(byName[name]?.inputSchema, name).toMatchObject({ type: "object", additionalProperties: false });
+      expect(String(byName[name]?.description), name).not.toBe("undefined");
+      expect(JSON.stringify(byName[name]?.inputSchema), name).not.toContain("actorUserId");
+    }
+    for (const name of BINDING_TOOLS) {
       expect(byName[name]?.inputSchema, name).toMatchObject({ type: "object", additionalProperties: false });
       expect(String(byName[name]?.description), name).not.toBe("undefined");
       expect(JSON.stringify(byName[name]?.inputSchema), name).not.toContain("actorUserId");
@@ -661,7 +668,7 @@ describe("002B discovery, consent and scopes", () => {
   });
 
   it("a grant without any catalog scope still lists every tool (listing is not the gate)", async () => {
-    expect((await listTools(f.grantOldOnly)).map(tool => tool.name)).toHaveLength(38);
+    expect((await listTools(f.grantOldOnly)).map(tool => tool.name)).toHaveLength(41);
   });
 
   it("the consent page shows the three catalog scopes as read-only, and the token carries exactly what was asked", async () => {
@@ -824,7 +831,7 @@ describe("R4A scope upgrade - thirteen scopes to sixteen, through a new consent 
     const document = (await (await fetch(`${baseUrl}/.well-known/oauth-protected-resource/api/plugin/mcp`)).json()) as Record<string, unknown>;
     expect(document.resource).toBe(`${PUBLIC_BASE_URL}/api/plugin/mcp`);
     expect(document.authorization_servers).toEqual([PUBLIC_BASE_URL]);
-    // The documents publish every scope the registry declares (18 since 002C),
+    // The documents publish every scope the registry declares (19 since 002D),
     // not the sixteen this describe's own links are granted.
     expect([...(document.scopes_supported as string[])].sort()).toEqual([...PLUGIN_PERMISSION_SCOPES].sort());
     // The listed server is this deployment, and it offers the scope the challenge asked for.
@@ -961,9 +968,9 @@ describe("R4A scope upgrade - thirteen scopes to sixteen, through a new consent 
     expect(miss.wire).not.toContain("mcp/www_authenticate");
   });
 
-  it("tools/list declares the auth policy of all thirty-eight tools, each holding exactly its registry scope", async () => {
+  it("tools/list declares the auth policy of all forty-one tools, each holding exactly its registry scope", async () => {
     const tools = await listTools(f.grantAdmin);
-    expect(tools).toHaveLength(38);
+    expect(tools).toHaveLength(41);
     const declared = new Set<string>();
     for (const tool of tools) {
       const requiredScope = PLUGIN_CAPABILITIES[tool.name as PluginCapability].requiredScope;

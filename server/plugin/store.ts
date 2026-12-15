@@ -778,6 +778,53 @@ export async function findPluginWorkspaceNovel(
   return rows[0] ?? null;
 }
 
+/** One binding of a visible workspace, whatever its status - the answer of workspace.binding.get. */
+export type PluginWorkspaceBinding = {
+  workspaceNovelId: number;
+  novelId: number;
+  status: "active" | "paused" | "unlinked";
+  /** The binding row's version: every change of its status moves it. */
+  version: number;
+  title: string;
+  slug: string;
+  publicationStatus: "published" | "archived";
+  storyStatus: "ongoing" | "finished";
+};
+
+/**
+ * IPE-PLUGIN-002D: the binding row of one pair in a workspace the caller can
+ * see - ACTIVE or not, so an agent can tell a novel that was unlinked from
+ * one that was never bound. The novel is summarized exactly as
+ * listPluginWorkspaceNovels summarizes an actively bound one. Like every
+ * visible-workspace read, an invisible workspace and a pair without a row
+ * both answer null.
+ */
+export async function findPluginWorkspaceBinding(
+  workspaceId: number,
+  novelId: number,
+  userId: number
+): Promise<PluginWorkspaceBinding | null> {
+  const db = await requirePluginDb();
+  const rows = await db
+    .select({
+      ...pluginNovelSelection,
+      status: workspaceNovels.status,
+      version: workspaceNovels.version,
+    })
+    .from(workspaceNovels)
+    .innerJoin(
+      workspaceWorkspaces,
+      and(
+        eq(workspaceWorkspaces.id, workspaceNovels.workspaceId),
+        pluginWorkspaceVisibleCondition(userId)
+      )
+    )
+    .innerJoin(novels, eq(novels.id, workspaceNovels.novelId))
+    .where(and(eq(workspaceNovels.workspaceId, workspaceId), eq(workspaceNovels.novelId, novelId)))
+    .limit(1);
+  return rows[0] ? { ...rows[0], version: Number(rows[0].version) } : null;
+}
+
 /** Editorial episode pack = new_episode work item with package saleMode. */
 function pluginPackCondition() {
   return and(

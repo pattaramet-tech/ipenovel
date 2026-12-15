@@ -516,6 +516,49 @@ export type PluginCatalogDraftEpisodeBatchResult = {
   replayed: boolean;
 };
 
+// ---------------------------------------------------------------------------
+// IPE-PLUGIN-002D Workspace Binding & Catalog Integration - the answers of
+// the binding tools. A binding is one row of (workspace, novel); an answer
+// names the pair, the binding row and its status. No answer carries who else
+// bound the novel or where else it is bound.
+// ---------------------------------------------------------------------------
+
+/** none: the pair has no binding row. The other three are the row's status. */
+export type PluginWorkspaceBindingStatus = "none" | "active" | "paused" | "unlinked";
+
+export type PluginWorkspaceBindingResult = {
+  workspaceId: number;
+  novelId: number;
+  /** The binding row (the workspaceNovelId every editorial row of this novel in this workspace hangs on); null when status is none. */
+  workspaceNovelId: number | null;
+  status: PluginWorkspaceBindingStatus;
+  /** The binding row's version - it moves with every change of its status; null when status is none. */
+  version: number | null;
+  /** The novel as novel.get summarizes it; null when status is none. */
+  novel: Omit<PluginNovelSummary, "workspaceNovelId"> | null;
+};
+
+export type PluginWorkspaceBindingBindResult = {
+  workspaceId: number;
+  novelId: number;
+  workspaceNovelId: number;
+  status: "active";
+  /** true: this call created the binding row. false: the pair was already bound, or bound again after an unbind. */
+  created: boolean;
+  /** The status before this call: none for a new row. */
+  previousStatus: PluginWorkspaceBindingStatus;
+  /** true: this call did not write; it returned the answer of an earlier call with the same idempotency key. */
+  replayed: boolean;
+};
+
+export type PluginWorkspaceBindingUnbindResult = {
+  workspaceId: number;
+  novelId: number;
+  workspaceNovelId: number;
+  status: "unlinked";
+  replayed: boolean;
+};
+
 /** JSON-RPC response builders - fixed shapes, no dynamic keys. */
 export function jsonRpcResult(id: JsonRpcId, result: unknown) {
   return { jsonrpc: "2.0" as const, id, result };

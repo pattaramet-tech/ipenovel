@@ -39,6 +39,17 @@
 // reads, on locked rows. They only ever create or change DRAFTS: an episode
 // that is published, or ever was, is refused, and nothing here publishes,
 // unpublishes or deletes - publishing stays on the website.
+//
+// 002D (Workspace Binding & Catalog Integration) adds three tools that join
+// the catalog to the Workspace: workspace.binding.get (novel:read) reads the
+// binding of one catalog novel in one Workspace, and workspace.binding.bind /
+// workspace.binding.unbind (workspace:write) make a catalog novel part of a
+// Workspace's editorial scope, or take it out again. Both writes need two
+// proofs on locked rows: the caller is the Workspace's owner or an editor,
+// and the novel is in the caller's catalog scope (an administrator: any
+// novel; an author: their own). A pair is bound at most once. Binding is not
+// publishing and edits nothing - the mutation surface grows by exactly these
+// two writes, and the 38 tools before them keep their scopes.
 
 export const PLUGIN_PERMISSION_SCOPES = [
   "identity:read",
@@ -61,6 +72,8 @@ export const PLUGIN_PERMISSION_SCOPES = [
   // ---- IPE-PLUGIN-002C Catalog Draft Management ----
   "catalog:write",
   "episode:write",
+  // ---- IPE-PLUGIN-002D Workspace Binding & Catalog Integration ----
+  "workspace:write",
 ] as const;
 
 export type PluginPermissionScope = (typeof PLUGIN_PERMISSION_SCOPES)[number];
@@ -68,7 +81,7 @@ export type PluginPermissionScope = (typeof PLUGIN_PERMISSION_SCOPES)[number];
 export type PluginCapabilityDefinition = {
   /** The OAuth scope a token must carry for this capability. */
   requiredScope: PluginPermissionScope;
-  /** READ_ONLY surfaces data; MUTATION changes state (the bounded 001D slice, the 001E per-novel knowledge writes and the 002C catalog drafts only). */
+  /** READ_ONLY surfaces data; MUTATION changes state (the bounded 001D slice, the 001E per-novel knowledge writes, the 002C catalog drafts and the 002D binding writes only). */
   effect: "READ_ONLY" | "MUTATION";
   description: string;
 };
@@ -315,6 +328,33 @@ export const PLUGIN_CAPABILITIES = {
     description:
       "Create several draft episodes of ONE catalog novel in a single write - all of them or none. episodes holds 1 to 20 items with the fields of catalog.episode.create_draft (no novelId), at most 1,000,000 code units of text in total. Every number must be a single number - never a range such as '436 - 508' (INVALID, and the whole batch is not written) - and free in the novel, also against the other items of the same batch: CONFLICT EPISODE_NUMBER_CONFLICT and the whole batch is not written. Access to the novel as catalog.novel.update_draft. One idempotencyKey covers the whole batch. The answer lists the episodes in the order given, each with its revision.",
   },
+
+  // ---- IPE-PLUGIN-002D Workspace Binding & Catalog Integration ----
+  // One binding is one row of (Workspace, novel): what makes a catalog novel
+  // part of a Workspace's editorial scope. A write needs two proofs on locked
+  // rows - the caller is the Workspace's owner or an editor (the website's
+  // rule for binding), and the novel is in the caller's catalog scope (the
+  // 002B rule) - so a novel is only ever moved by its own author or by an
+  // administrator. A pair is bound at most once; nothing here publishes,
+  // edits or deletes.
+  "workspace.binding.get": {
+    requiredScope: "novel:read",
+    effect: "READ_ONLY",
+    description:
+      "Read the binding of ONE catalog novel in ONE Workspace you can see - whether the novel is part of that Workspace's editorial scope. status: 'active' (bound), 'unlinked' or 'paused' (a binding exists but is closed), or 'none' (never bound). For any status but none the answer carries the binding row (workspaceNovelId, the id the novel's editorial knowledge hangs on), its version, and the novel summarized as novel.get summarizes it. A Workspace you cannot see is NOT_FOUND. An actively bound novel is also listed by novel.list; this tool is how you tell a novel that was unlinked from one that was never bound.",
+  },
+  "workspace.binding.bind": {
+    requiredScope: "workspace:write",
+    effect: "MUTATION",
+    description:
+      "Bind ONE catalog novel to ONE Workspace, so the editorial tools can work on it there (story_standards, novel_memory, story_data, issue, review_checkpoint; novel.list lists it from then on). Both must be yours to decide: you must be the Workspace's owner or one of its editors, and the novel must be in your catalog scope - an administrator may bind any novel, an author only the novels they own. That is what keeps a binding from crossing accounts: nobody can move a novel that is not theirs into a Workspace. A novel created through catalog.novel.create_draft is bound like any other. A pair is bound at most once: calling this for an actively bound pair writes nothing and answers created false; after an unbind it opens the same binding again. A Workspace you cannot see, or a novel that is not yours or does not exist, is NOT_FOUND; a reviewer or viewer of the Workspace is denied. Nothing is published and the novel is not changed - binding is not publishing: readers see a novel only after it is published on the website. idempotencyKey: a retry with the same key and the same arguments returns the first answer instead of writing again; the same key with different arguments is CONFLICT IDEMPOTENCY_CONFLICT.",
+  },
+  "workspace.binding.unbind": {
+    requiredScope: "workspace:write",
+    effect: "MUTATION",
+    description:
+      "Unbind ONE catalog novel from ONE Workspace: the binding's status becomes 'unlinked' and the editorial tools no longer reach that novel in that Workspace (novel.list, novel_memory, story data, issues and checkpoints answer NOT_FOUND for it there). Nothing is deleted - the novel, its episodes and every row that hangs on the binding stay, and workspace.binding.bind opens the link again. Same access as workspace.binding.bind: a Workspace you cannot see, or a novel that is not yours or does not exist, is NOT_FOUND; a reviewer or viewer of the Workspace is denied. CONFLICT BINDING_NOT_ACTIVE: the pair is not actively bound (never bound, paused, or already unlinked) - there is nothing to unbind. idempotencyKey: a retry with the same key and the same arguments returns the first answer instead of writing again; the same key with different arguments is CONFLICT IDEMPOTENCY_CONFLICT.",
+  },
 } as const satisfies Record<string, PluginCapabilityDefinition>;
 
 export type PluginCapability = keyof typeof PLUGIN_CAPABILITIES;
@@ -403,6 +443,12 @@ export const PLUGIN_SCOPE_CONSENT_COPY = {
     label: "ตอนฉบับร่าง",
     detail: "สร้างตอนใหม่ และแก้ไขตอนที่ยังไม่เคยเผยแพร่ ทั้งเลขตอน ชื่อ คำโปรย์ เนื้อหา และราคา ในนิยายที่คุณมีสิทธิ์แก้ไข ไม่สามารถแก้ไขตอนที่เคยเผยแพร่แล้ว และไม่สามารถเผยแพร่หรือเลิกเผยแพร่ได้",
   },
+  // IPE-PLUGIN-002D: the binding write scope. It changes which novels a
+  // Workspace's editorial tools can reach - never a novel, never a publication.
+  "workspace:write": {
+    label: "การเชื่อมโยงนิยายกับ Workspace",
+    detail: "เชื่อมหรือเลิกเชื่อมนิยายจากแค็ตตาล็อกเข้ากับ Workspace ที่คุณเป็นเจ้าของหรือบรรณาธิการ เพื่อให้เครื่องมือบรรณาธิการทำงานกับนิยายนั้นได้ (นักเขียนเชื่อมได้เฉพาะนิยายของตนเอง) ไม่เปิดหรือปิดการเผยแพร่ และไม่แก้ไขนิยาย",
+  },
 } as const satisfies Record<PluginPermissionScope, { label: string; detail: string }>;
 
 /** True when a MUTATION capability sits behind the scope - such a scope is never presented as read-only. */
@@ -456,6 +502,9 @@ export const PLUGIN_V1_ENABLED_CAPABILITIES = [
   "catalog.episode.create_draft",
   "catalog.episode.update_draft",
   "catalog.episode.batch_create_drafts",
+  "workspace.binding.get",
+  "workspace.binding.bind",
+  "workspace.binding.unbind",
 ] as const satisfies readonly PluginCapability[];
 
 /** The bounded 001D mutation allowlist - the ONLY edit commands a plugin may carry. */
