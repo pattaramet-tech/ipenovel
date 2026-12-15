@@ -1,4 +1,4 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import {
   episodes,
   novels,
@@ -529,6 +529,10 @@ export function createIpeNovelWorkspacePublishProvider(): WorkspacePublishProvid
           );
         }
 
+        // IPE-PLUGIN-002C: both branches publish the episode, so both stamp the
+        // first-publication marker; it keeps its first value.
+        const publishedNow = new Date();
+        const firstPublishedAt = sql`coalesce(${episodes.firstPublishedAt}, NOW())`;
         const episodeUpdate = replacementStage && replacementPlan
           ? {
               title: replacementPlan.title,
@@ -542,7 +546,8 @@ export function createIpeNovelWorkspacePublishProvider(): WorkspacePublishProvid
               fileSize: null,
               fileMimeType: null,
               isPublished: true,
-              publishedAt: episode.publishedAt ?? new Date(),
+              publishedAt: episode.publishedAt ?? publishedNow,
+              firstPublishedAt,
               updatedAt: new Date(),
             }
           : {
@@ -553,7 +558,8 @@ export function createIpeNovelWorkspacePublishProvider(): WorkspacePublishProvid
                   }
                 : {}),
               isPublished: true,
-              publishedAt: episode.publishedAt ?? new Date(),
+              publishedAt: episode.publishedAt ?? publishedNow,
+              firstPublishedAt,
             };
 
         await tx

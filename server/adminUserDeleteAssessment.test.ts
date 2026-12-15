@@ -7,8 +7,10 @@ import {
   accountMergeAuditLogs,
   accountMergeFinancialReconciliations,
   accountMergeDataReconciliations,
+  pluginCatalogWriteRequests,
   workspaceNovelStoryDocuments,
 } from "../drizzle/schema";
+import { ADMIN_USER_DELETION_CLASSIFICATION } from "./services/adminUserDeletionClassification";
 
 /**
  * Direct, unmocked test of getAdminUserDeleteAssessment's REAL check list
@@ -156,5 +158,31 @@ describe("getAdminUserDeleteAssessment", () => {
         expect.objectContaining({ table, reference, category: "audit_or_actor", coversColumns: [column] })
       );
     }
+  });
+
+  it("[IPE-PLUGIN-002C-R1] an account that holds catalog-draft write ledger rows is blocked from hard-deletion by the REAL check list", async () => {
+    const fakeDb = fakeCountDatabase(new Map([[pluginCatalogWriteRequests, 1]]));
+    const result = await getAdminUserDeleteAssessment(2, fakeDb as any);
+
+    expect(result.canDelete).toBe(false);
+    expect(result.blockers).toEqual([
+      expect.objectContaining({
+        table: "pluginCatalogWriteRequests",
+        reference: "Plugin Catalog Write Requests",
+        count: 1,
+        category: "user_owned",
+      }),
+    ]);
+  });
+
+  it("[IPE-PLUGIN-002C-R1] the ledger's deletion classification is mirrored by a check (no silent gap)", () => {
+    // The classification file calls the ledger user_owned; the registry is what the assessment reads.
+    const classified = ADMIN_USER_DELETION_CLASSIFICATION.filter((entry) => entry.table === "pluginCatalogWriteRequests");
+    expect(classified.map((entry) => [entry.column, entry.category, entry.reference])).toEqual([
+      ["actorUserId", "user_owned", "Plugin Catalog Write Requests"],
+    ]);
+    expect(ADMIN_USER_DELETE_CHECKS).toContainEqual(
+      expect.objectContaining({ table: "pluginCatalogWriteRequests", reference: "Plugin Catalog Write Requests", category: "user_owned" })
+    );
   });
 });

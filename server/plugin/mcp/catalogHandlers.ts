@@ -11,7 +11,7 @@ import type {
 // IPE-PLUGIN-002B reuses the catalog's own definitions: the content-bound
 // episode revision of the writer editor, and the single source of truth for
 // an episode's content flags.
-import { episodeEditorRevision } from "../../services/episodeEditorRevision";
+import { catalogNovelRevision, episodeEditorRevision } from "../../services/episodeEditorRevision";
 import { computeContentFlags } from "../../services/readerService";
 import type { CatalogListScope } from "../../authz/catalogAccess";
 import { mapEditorialServiceError, type EditorialToolStatus } from "./handlers";
@@ -313,6 +313,12 @@ export async function handleCatalogNovelGet(
       stats: episodeStats,
       createdAt: instant(novel.createdAt) ?? "",
       updatedAt: instant(novel.updatedAt) ?? "",
+      // IPE-PLUGIN-002C: the hash of the whole row as read, for catalog.novel.update_draft's expectedRevision.
+      // R1: and of the categories - they are part of what that write can change.
+      revision: catalogNovelRevision(
+        novel,
+        rows(categoriesRaw).map(entry => Number(row(entry.category).id))
+      ),
     };
   });
 }

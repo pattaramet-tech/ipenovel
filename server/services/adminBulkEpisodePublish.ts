@@ -100,7 +100,8 @@ export async function applyBulkEpisodePublish(actorId: number, ids: number[], pl
     }
     const publishable = plan.items.filter(i => i.reason === null).map(i => i.id);
     if (publishable.length) {
-      const values = action.kind === "publish" ? { isPublished: true, publishedAt: new Date() }
+      const publishedAt = new Date();
+      const values = action.kind === "publish" ? { isPublished: true, publishedAt, firstPublishedAt: sql`coalesce(${episodes.firstPublishedAt}, NOW())` }
         : action.kind === "draft" ? { isPublished: false } : { price: action.price };
       const [result] = await tx.update(episodes).set(values).where(and(
         inArray(episodes.id, publishable), eq(episodes.isPublished, action.kind === "draft"), eq(episodes.saleMode, "chapter"),

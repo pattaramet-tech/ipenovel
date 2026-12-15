@@ -137,6 +137,20 @@ import {
   listPackageChapterMappingPairs,
 } from "../../db";
 import { assertCatalogNovelVisible, resolveCatalogListScope } from "../../authz/catalogAccess";
+// IPE-PLUGIN-002C: the Catalog Draft Management schemas and handlers. The
+// writes themselves live in catalogDraftWrite.ts behind CatalogDraftToolDeps.
+import { CATALOG_DRAFT_TOOL_JSON_SCHEMAS, CATALOG_DRAFT_TOOL_SCHEMAS, type CatalogDraftCapability } from "./catalogDraft";
+import {
+  handleCatalogEpisodeBatchCreate,
+  handleCatalogEpisodeCreate,
+  handleCatalogEpisodeUpdate,
+  handleCatalogNovelCreate,
+  handleCatalogNovelUpdate,
+  type CatalogDraftToolDeps,
+} from "./catalogDraftHandlers";
+
+/** The real 002C writes - the routes' deps, the same way as the 002B reads. */
+export { defaultCatalogDraftToolDeps } from "./catalogDraftHandlers";
 
 // Remove the placeholder duplicate import block if the earlier edit left one
 // (getEditorialDraftReadModel etc. were imported from editorialDraft.service
@@ -169,6 +183,8 @@ export type McpDispatchDependencies = {
   intelligenceTools: IntelligenceToolDeps;
   /** Website Catalog & Episode Read deps (002B) - current-role catalog access + the real catalog queries. */
   catalogTools: CatalogToolDeps;
+  /** Catalog Draft Management deps (002C) - the five writes, each one authorized, idempotent, revision-guarded transaction. */
+  catalogDraftTools: CatalogDraftToolDeps;
   /**
    * R4A: URL of the Protected Resource Metadata document the scope challenge
    * points the client at. Absent when no public base URL is configured - the
@@ -434,6 +450,8 @@ export function buildPluginToolsList(): Array<{
   ) as Record<IntelligenceCapability, Record<string, unknown>>;
   // The 002B catalog tools are derived from their zod arguments the same way.
   const catalogSchemas = CATALOG_TOOL_JSON_SCHEMAS as Record<CatalogCapability, Record<string, unknown>>;
+  // The 002C catalog draft writes are derived the same way.
+  const catalogDraftSchemas = CATALOG_DRAFT_TOOL_JSON_SCHEMAS as Record<CatalogDraftCapability, Record<string, unknown>>;
   return PLUGIN_V1_ENABLED_CAPABILITIES.map(capability => {
     const requiredScope = PLUGIN_CAPABILITIES[capability].requiredScope;
     return {
@@ -442,7 +460,8 @@ export function buildPluginToolsList(): Array<{
       inputSchema:
         schemas[capability] ??
         intelligenceSchemas[capability as IntelligenceCapability] ??
-        catalogSchemas[capability as CatalogCapability],
+        catalogSchemas[capability as CatalogCapability] ??
+        catalogDraftSchemas[capability as CatalogDraftCapability],
       // R4A: the policy sits where the documentation shows it - on the tool,
       // and mirrored under its _meta. Separate arrays: nothing is shared
       // between tools on the wire.
@@ -742,6 +761,44 @@ function pluginToolDispatch(
         return toToolOutcome(await handleCatalogEpisodeScan(catalogPrincipal, parsed, deps.catalogTools));
       },
     },
+    // ---- IPE-PLUGIN-002C Catalog Draft Management ----
+    // The draft handlers get the client id too: an idempotency key is scoped
+    // to the caller (user + OAuth client) as well as the tool.
+    "catalog.novel.create_draft": {
+      argsSchema: CATALOG_DRAFT_TOOL_SCHEMAS["catalog.novel.create_draft"],
+      run: async args => {
+        const parsed = CATALOG_DRAFT_TOOL_SCHEMAS["catalog.novel.create_draft"].parse(args);
+        return toToolOutcome(await handleCatalogNovelCreate(catalogPrincipal, parsed, deps.catalogDraftTools));
+      },
+    },
+    "catalog.novel.update_draft": {
+      argsSchema: CATALOG_DRAFT_TOOL_SCHEMAS["catalog.novel.update_draft"],
+      run: async args => {
+        const parsed = CATALOG_DRAFT_TOOL_SCHEMAS["catalog.novel.update_draft"].parse(args);
+        return toToolOutcome(await handleCatalogNovelUpdate(catalogPrincipal, parsed, deps.catalogDraftTools));
+      },
+    },
+    "catalog.episode.create_draft": {
+      argsSchema: CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.create_draft"],
+      run: async args => {
+        const parsed = CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.create_draft"].parse(args);
+        return toToolOutcome(await handleCatalogEpisodeCreate(catalogPrincipal, parsed, deps.catalogDraftTools));
+      },
+    },
+    "catalog.episode.update_draft": {
+      argsSchema: CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.update_draft"],
+      run: async args => {
+        const parsed = CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.update_draft"].parse(args);
+        return toToolOutcome(await handleCatalogEpisodeUpdate(catalogPrincipal, parsed, deps.catalogDraftTools));
+      },
+    },
+    "catalog.episode.batch_create_drafts": {
+      argsSchema: CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.batch_create_drafts"],
+      run: async args => {
+        const parsed = CATALOG_DRAFT_TOOL_SCHEMAS["catalog.episode.batch_create_drafts"].parse(args);
+        return toToolOutcome(await handleCatalogEpisodeBatchCreate(catalogPrincipal, parsed, deps.catalogDraftTools));
+      },
+    },
   };
 }
 
@@ -772,7 +829,11 @@ function toToolOutcome(status: import("./handlers").EditorialToolStatus<Record<s
  * before this point, so none can leak).
  */
 function argumentValidationMessage(capability: string, error: { issues: ReadonlyArray<{ path: PropertyKey[]; message: string }> }): string {
-  if (!(capability in INTELLIGENCE_TOOL_SCHEMAS) && !(capability in CATALOG_TOOL_SCHEMAS)) {
+  if (
+    !(capability in INTELLIGENCE_TOOL_SCHEMAS) &&
+    !(capability in CATALOG_TOOL_SCHEMAS) &&
+    !(capability in CATALOG_DRAFT_TOOL_SCHEMAS)
+  ) {
     return "Tool arguments failed validation.";
   }
   const issues = error.issues
@@ -844,9 +905,37 @@ async function executeAuthorizedTool(
   }
   if (outcome.kind === "ok") {
     await audit("mcp_tool_allowed", "ALLOW");
+  } else if (outcome.kind === "conflict") {
+    await auditRefusedWrite(outcome.code);
+  } else if (outcome.kind === "denied") {
+    await auditRefusedWrite(outcome.reason);
+  } else if (outcome.kind === "server_error") {
+    await auditRefusedWrite("SERVER_ERROR");
   }
   return outcome;
+
+  /**
+   * IPE-PLUGIN-002C-R1: the catalog draft writes are the only tools that
+   * change catalog content, so every one of their refusals leaves a record:
+   * a write conflict (a stale revision, or a draft that a purchase, a gift, a
+   * package, a legacy file or the editorial flow protects) and a handler
+   * denial are audited as a deny whose reason is the handler's own code. The
+   * code has to look like one of the fixed upper-case tokens - anything else
+   * is recorded as UNCLASSIFIED - so no id, argument, stored content or error
+   * message can reach the audit trail through a handler mistake. An
+   * unexpected failure of a write is recorded the same way. Invalid arguments
+   * are not recorded, as for every other tool: they are refused before any
+   * transaction starts. The other tools keep exactly their three records
+   * (allowed, tenant miss, scope).
+   */
+  async function auditRefusedWrite(code: string): Promise<void> {
+    if (!(capability in CATALOG_DRAFT_TOOL_SCHEMAS)) return;
+    await audit("mcp_tool_denied", FIXED_AUDIT_REASON.test(code) ? code : "UNCLASSIFIED");
+  }
 }
+
+/** An audit reason is always a fixed upper-case token, never free text. */
+const FIXED_AUDIT_REASON = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 /**
  * Handles ONE already-parsed JSON-RPC message (bearer-validated principal

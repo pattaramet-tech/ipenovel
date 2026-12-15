@@ -71,7 +71,7 @@ function resultOf(body: unknown): ScopeResult {
 }
 
 describe("R4A protected-resource document (RFC 9728)", () => {
-  it("names the MCP endpoint as the resource, this deployment as its only authorization server, and all sixteen scopes", () => {
+  it("names the MCP endpoint as the resource, this deployment as its only authorization server, and all eighteen scopes", () => {
     const document = buildPluginProtectedResourceMetadata(BASE_URL) as Record<string, unknown>;
     expect(Object.keys(document).sort()).toEqual([
       "authorization_servers",
@@ -83,7 +83,7 @@ describe("R4A protected-resource document (RFC 9728)", () => {
     expect(document.authorization_servers).toEqual([BASE_URL]);
     expect(document.bearer_methods_supported).toEqual(["header"]);
     expect(document.scopes_supported).toEqual([...PLUGIN_PERMISSION_SCOPES]);
-    expect(PLUGIN_PERMISSION_SCOPES).toHaveLength(16);
+    expect(PLUGIN_PERMISSION_SCOPES).toHaveLength(18);
   });
 
   it("serves the document under the well-known prefix plus the endpoint's own path (RFC 9728 section 3.1)", () => {
@@ -180,9 +180,9 @@ describe("R4A insufficient-scope challenge", () => {
 describe("R4A tools/list declares the auth policy of every tool from the capability registry", () => {
   const tools = buildPluginToolsList();
 
-  it("lists the thirty-three enabled tools", () => {
+  it("lists the thirty-eight enabled tools", () => {
     expect(tools.map(tool => tool.name)).toEqual([...PLUGIN_V1_ENABLED_CAPABILITIES]);
-    expect(tools).toHaveLength(33);
+    expect(tools).toHaveLength(38);
   });
 
   it("declares each tool as an oauth2 tool holding exactly its registry scope, on the tool and under its _meta", () => {
@@ -231,7 +231,7 @@ describe("R4A tools/list declares the auth policy of every tool from the capabil
     const body = JSON.parse(JSON.stringify(outcome.body)) as {
       result: { tools: Array<{ name: string; securitySchemes: unknown; _meta: { securitySchemes: unknown } }> };
     };
-    expect(body.result.tools).toHaveLength(33);
+    expect(body.result.tools).toHaveLength(38);
     for (const tool of body.result.tools) {
       const requiredScope = PLUGIN_CAPABILITIES[tool.name as keyof typeof PLUGIN_CAPABILITIES].requiredScope;
       expect(tool.securitySchemes, tool.name).toEqual([{ type: "oauth2", scopes: [requiredScope] }]);
@@ -262,7 +262,7 @@ describe("R4A scope denial over the dispatcher (no dependency is reached)", () =
     return { status: outcome.status, body: outcome.body as { result?: ScopeResult; error?: unknown } };
   }
 
-  it("answers each of the thirty-three tools called with no scope with the challenge of its own registry scope", async () => {
+  it("answers each of the thirty-eight tools called with no scope with the challenge of its own registry scope", async () => {
     for (const capability of PLUGIN_V1_ENABLED_CAPABILITIES) {
       const { status, body } = await call(capability, [], METADATA_URL);
       expect(status, capability).toBe(200);

@@ -376,7 +376,26 @@ export const episodes = mysqlTable(
     // is somehow missing.
     saleMode: mysqlEnum("saleMode", ["chapter", "package"]).default("chapter").notNull(),
     isPublished: boolean("isPublished").default(true).notNull(), // Controls reader visibility
-    publishedAt: timestamp("publishedAt"), // When episode was published
+    publishedAt: timestamp("publishedAt"), // When episode is published
+    // IPE-PLUGIN-002C: set the FIRST time the episode is published and never
+    // cleared by an unpublish, so "was this ever published" is durable
+    // (publishedAt alone is not: it is nullable and client-suppliable). The
+    // plugin draft tools refuse any episode where it is set. Migration 0084
+    // backfills it and FAILS CLOSED: a row that already exists keeps NULL
+    // only when nothing in the database says a reader was ever offered,
+    // ordered, paid for, was granted or read it, and it is not a package or a
+    // legacy file. The backfill leaves every other column of every row as it
+    // was, updatedAt included.
+    firstPublishedAt: timestamp("firstPublishedAt"),
+    // IPE-PLUGIN-002C-R2: whether the row's publication state has been
+    // TRACKED since it was born - which is what makes a NULL firstPublishedAt
+    // a proof of "never published". 'tracked' is written only by the writers
+    // that stamp the marker (db.createEpisode and the plugin's draft
+    // creates). The default is 'untracked', so every row that existed when
+    // migration 0084 ran, and every row no writer vouches for, is refused by
+    // the plugin's draft tools: for such a row a NULL marker proves nothing.
+    // It is decided at birth; no update changes it.
+    draftProvenance: mysqlEnum("draftProvenance", ["tracked", "untracked"]).default("untracked").notNull(),
     wordCount: int("wordCount"), // For metadata/analytics
     sortOrder: int("sortOrder"), // Manual sort order within novel
     createdAt: timestamp("createdAt").defaultNow().notNull(),
@@ -3912,6 +3931,46 @@ export const pluginAuditLogs = mysqlTable(
   })
 );
 
+/**
+ * IPE-PLUGIN-002C: durable idempotency ledger of the catalog draft write
+ * tools - one row per accepted write, keyed by (actor, client, tool,
+ * idempotencyKey) and written in the SAME transaction as the write itself.
+ * A retried request with the same key and the same arguments gets the stored
+ * answer back instead of a second write; the same key with different
+ * arguments is a conflict. No expiry: a key stays taken while the account
+ * exists. Only the hash of the arguments is kept, never the arguments.
+ */
+export const pluginCatalogWriteRequests = mysqlTable(
+  "pluginCatalogWriteRequests",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    actorUserId: int("actorUserId").notNull(),
+    clientId: varchar("clientId", { length: 64 }).notNull(),
+    capability: varchar("capability", { length: 64 }).notNull(),
+    idempotencyKey: varchar("idempotencyKey", { length: 255 }).notNull(),
+    payloadSha256: varchar("payloadSha256", { length: 64 }).notNull(),
+    // The novel the write landed in. Deliberately not a foreign key: the
+    // ledger must outlive the novel, or a retried create would run again.
+    novelId: int("novelId").notNull(),
+    // JSON of the tool answer that was returned (bounded projection, no secrets).
+    responseJson: text("responseJson").notNull(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  table => ({
+    requestUnique: uniqueIndex("pcwr_request_unique").on(
+      table.actorUserId,
+      table.clientId,
+      table.capability,
+      table.idempotencyKey
+    ),
+    actorFk: foreignKey({
+      name: "pcwr_actor_fk",
+      columns: [table.actorUserId],
+      foreignColumns: [users.id],
+    }).onDelete("cascade"),
+  })
+);
+
 export type PluginOAuthClient = typeof pluginOAuthClients.$inferSelect;
 export type InsertPluginOAuthClient = typeof pluginOAuthClients.$inferInsert;
 export type PluginOAuthConsentAttempt = typeof pluginOAuthConsentAttempts.$inferSelect;
@@ -3920,6 +3979,8 @@ export type PluginOAuthAuthorizationCode = typeof pluginOAuthAuthorizationCodes.
 export type PluginAccessGrant = typeof pluginAccessGrants.$inferSelect;
 export type PluginRefreshGrant = typeof pluginRefreshGrants.$inferSelect;
 export type PluginAuditLog = typeof pluginAuditLogs.$inferSelect;
+export type PluginCatalogWriteRequest = typeof pluginCatalogWriteRequests.$inferSelect;
+export type InsertPluginCatalogWriteRequest = typeof pluginCatalogWriteRequests.$inferInsert;
 
 // ---------------------------------------------------------------------------
 // IPE-PLUGIN-001E AI Editorial Intelligence (migration

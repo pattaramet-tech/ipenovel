@@ -1,8 +1,12 @@
-import { and, asc, eq, gt, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import {
+  categories,
+  episodes,
   novels,
+  novelCategories,
   pluginAccessGrants,
   pluginAuditLogs,
+  pluginCatalogWriteRequests,
   pluginOAuthAuthorizationCodes,
   pluginOAuthAuthorizations,
   pluginOAuthClients,
@@ -19,6 +23,9 @@ import {
   workspaceMembers,
   workspaceNovels,
   workspaceWorkspaces,
+  type Episode,
+  type Novel,
+  type PluginCatalogWriteRequest,
   type PluginOAuthAuthorization,
   type PluginOAuthClient,
   type PluginRefreshGrant,
@@ -1136,4 +1143,170 @@ export async function listPluginChapterParagraphRows(input: {
     ...row,
     paragraphOrder: Number(row.paragraphOrder),
   }));
+}
+
+// ---------------------------------------------------------------------------
+// IPE-PLUGIN-002C catalog draft writes. Every helper takes the transaction the
+// write runs in. The caller opens it through the catalog write helpers
+// (server/authz/catalogAccess), which lock the actor row and the novel row, so
+// two writers of one novel - or two retries of one request - are serialized.
+// The idempotency ledger row commits in the SAME transaction as the write it
+// stands for, or not at all.
+// ---------------------------------------------------------------------------
+
+/** One whole catalog novel row, locked - the revision is a hash of every column. */
+export async function lockPluginCatalogNovel(
+  tx: PluginDbExecutor,
+  novelId: number
+): Promise<Novel | null> {
+  const rows = await tx.select().from(novels).where(eq(novels.id, novelId)).limit(1).for("update");
+  return rows[0] ?? null;
+}
+
+/** One whole episode row, locked - taken AFTER the novel row, never before. */
+export async function lockPluginCatalogEpisode(
+  tx: PluginDbExecutor,
+  episodeId: number
+): Promise<Episode | null> {
+  const rows = await tx.select().from(episodes).where(eq(episodes.id, episodeId)).limit(1).for("update");
+  return rows[0] ?? null;
+}
+
+/** The namespace of one idempotency key: the account, the client, the tool. */
+export type PluginCatalogWriteKey = {
+  actorUserId: number;
+  clientId: string;
+  capability: string;
+  idempotencyKey: string;
+};
+
+/**
+ * The ledger row of a key - i.e. the write already happened. A plain read:
+ * the caller holds the lock that serializes the key's namespace.
+ */
+export async function findPluginCatalogWriteRequest(
+  tx: PluginDbExecutor,
+  key: PluginCatalogWriteKey
+): Promise<PluginCatalogWriteRequest | null> {
+  const rows = await tx
+    .select()
+    .from(pluginCatalogWriteRequests)
+    .where(
+      and(
+        eq(pluginCatalogWriteRequests.actorUserId, key.actorUserId),
+        eq(pluginCatalogWriteRequests.clientId, key.clientId),
+        eq(pluginCatalogWriteRequests.capability, key.capability),
+        eq(pluginCatalogWriteRequests.idempotencyKey, key.idempotencyKey)
+      )
+    )
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+/**
+ * Records an accepted write on its ledger. The account is a classified
+ * mutation subject (the row is keyed by it), so the guard runs first; a
+ * duplicate here means the same key was written concurrently, and the failed
+ * statement rolls the whole transaction - the write included - back.
+ */
+export async function insertPluginCatalogWriteRequest(
+  tx: PluginDbExecutor,
+  input: {
+    actorUserId: number;
+    clientId: string;
+    capability: string;
+    idempotencyKey: string;
+    payloadSha256: string;
+    novelId: number;
+    responseJson: string;
+  }
+): Promise<void> {
+  const userId = input.actorUserId;
+  await assertAccountMergeClassifiedMutationAllowed(userId, tx);
+  await tx.insert(pluginCatalogWriteRequests).values(input);
+}
+
+// ---------------------------------------------------------------------------
+// IPE-PLUGIN-002C-R1: the categories of a draft novel. Before this the table
+// was written by the seed only, so these are its first production writers.
+// novelCategories carries NO foreign key: a category id that does not exist,
+// or that is deleted while the write runs, would be linked silently. The
+// category rows are therefore locked in id order for the rest of the
+// transaction (one order, so two transactions naming overlapping ids cannot
+// deadlock). They are taken AFTER the novel row the caller already holds.
+// ---------------------------------------------------------------------------
+
+/** How many of the named categories exist, each locked until the transaction ends. */
+export async function lockPluginCategories(tx: PluginDbExecutor, ids: readonly number[]): Promise<number> {
+  if (ids.length === 0) return 0;
+  const rows = await tx
+    .select({ id: categories.id })
+    .from(categories)
+    .where(inArray(categories.id, ids.slice()))
+    .orderBy(asc(categories.id))
+    .for("update");
+  return rows.length;
+}
+
+/**
+ * The novel's category ids, ascending.
+ *
+ * A plain read, on purpose. Every writer of a novel's joins is a catalog
+ * draft write, and each holds the novel row from before its first plain read
+ * (withCatalogNovelWrite takes its locks with locking reads only), so the
+ * transaction's read view always postdates the last writer's commit. A
+ * locking range read here would instead take gap locks on the novelId index,
+ * and two writes of DIFFERENT novels whose joins fall in one gap would then
+ * deadlock on their inserts.
+ */
+export async function listPluginNovelCategoryIds(tx: PluginDbExecutor, novelId: number): Promise<number[]> {
+  const rows = await tx
+    .select({ categoryId: novelCategories.categoryId })
+    .from(novelCategories)
+    .where(eq(novelCategories.novelId, novelId))
+    .orderBy(asc(novelCategories.categoryId));
+  return rows.map(row => Number(row.categoryId));
+}
+
+/**
+ * Makes `categoryIds` the novel's WHOLE set of categories: the joins that are
+ * not in the list go, the ones that are missing come. Returns whether any row
+ * changed. The caller holds the novel row, so two writers cannot interleave
+ * here; the joins are read like listPluginNovelCategoryIds and removed by
+ * primary key, so this takes record locks only.
+ */
+export async function replacePluginNovelCategories(
+  tx: PluginDbExecutor,
+  novelId: number,
+  categoryIds: readonly number[]
+): Promise<boolean> {
+  const wanted = new Set<number>(categoryIds);
+  const current = await tx
+    .select({ id: novelCategories.id, categoryId: novelCategories.categoryId })
+    .from(novelCategories)
+    .where(eq(novelCategories.novelId, novelId))
+    .orderBy(asc(novelCategories.id));
+  const present = new Set<number>();
+  const remove: number[] = [];
+  for (const row of current) {
+    const id = Number(row.categoryId);
+    present.add(id);
+    if (!wanted.has(id)) remove.push(Number(row.id));
+  }
+  const add: number[] = [];
+  categoryIds.forEach(id => {
+    if (!present.has(id)) add.push(id);
+  });
+  // Both halves always run: a set that swaps one category for another removes
+  // AND adds, so neither may end the other's work.
+  let changed = false;
+  if (remove.length > 0) {
+    const removed = await tx.delete(novelCategories).where(inArray(novelCategories.id, remove));
+    if (affectedRowCount(removed) > 0) changed = true;
+  }
+  if (add.length > 0) {
+    await tx.insert(novelCategories).values(add.map(categoryId => ({ novelId, categoryId })));
+    changed = true;
+  }
+  return changed;
 }

@@ -84,6 +84,12 @@ export const IPE007_UNSUPPORTED_DIRECT_TABLES = [
   "pluginOAuthAuthorizationCodes",
   "pluginAccessGrants",
   "pluginRefreshGrants",
+  // IPE-PLUGIN-002C (migration 0084) - the catalog draft write tools'
+  // idempotency ledger is keyed by the acting account (UNIQUE actor + client
+  // + tool + key). Moving it onto a merge target would hand one account the
+  // other's retry tokens, so a source holding any row refuses the merge
+  // (UNSUPPORTED_OWNERSHIP_DOMAIN) until explicit merge semantics exist.
+  "pluginCatalogWriteRequests",
   // IPE-NOTIFICATIONS (migration 0067): the account's notification life is
   // per-user delivery state whose cross-table consolidation semantics are
   // deliberately NOT designed yet. Each table fails closed on its own domain

@@ -24,6 +24,7 @@ import {
   pluginProtectedResourceMetadataUrl,
 } from "./challenge";
 import {
+  defaultCatalogDraftToolDeps,
   defaultCatalogToolDeps,
   defaultEditorialToolDeps,
   defaultIntelligenceToolDeps,
@@ -366,6 +367,7 @@ export function registerPluginFoundationRoutes(app: Express) {
           editorialTools: defaultEditorialToolDeps(),
           intelligenceTools: defaultIntelligenceToolDeps(),
           catalogTools: defaultCatalogToolDeps(),
+          catalogDraftTools: defaultCatalogDraftToolDeps(),
         });
         if (outcome.kind === "notification_accepted") {
           res.status(202).end();

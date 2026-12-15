@@ -355,6 +355,8 @@ export type PluginCatalogNovelDetail = {
   stats: PluginCatalogEpisodeStats;
   createdAt: string;
   updatedAt: string;
+  /** Hash of the whole novel row as read - the expectedRevision of catalog.novel.update_draft (IPE-PLUGIN-002C). */
+  revision: string;
 };
 
 export type PluginCatalogCategorySummary = { categoryId: number; name: string; slug: string };
@@ -468,6 +470,50 @@ export type PluginCatalogScanResult = {
     scannedEpisodes: number;
     nextCursor: string | null;
   };
+};
+
+// ---------------------------------------------------------------------------
+// IPE-PLUGIN-002C Catalog Draft Management. Five MUTATION tools over the same
+// catalog, behind two write scopes (catalog:write, episode:write). A write is
+// accepted only for an account the catalog rules already allow to write (an
+// admin, or the author who owns the novel), only while its target has never
+// been published, only against the revision the caller last read, and at most
+// once per idempotency key. No tool publishes, unpublishes or deletes, and
+// none returns episode text: an answer is the identity of the row written and
+// the revision to use next.
+// ---------------------------------------------------------------------------
+
+export type PluginCatalogDraftNovelResult = {
+  novelId: number;
+  title: string;
+  slug: string;
+  publicationStatus: "published" | "archived";
+  storyStatus: "ongoing" | "finished";
+  /** The author name shown on the novel (its byline) - for an author's novel, the author name of the account. */
+  authorName: string;
+  /** The novel's categories after the write, ascending. */
+  categoryIds: number[];
+  /** Hash of the whole novel row as written - the expectedRevision of the next catalog.novel.update_draft. */
+  revision: string;
+  /** true: this call did not write; it returned the answer of an earlier call with the same idempotency key. */
+  replayed: boolean;
+};
+
+export type PluginCatalogDraftEpisodeResult = {
+  novelId: number;
+  episodeId: number;
+  episodeNumber: string;
+  title: string;
+  /** Hash of the whole episode row as written - the editorRevision of catalog.episode.get and the expectedRevision of the next catalog.episode.update_draft. */
+  revision: string;
+  replayed: boolean;
+};
+
+export type PluginCatalogDraftEpisodeBatchResult = {
+  novelId: number;
+  /** In the order the batch gave them. */
+  episodes: Array<Omit<PluginCatalogDraftEpisodeResult, "novelId" | "replayed">>;
+  replayed: boolean;
 };
 
 /** JSON-RPC response builders - fixed shapes, no dynamic keys. */

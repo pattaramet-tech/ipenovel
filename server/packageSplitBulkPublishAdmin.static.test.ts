@@ -191,8 +191,13 @@ describe("IPE-139-R02/R03 publish module safety (static)", () => {
     expect(publishSource).not.toMatch(/\.insert\(\s*episodes\b/);
   });
 
-  it("its only episodes write is the two Publishing-Contract fields", () => {
-    expect(publishSource).toContain(".set({ isPublished: true, publishedAt: now })");
+  it("its only episodes write is the two Publishing-Contract fields and the first-publication marker", () => {
+    // IPE-PLUGIN-002C: publishing is the moment the never-cleared marker
+    // (episodes.firstPublishedAt) is stamped. It is derived on the spot and
+    // keeps its first value, so this is still a write of publication facts only.
+    expect(publishSource).toContain(
+      ".set({ isPublished: true, publishedAt: now, firstPublishedAt: sql`coalesce(${episodes.firstPublishedAt}, NOW())` })"
+    );
     const updateMatches = publishSource.match(/\.update\(\s*episodes\b/g) ?? [];
     expect(updateMatches.length).toBe(1);
   });

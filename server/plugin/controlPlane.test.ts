@@ -58,9 +58,20 @@ const ALL_CATALOG_CAPABILITIES = [
 
 const ALL_THIRTY_THREE_CAPABILITIES = [...ALL_TWENTY_SIX_CAPABILITIES, ...ALL_CATALOG_CAPABILITIES].sort();
 
-describe("plugin capability registry (identity + tenant slice + editorial intelligence + catalog reads)", () => {
-  it("registers exactly the thirty-three tools and nothing else", () => {
-    expect(Object.keys(PLUGIN_CAPABILITIES).sort()).toEqual(ALL_THIRTY_THREE_CAPABILITIES);
+// The five IPE-PLUGIN-002C tools: catalog draft management (drafts only - nothing publishes).
+const ALL_CATALOG_DRAFT_CAPABILITIES = [
+  "catalog.novel.create_draft",
+  "catalog.novel.update_draft",
+  "catalog.episode.create_draft",
+  "catalog.episode.update_draft",
+  "catalog.episode.batch_create_drafts",
+];
+
+const ALL_THIRTY_EIGHT_CAPABILITIES = [...ALL_THIRTY_THREE_CAPABILITIES, ...ALL_CATALOG_DRAFT_CAPABILITIES].sort();
+
+describe("plugin capability registry (identity + tenant slice + editorial intelligence + catalog reads + catalog drafts)", () => {
+  it("registers exactly the thirty-eight tools and nothing else", () => {
+    expect(Object.keys(PLUGIN_CAPABILITIES).sort()).toEqual(ALL_THIRTY_EIGHT_CAPABILITIES);
   });
 
   it("keeps every 001B-001D capability registered (no regression from 001E)", () => {
@@ -84,9 +95,14 @@ describe("plugin capability registry (identity + tenant slice + editorial intell
     }
   });
 
-  it("keeps the MUTATION effect at exactly draft.edit + checker.run + the six 001E knowledge writes", () => {
+  it("keeps the MUTATION effect at exactly draft.edit + checker.run + the six 001E knowledge writes + the five 002C catalog drafts", () => {
     const mutations = Object.entries(PLUGIN_CAPABILITIES).filter(([, d]) => d.effect === "MUTATION");
     expect(mutations.map(([name]) => name).sort()).toEqual([
+      "catalog.episode.batch_create_drafts",
+      "catalog.episode.create_draft",
+      "catalog.episode.update_draft",
+      "catalog.novel.create_draft",
+      "catalog.novel.update_draft",
       "checker.run",
       "draft.edit",
       "issue.log",
@@ -153,8 +169,8 @@ describe("plugin capability registry (identity + tenant slice + editorial intell
     }
   });
 
-  // IPE-PLUGIN-002B: sixteen scopes, the first thirteen byte for byte.
-  it("adds the three catalog scopes after the thirteen existing ones, in their original order", () => {
+  // IPE-PLUGIN-002B: three catalog scopes after the first thirteen; 002C: two write scopes after those.
+  it("adds the three 002B catalog scopes and the two 002C write scopes after the thirteen existing ones, in their original order", () => {
     expect(PLUGIN_PERMISSION_SCOPES).toEqual([
       "identity:read",
       "workspace:read",
@@ -172,6 +188,8 @@ describe("plugin capability registry (identity + tenant slice + editorial intell
       "catalog:read",
       "episode:read",
       "episode_content:read",
+      "catalog:write",
+      "episode:write",
     ]);
   });
 
@@ -196,8 +214,39 @@ describe("plugin capability registry (identity + tenant slice + editorial intell
     }
   });
 
-  it("enable allowlist covers all thirty-three and nothing else", () => {
-    expect([...PLUGIN_V1_ENABLED_CAPABILITIES].sort()).toEqual(ALL_THIRTY_THREE_CAPABILITIES);
+  // IPE-PLUGIN-002C: the novels are one scope, the episodes another, and no
+  // read scope - 002B's included - reaches a write.
+  it("002C tools are MUTATION behind exactly their own write scope: the novel, or the episode", () => {
+    expect(PLUGIN_CAPABILITIES["catalog.novel.create_draft"].requiredScope).toBe("catalog:write");
+    expect(PLUGIN_CAPABILITIES["catalog.novel.update_draft"].requiredScope).toBe("catalog:write");
+    expect(PLUGIN_CAPABILITIES["catalog.episode.create_draft"].requiredScope).toBe("episode:write");
+    expect(PLUGIN_CAPABILITIES["catalog.episode.update_draft"].requiredScope).toBe("episode:write");
+    expect(PLUGIN_CAPABILITIES["catalog.episode.batch_create_drafts"].requiredScope).toBe("episode:write");
+    for (const name of ALL_CATALOG_DRAFT_CAPABILITIES) {
+      expect(PLUGIN_CAPABILITIES[name as keyof typeof PLUGIN_CAPABILITIES].effect, name).toBe("MUTATION");
+    }
+    const readScopes = PLUGIN_PERMISSION_SCOPES.filter(scope => scope.endsWith(":read"));
+    for (const name of ALL_CATALOG_DRAFT_CAPABILITIES) {
+      expect(authorizePluginCapability({ capability: name, grantedScopes: [...readScopes] }), name).toMatchObject({
+        allowed: false,
+        reason: "INSUFFICIENT_SCOPE",
+      });
+    }
+  });
+
+  it("a 002C description never promises publishing, unpublishing or deleting, and names the draft refusals", () => {
+    for (const name of ALL_CATALOG_DRAFT_CAPABILITIES) {
+      const description: string = PLUGIN_CAPABILITIES[name as keyof typeof PLUGIN_CAPABILITIES].description;
+      expect(description, name).toContain("idempotencyKey");
+    }
+    const episodeUpdate = PLUGIN_CAPABILITIES["catalog.episode.update_draft"].description;
+    expect(episodeUpdate).toContain("EPISODE_NOT_DRAFT");
+    expect(episodeUpdate).toContain("REVISION_CONFLICT");
+    expect(PLUGIN_CAPABILITIES["catalog.novel.update_draft"].description).toContain("NOVEL_NOT_DRAFT");
+  });
+
+  it("enable allowlist covers all thirty-eight and nothing else", () => {
+    expect([...PLUGIN_V1_ENABLED_CAPABILITIES].sort()).toEqual(ALL_THIRTY_EIGHT_CAPABILITIES);
   });
 
   // IPE-PLUGIN-001E-R1: the consent page reads this copy and this split.
@@ -211,7 +260,7 @@ describe("plugin capability registry (identity + tenant slice + editorial intell
 
   it("a scope changes data exactly when a MUTATION capability sits behind it - never a :read scope", () => {
     const changing = PLUGIN_PERMISSION_SCOPES.filter(scope => pluginScopeChangesData(scope)).sort();
-    expect(changing).toEqual(["checker:run", "draft:write", "review:write", "story:write"]);
+    expect(changing).toEqual(["catalog:write", "checker:run", "draft:write", "episode:write", "review:write", "story:write"]);
     // Derived from the registry, capability by capability - not a typed list.
     for (const scope of PLUGIN_PERMISSION_SCOPES) {
       const byRegistry = Object.values(PLUGIN_CAPABILITIES).some(
@@ -374,6 +423,38 @@ describe("authorizePluginCapability", () => {
       expect(authorizePluginCapability({ capability: name, grantedScopes: [...added] }), name).toMatchObject({
         allowed: false,
         reason: "INSUFFICIENT_SCOPE",
+      });
+    }
+  });
+
+  it("no 002B read scope reaches a 002C write, and no 002C write scope reaches a read or another write family", () => {
+    const reads = ["catalog:read", "episode:read", "episode_content:read"] as const;
+    for (const name of ALL_CATALOG_DRAFT_CAPABILITIES) {
+      expect(authorizePluginCapability({ capability: name, grantedScopes: [...reads] }), name).toMatchObject({
+        allowed: false,
+        reason: "INSUFFICIENT_SCOPE",
+      });
+    }
+    const writes = ["catalog:write", "episode:write"] as const;
+    for (const name of [...ALL_TWENTY_SIX_CAPABILITIES, ...ALL_CATALOG_CAPABILITIES]) {
+      expect(authorizePluginCapability({ capability: name, grantedScopes: [...writes] }), name).toMatchObject({
+        allowed: false,
+        reason: "INSUFFICIENT_SCOPE",
+      });
+    }
+    // The two write scopes do not stand in for each other.
+    for (const [name, requiredScope] of [
+      ["catalog.novel.create_draft", "catalog:write"],
+      ["catalog.novel.update_draft", "catalog:write"],
+      ["catalog.episode.create_draft", "episode:write"],
+      ["catalog.episode.update_draft", "episode:write"],
+      ["catalog.episode.batch_create_drafts", "episode:write"],
+    ] as const) {
+      const other = writes.filter(scope => scope !== requiredScope);
+      expect(authorizePluginCapability({ capability: name, grantedScopes: [...other] }), name).toMatchObject({
+        allowed: false,
+        reason: "INSUFFICIENT_SCOPE",
+        requiredScope,
       });
     }
   });

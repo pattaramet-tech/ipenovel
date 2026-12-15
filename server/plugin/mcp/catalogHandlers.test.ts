@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { InMemoryPluginAuditSink } from "../controlPlane";
 import { dispatchPluginMcpRequest, type McpDispatchDependencies, type McpDispatchOutcome } from "./protocol";
-import { episodeEditorRevision } from "../../services/episodeEditorRevision";
+import { catalogNovelRevision, episodeEditorRevision } from "../../services/episodeEditorRevision";
 import type { CatalogListScope } from "../../authz/catalogAccess";
 import {
   PLUGIN_CATALOG_CONTENT_DEFAULT_CHARS,
@@ -304,7 +304,8 @@ describe("002B handlers - who may read what", () => {
 
 describe("catalog.novel.get", () => {
   it("returns the novel's metadata, categories and statistics - archived ones included - and nothing else", async () => {
-    const deps = fakeDeps({ getNovel: vi.fn(async () => novelRow({ publicationStatus: "archived" })) });
+    const row = novelRow({ publicationStatus: "archived" });
+    const deps = fakeDeps({ getNovel: vi.fn(async () => row) });
     const outcome = await handleCatalogNovelGet(PRINCIPAL, { novelId: NOVEL }, deps);
     expect(outcome).toEqual({
       status: "ok",
@@ -320,6 +321,9 @@ describe("catalog.novel.get", () => {
         stats: STATS,
         createdAt: "2026-12-01T00:00:00.000Z",
         updatedAt: "2026-12-02T03:04:05.000Z",
+        // IPE-PLUGIN-002C: the hash of the whole row as read - the expectedRevision of catalog.novel.update_draft.
+        // R1: and of the categories, which that write can change too.
+        revision: catalogNovelRevision(row, [3]),
       },
     });
     const text = serialized(outcome);
@@ -328,6 +332,24 @@ describe("catalog.novel.get", () => {
     expect(text).not.toContain("coverImageUrl");
     expect(deps.getNovelCategories).toHaveBeenCalledWith(NOVEL);
     expect(deps.getNovelStats).toHaveBeenCalledWith(NOVEL);
+  });
+
+  it("R1: the categories are part of the revision - the same row with other categories reports another one", async () => {
+    const row = novelRow({ publicationStatus: "archived" });
+    const revisionOf = async (categories: Array<{ id: number; name: string; slug: string }>) => {
+      const outcome = await handleCatalogNovelGet(
+        PRINCIPAL,
+        { novelId: NOVEL },
+        fakeDeps({ getNovel: vi.fn(async () => row), getNovelCategories: vi.fn(async () => categories.map(category => ({ category }))) })
+      );
+      if (outcome.status !== "ok") throw new Error("expected the novel");
+      return outcome.value.revision;
+    };
+    expect(await revisionOf([{ id: 3, name: "โรแมนซ์", slug: "romance" }])).toBe(catalogNovelRevision(row, [3]));
+    expect(await revisionOf([{ id: 5, name: "แฟนตาซี", slug: "fantasy" }, { id: 3, name: "โรแมนซ์", slug: "romance" }])).toBe(
+      catalogNovelRevision(row, [3, 5])
+    );
+    expect(await revisionOf([])).toBe(catalogNovelRevision(row, []));
   });
 });
 
@@ -1001,6 +1023,7 @@ function dispatchDeps(catalog: CatalogToolDeps, audit = new InMemoryPluginAuditS
     editorialTools: new Proxy({}, { get: () => unused }) as never,
     intelligenceTools: new Proxy({}, { get: () => unused }) as never,
     catalogTools: catalog,
+    catalogDraftTools: new Proxy({}, { get: () => unused }) as never,
   };
 }
 
@@ -1113,17 +1136,21 @@ describe("002B tools over the MCP protocol (deps faked)", () => {
   });
 
   it("a stale episode cursor is in-band with its code; an invalid cursor names the rule", async () => {
+    const audit = new InMemoryPluginAuditSink();
     const conflict = await call(
       "catalog.episode.read",
       { novelId: NOVEL, episodeId: EPISODE, cursor: encodeEpisodeReadCursor({ v: 1, e: EPISODE, o: 5, r: "0".repeat(16), p: catalogPrincipalTag(PRINCIPAL, EPISODE) }) },
       CATALOG,
-      fakeDeps()
+      fakeDeps(),
+      audit
     );
     expect(conflict).toEqual({
       jsonrpc: "2.0",
       id: 1,
       result: { content: [{ type: "text", text: "CONFLICT" }], structuredContent: { code: "EPISODE_CONFLICT" }, isError: true },
     });
+    // 002C-R1 records refused WRITES only: a read tool's conflict is still not an audit event.
+    expect(audit.records).toEqual([]);
 
     const invalid = await call(
       "catalog.episode.read",

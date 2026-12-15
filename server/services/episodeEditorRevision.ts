@@ -8,6 +8,20 @@ export function episodeEditorRevision(row: Record<string, unknown>): string {
   return createHash("sha256").update(JSON.stringify(ordered), "utf8").digest("hex");
 }
 
+/**
+ * IPE-PLUGIN-002C-R1: the revision of a NOVEL for the catalog tools - its row
+ * plus the ids of its categories, ascending. Categories are joined rows, not
+ * columns, so a change of them alone leaves the row untouched; hashing them
+ * with the row moves the revision on every change of the novel's editable
+ * state without writing to the row. (Touching updatedAt instead would be a
+ * timestamp with second-level precision: two changes inside one second would
+ * share a revision.)
+ */
+export function catalogNovelRevision(row: Record<string, unknown>, categoryIds: readonly number[]): string {
+  const ordered = categoryIds.slice().sort((a, b) => a - b).join(",");
+  return createHash("sha256").update(`${episodeEditorRevision(row)}|categories:${ordered}`, "utf8").digest("hex");
+}
+
 // Only the new, explicitly revision-guarded editor requests opt into these
 // stricter checks. Existing integrations and package import keep their contracts.
 export function validateWriterEpisode(data: {

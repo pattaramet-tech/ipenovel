@@ -72,7 +72,7 @@ import {
   readPluginScopeDenial,
 } from "../test-helpers/pluginScopeDenial";
 import { episodeEditorRevision } from "../services/episodeEditorRevision";
-import { PLUGIN_CAPABILITIES, type PluginCapability } from "./controlPlane";
+import { PLUGIN_CAPABILITIES, PLUGIN_PERMISSION_SCOPES, type PluginCapability } from "./controlPlane";
 import { registerPluginFoundationRoutes } from "./oauth/routes";
 import { computePkceS256Challenge, generatePluginOpaqueToken, hashPluginSecret } from "./crypto";
 
@@ -96,6 +96,14 @@ const TOOLS_BEFORE_002B = [
   "novel_memory.get", "novel_memory.set", "pack.get", "pack.list", "review_checkpoint.get",
   "review_checkpoint.set", "story_data.list", "story_data.upsert", "story_standards.get", "story_standards.set",
   "workspace.get", "workspace.list",
+];
+/** The five IPE-PLUGIN-002C catalog draft writes, listed by tools/list after the catalog reads (their own suite covers them). */
+const CATALOG_DRAFT_TOOLS = [
+  "catalog.novel.create_draft",
+  "catalog.novel.update_draft",
+  "catalog.episode.create_draft",
+  "catalog.episode.update_draft",
+  "catalog.episode.batch_create_drafts",
 ];
 
 const TEXT_SENTINEL = "เนื้อหาลับ-SECRET-TEXT-SENTINEL";
@@ -641,9 +649,9 @@ afterAll(async () => {
 // ---------------------------------------------------------------------------
 
 describe("002B discovery, consent and scopes", () => {
-  it("tools/list advertises 33 tools: the 26 of 001B-001E unchanged + the 7 catalog tools as closed objects", async () => {
+  it("tools/list advertises 38 tools: the 26 of 001B-001E unchanged + the 7 catalog tools + the 5 catalog draft writes of 002C, as closed objects", async () => {
     const tools = await listTools(f.grantAdmin);
-    expect(tools.map(tool => tool.name).sort()).toEqual([...TOOLS_BEFORE_002B, ...CATALOG_TOOLS].sort());
+    expect(tools.map(tool => tool.name).sort()).toEqual([...TOOLS_BEFORE_002B, ...CATALOG_TOOLS, ...CATALOG_DRAFT_TOOLS].sort());
     const byName = Object.fromEntries(tools.map(tool => [tool.name, tool]));
     for (const name of CATALOG_TOOLS) {
       expect(byName[name]?.inputSchema, name).toMatchObject({ type: "object", additionalProperties: false });
@@ -653,7 +661,7 @@ describe("002B discovery, consent and scopes", () => {
   });
 
   it("a grant without any catalog scope still lists every tool (listing is not the gate)", async () => {
-    expect((await listTools(f.grantOldOnly)).map(tool => tool.name)).toHaveLength(33);
+    expect((await listTools(f.grantOldOnly)).map(tool => tool.name)).toHaveLength(38);
   });
 
   it("the consent page shows the three catalog scopes as read-only, and the token carries exactly what was asked", async () => {
@@ -816,11 +824,13 @@ describe("R4A scope upgrade - thirteen scopes to sixteen, through a new consent 
     const document = (await (await fetch(`${baseUrl}/.well-known/oauth-protected-resource/api/plugin/mcp`)).json()) as Record<string, unknown>;
     expect(document.resource).toBe(`${PUBLIC_BASE_URL}/api/plugin/mcp`);
     expect(document.authorization_servers).toEqual([PUBLIC_BASE_URL]);
-    expect([...(document.scopes_supported as string[])].sort()).toEqual(sortedScopes(ALL_SCOPES));
+    // The documents publish every scope the registry declares (18 since 002C),
+    // not the sixteen this describe's own links are granted.
+    expect([...(document.scopes_supported as string[])].sort()).toEqual([...PLUGIN_PERMISSION_SCOPES].sort());
     // The listed server is this deployment, and it offers the scope the challenge asked for.
     const metadata = (await (await fetch(`${baseUrl}/.well-known/oauth-authorization-server`)).json()) as Record<string, unknown>;
     expect(metadata.issuer).toBe(PUBLIC_BASE_URL);
-    expect([...(metadata.scopes_supported as string[])].sort()).toEqual(sortedScopes(ALL_SCOPES));
+    expect([...(metadata.scopes_supported as string[])].sort()).toEqual([...PLUGIN_PERMISSION_SCOPES].sort());
     expect(metadata.code_challenge_methods_supported).toEqual(["S256"]);
     expect(metadata.grant_types_supported).toEqual(["authorization_code", "refresh_token"]);
     // ... and the unauthenticated 401 of the same transport names that document.
@@ -951,9 +961,9 @@ describe("R4A scope upgrade - thirteen scopes to sixteen, through a new consent 
     expect(miss.wire).not.toContain("mcp/www_authenticate");
   });
 
-  it("tools/list declares the auth policy of all thirty-three tools, each holding exactly its registry scope", async () => {
-    const tools = await listTools(f.grantOldOnly);
-    expect(tools).toHaveLength(33);
+  it("tools/list declares the auth policy of all thirty-eight tools, each holding exactly its registry scope", async () => {
+    const tools = await listTools(f.grantAdmin);
+    expect(tools).toHaveLength(38);
     const declared = new Set<string>();
     for (const tool of tools) {
       const requiredScope = PLUGIN_CAPABILITIES[tool.name as PluginCapability].requiredScope;
@@ -962,8 +972,8 @@ describe("R4A scope upgrade - thirteen scopes to sixteen, through a new consent 
       expect(tool._meta, String(tool.name)).toEqual({ securitySchemes: policy });
       declared.add(requiredScope);
     }
-    // Together the tools need all sixteen scopes - none is left out, none is invented.
-    expect(Array.from(declared).sort()).toEqual(sortedScopes(ALL_SCOPES));
+    // Together the tools need every scope of the registry - none is left out, none is invented.
+    expect(Array.from(declared).sort()).toEqual([...PLUGIN_PERMISSION_SCOPES].sort());
   });
 
   it("the authorize and token endpoints accept the resource parameter the OpenAI host appends to both requests", async () => {
