@@ -3,7 +3,7 @@
 **Ticket:** IPE-PLUGIN-002C-R2 — Final Draft Safety Closure
 **Branch:** `feat/ipe-plugin-catalog-draft` · **Worktree:** `C:\ai-workspace\ipenovel-plugin-catalog-draft`
 **Candidate:** the commit whose parent is `c1022d23750545ac81d8c4e78487f498178619d8`, the R1 candidate (base `a4b9015ec5e15ebdb3e66fa6f55eb58b414a8beb`). A commit cannot contain its own hash; the exact one is in the report that accompanies this candidate.
-**Status:** a local candidate, never pushed, no pull request. Stopped at the Push Readiness Review.
+**Status:** pushed as draft pull request #187. Its first gate run failed one test of the marker suite on a fixture collision; IPE-PLUGIN-002C-R3A (section 10) changed that test and nothing else. The exact head is in the report of that round.
 
 This document is the current authority for the three gaps R2 closes. Where
 it and the R1 document differ, this one is right; the R1 document carries a
@@ -332,7 +332,7 @@ session controls (2 files / 13 tests) on each engine.
 | Suite | Tests | What R2 added |
 |---|---|---|
 | `catalogDraftGuard.integration` | 33 (23 in R1) | an untracked episode; a publish run without a stage, under five item statuses; a run that commits and a run that rolls back while the write runs; the engine's own index and plan |
-| `catalogDraftMarker.integration` | 31 (18) | the migration's statements on a scratch copy of the table; the provenance of every kind of legacy row; a publish-run item as evidence; which writer vouches for a row; the silent legacy draft |
+| `catalogDraftMarker.integration` | 31 (18); 32 after R3A | the migration's statements on a scratch copy of the table; the provenance of every kind of legacy row; a publish-run item as evidence; which writer vouches for a row; the silent legacy draft |
 | `catalogDraftTools.integration` | 41 (37) | the range number on create, on update and in a batch (refused whole); `draftProvenance` is not an argument |
 | `catalogDraftContract`, `catalogDraftIdempotency`, `catalogDraftOperations` | 18, 21, 19 | counts unchanged; the fixtures model a tracked draft |
 | `episodeDraftMutationGuard.test` (unit) | 20 (12) | provenance; the one range rule, checked against the reader's pattern; the publish-item read and the index it takes |
@@ -422,3 +422,122 @@ with `EPISODE_NOT_DRAFT`. The website's own editor is not affected.
 - **The five sibling plugin tables still have no hard-delete check** (R1;
   predates 002C; recommended follow-up for the plugin foundation).
 - **The MariaDB-only failures of other teams' suites** are unchanged (R1).
+
+## 10. IPE-PLUGIN-002C-R3A: the gate's fixture collision
+
+One test changed; no production code, migration or guard did.
+
+**What the gate found.** Draft pull request #187 carries the three commits.
+Its first gate run (49524953723) failed one test in each engine job at the
+same line, `catalogDraftMarker.integration.test.ts:659`: a legacy row seeded
+as carrying no trace came back marked -
+`expected '2023-05-05T06:07:08.000Z' to be null`.
+
+### Cause
+
+The suite proves the migration on a scratch copy of the `episodes` table, but
+the migration's second pass looks for a reader's trace in ten OTHER tables,
+and until R3A those were the real ones. The gate runs "Author registration and
+approval integration qualification" before the plugin step in both jobs, and
+`authorSettlements.integration` leaves 5,000 synthetic wallet purchases in
+`episodePurchases` naming episode ids 1900000000-1900004999. The scratch rows
+were seeded at 1900000001-1900000008. So:
+
+- the migration, failing closed exactly as it must, found a purchase for
+  1900000004 and for 1900000006 and marked the two rows seeded as "no trace
+  anywhere" - the failure;
+- the rows seeded WITH a trace (1900000007, 1900000008) were marked by that
+  suite's purchases too, so their proof proved nothing;
+- the fixture also wrote into a real table: its cleanup deleted every purchase
+  naming 1900000007 - another suite's row along with its own. The fingerprint
+  across the plugin step shows it. `episodePurchases`, rows before the step ->
+  after: 5,018 -> 5,017 on a database that had run only that suite (MySQL
+  8.4); 5,121 -> 5,120 after the `verify` job's order (MySQL 8.0); 5,124 ->
+  5,123 after the `verify-mariadb` job's order (MariaDB 11.4).
+
+None of this could show in R2's local chains: none of them ran that step
+before the plugin step, and each began from a fresh database. The migration
+and the guard are not changed by R3A; the fixture was wrong, not they.
+
+Reproduced on the unchanged head `e4be7f8e` by replaying each gate job's
+database-writing steps in the job's own order and then the plugin step:
+1 failed / 336 passed of 337 on MySQL 8.0 (`verify`), on MariaDB 11.4
+(`verify-mariadb`) and on MySQL 8.4 (the colliding suite alone), the same test
+and the same message as the gate, and the fingerprint changed each time.
+
+### Fix (the test only)
+
+The scratch describe owns every table the migration reads:
+
+- it creates scratch copies of the eleven tables the migration names - the
+  `episodes` table and the ten evidence tables - and of `workspacePublishRuns`,
+  the parent of the publish-run item. `CREATE TABLE ... LIKE` copies columns
+  and indexes and no foreign key, so a copy takes any row and no
+  `FOREIGN_KEY_CHECKS` is turned off any more;
+- it seeds its legacy rows and its two traces - a wallet purchase, and a
+  publish-run item that has no stage - into the copies only;
+- it runs the migration's statements with the eleven names exchanged: the
+  names, nothing else.
+
+It reads and writes no real table. A first test holds the isolation
+structurally instead of leaving it to a reviewer's eye:
+
+1. the tables the migration's own text names (backticked, after `UPDATE` or
+   `FROM`, comments stripped) must be exactly the eleven - a table added to
+   the migration later fails here, not in a gate;
+2. no table may be read without backquotes except `information_schema`, since
+   such a name would escape the exchange;
+3. after the exchange no real table's name is left in what runs.
+
+A second test states the property the failure was made of: the only traces
+the migration can find are the two the describe seeded - one row in the
+scratch `episodePurchases`, one in the scratch `workspacePublishItems`, and
+none in the other eight.
+
+The suite is 32 tests (31 after R2); the plugin integration step is 12 files /
+338 tests. The counts in the tables of section 7 are R2's.
+
+Negative control: with the exchange of the ten evidence tables removed - the
+behaviour before R3A - the structural test fails (`expected 'UPDATE ...' not
+to contain '`episodePurchases`'`), and on a database holding the colliding
+suite's rows the marker test fails again. Restored, the file is byte-identical
+to the fixed one (sha256 `287dee67...`) and the suite passes.
+
+### Evidence (R3A)
+
+Synthetic data only; Node 24.19.0, MySQL 8.0.46, MySQL 8.4.11, MariaDB
+11.4.14. Each row is a database prepared fresh and then run through what its
+name says, in the gate job's own order, before the plugin integration step.
+
+| Database the plugin step inherits | MySQL 8.0.46 | MySQL 8.4.11 | MariaDB 11.4.14 |
+|---|---|---|---|
+| The `verify` job's database-writing steps, in order | **12 files / 338 tests, passed** | **12 / 338, passed** | not that job's order |
+| The `verify-mariadb` job's steps, in order | - | - | **12 / 338, passed** |
+| Only the colliding suite (`authorSettlements`) | - | 12 / 338, passed | 12 / 338, passed |
+| Nothing (a fresh database) | 12 / 338, passed | 12 / 338, passed | 12 / 338, passed |
+| Fingerprint of the entitlement and financial tables across the plugin step (16 lines) | unchanged in both runs | unchanged in all three | unchanged in all three |
+
+Every step replayed before the plugin step passed on every engine it was run
+on: artifact-contract 2 / 14, first-event 1 / 3, notification delivery 2 /
+31, timestamp lifecycle 1 / 2, Full Workspace 35 / 107, author registration
+and approval 11 / 64, package split bounded 1 / 8, lifecycle 3 / 94, chapter
+editor gate 1 / 1. The plugin unit step (18 files / 356 tests) passed at the
+end of each of the eight runs; `pnpm check` exits 0. The type-check of the
+test files reports 26 errors, all in seven older test files and none in the
+one R3A changed (R2 recorded 25: its check covered a shorter list of files;
+the 26th is `routes.flagOff.test.ts`, which this branch never touched).
+
+### What was looked at and left as it is
+
+- **The other suites of this ticket.** Their fixtures that assert an absence
+  use ids the database allocates (auto-increment, never reused within one
+  database). The hand-picked ids in them are "unknown" ids (2,000,000,000 and
+  2,000,000,001) used for a row that must NOT exist, and no suite in the
+  repository writes a row under them; and parent ids of rows keyed by the
+  suite's own episode ids.
+- **The first backfill describe of the same file (R1)** keeps its rows in the
+  real tables. They are keyed by ids it allocated itself and are removed by
+  those ids. It still runs the real backfill statements on the real `episodes`
+  table, which fills `firstPublishedAt` - the column this branch adds, which no
+  other suite reads - on whatever rows earlier suites left with a trace. That
+  is what the migration does in production.

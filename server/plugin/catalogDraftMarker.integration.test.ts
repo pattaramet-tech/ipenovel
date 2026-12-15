@@ -43,9 +43,12 @@ import { CatalogDraftWriteError, updateDraftEpisode } from "./catalogDraftWrite"
 //      the default 'untracked' and rewrites NO row: every episode that exists
 //      when it runs is untracked, so its NULL marker is no proof, and no
 //      publication date is invented for it. Proven on the migration's own
-//      statements, run on a scratch copy of the episodes table that is taken
-//      back to its pre-migration shape and filled with legacy rows - every
-//      column as it was, the ALTER re-runnable, the default fail-closed;
+//      statements, run on scratch copies of every table it reads - the
+//      episodes table taken back to its pre-migration shape and filled with
+//      legacy rows, and copies of the ten tables its second pass looks into,
+//      holding only the traces this file seeds (IPE-PLUGIN-002C-R3A: the real
+//      ones carry whatever the suites before this one left) - every column as
+//      it was, the ALTER re-runnable, the default fail-closed;
 //   5. the backfill's legacy pass also fails closed on a publish-run item
 //      (a legacy run has no editorial stage);
 //   6. the helpers vouch for the rows they create, and no update can vouch
@@ -500,16 +503,66 @@ describe("migration 0084 on a database that already has it", () => {
 // 1b. IPE-PLUGIN-002C-R2 - the whole of the migration on a table of legacy rows
 // ---------------------------------------------------------------------------
 
+/** A statement without its `--` comments: the prose in them is not SQL. */
+function withoutComments(statement: string): string {
+  return statement.replace(/--[^\n]*/g, "");
+}
+
+/**
+ * Every table a migration statement reads by a backticked name, from the
+ * statement's own text: the one it updates and each one it looks into.
+ */
+function tablesReadBy(statement: string): string[] {
+  const names = new Set<string>();
+  for (const match of Array.from(withoutComments(statement).matchAll(/\b(?:UPDATE|FROM)\s+`([A-Za-z0-9_]+)`/g))) names.add(match[1]!);
+  return Array.from(names);
+}
+
 /**
  * A scratch copy of the episodes table, taken back to the shape it had before
  * 0084 and filled with legacy rows, receives the migration's own statements
- * with only the table's name exchanged (the ledger table's statement is left
+ * with the names of the tables exchanged (the ledger table's statement is left
  * out: it is not about episodes). What the real migrator does to a table of
  * legacy rows is what runs here, on this engine.
+ *
+ * IPE-PLUGIN-002C-R3A - the copy is not of the episodes table alone. The
+ * second pass looks into ten other tables for a trace of a reader, and until
+ * this round those were the REAL tables. A PR gate failed here for it: a step
+ * the gate runs earlier (authorSettlements) leaves 5,000 wallet purchases
+ * naming these very episode ids, so the migration - failing closed, exactly as
+ * it must - marked a row this describe had seeded as carrying no trace, and
+ * the rows seeded WITH a trace were marked by that other suite's purchases
+ * too, so their proof proved nothing. The ids were the same; the evidence was
+ * another suite's. Every table the migration reads is now a scratch copy this
+ * describe creates, fills and drops: nothing here reads or writes a table
+ * another suite uses, so the database this runs on - fresh, or carrying
+ * whatever the steps before it left - cannot change the answer.
  */
-describe("R2: the migration on a table of legacy rows (a scratch copy of the episodes table)", () => {
+describe("R2: the migration on a table of legacy rows (scratch copies of every table it reads)", () => {
   const database = getTestDb();
-  const scratch = `episodes_r2_${tag.replace(/[^A-Za-z0-9]/g, "")}`;
+  const scratchOf = (table: string) => `${tag.replace(/[^A-Za-z0-9]/g, "")}_${table}`;
+  /** The table the migration updates. */
+  const EPISODES = "episodes";
+  /** The tables its second pass looks into for a trace of a reader, in the order the migration names them. */
+  const evidenceTables = [
+    "episodePurchases",
+    "purchases",
+    "orderItems",
+    "cartItems",
+    "packageUpgradeCreditItems",
+    "adminGiftEntitlements",
+    "packageChapterMappings",
+    "readingProgress",
+    "workspaceEditorialEpisodeStages",
+    "workspacePublishItems",
+  ];
+  /** Every table the migration reads. Each is a scratch copy here. */
+  const ownedTables = [EPISODES, ...evidenceTables];
+  /** The parent of the publish-run item: the migration does not read it, but a real item has one. */
+  const runTables = ["workspacePublishRuns"];
+  /** Every scratch table this describe creates and drops. */
+  const scratchTables = [...ownedTables, ...runTables];
+  const scratch = scratchOf(EPISODES);
   const BASE = 1_900_000_000;
   // A date nothing else in the database has: if a row's updatedAt moved, it is no longer this.
   const old = new Date(Date.UTC(2023, 4, 5, 6, 7, 8));
@@ -526,17 +579,23 @@ describe("R2: the migration on a table of legacy rows (a scratch copy of the epi
     { id: BASE + 7, episodeNumber: "7", isPublished: 0, publishedAt: null },
     { id: BASE + 8, episodeNumber: "8", isPublished: 0, publishedAt: null },
   ];
-  let publishRunId = 0;
   /** The rows as they were seeded, before the migration: every column the table had then. */
   let seeded: Array<Record<string, unknown>> = [];
 
   /** Every row of the scratch table, by id. */
   const rows = async () => rowsOf(await database.execute(sql.raw(`SELECT * FROM \`${scratch}\` ORDER BY \`id\``)));
-  /** The migration's statements, for the scratch table. */
+  /** How many rows a scratch evidence table holds. */
+  const tracesIn = async (table: string) =>
+    Number(rowsOf(await database.execute(sql.raw(`SELECT COUNT(*) AS n FROM \`${scratchOf(table)}\``)))[0]!.n);
+  /** The migration's statements for the scratch tables: the table names exchanged, nothing else. */
   const migrationFor = () =>
     migrationStatements()
       .slice(0, 12)
-      .map(statement => statement.split("`episodes`").join(`\`${scratch}\``).split("'episodes'").join(`'${scratch}'`));
+      .map(statement => {
+        let text = statement.split(`'${EPISODES}'`).join(`'${scratch}'`);
+        for (const table of ownedTables) text = text.split(`\`${table}\``).join(`\`${scratchOf(table)}\``);
+        return text;
+      });
   const runMigration = async () => {
     // One connection for the whole file, as the real migrator does (the guard's user variable).
     await database.transaction(async (tx: any) => {
@@ -558,8 +617,11 @@ describe("R2: the migration on a table of legacy rows (a scratch copy of the epi
   };
 
   beforeAll(async () => {
-    await database.execute(sql.raw(`DROP TABLE IF EXISTS \`${scratch}\``));
-    await database.execute(sql.raw(`CREATE TABLE \`${scratch}\` LIKE \`episodes\``));
+    for (const table of scratchTables) {
+      await database.execute(sql.raw(`DROP TABLE IF EXISTS \`${scratchOf(table)}\``));
+      // Columns and indexes are copied, a foreign key is not: a scratch copy takes any row.
+      await database.execute(sql.raw(`CREATE TABLE \`${scratchOf(table)}\` LIKE \`${table}\``));
+    }
     // Back to the shape before 0084.
     await database.execute(sql.raw(`ALTER TABLE \`${scratch}\` DROP COLUMN \`draftProvenance\`, DROP COLUMN \`firstPublishedAt\``));
     for (const row of legacy) {
@@ -569,48 +631,53 @@ describe("R2: the migration on a table of legacy rows (a scratch copy of the epi
       );
     }
     seeded = await rows();
-    await database.insert(episodePurchases).values({ userId: author.id, novelId, episodeId: BASE + 7, pricePaid: "5.00" });
-    // The run and its item name an episode that does not exist in the real table (it is the scratch table's):
-    // the check is off on this one connection and back on before it is released.
-    publishRunId = insertId(
-      await database.transaction(async (tx: any) => {
-        await tx.execute(sql.raw("SET FOREIGN_KEY_CHECKS = 0"));
-        try {
-          const run = await tx.insert(workspacePublishRuns).values({
-            destinationId: 2_000_000_001,
-            snapshotId: 2_000_000_001,
-            status: "ready",
-            idempotencyKey: `scratch-run-${tag}`,
-          });
-          await tx.insert(workspacePublishItems).values({
-            runId: insertId(run),
-            itemKey: `scratch-item-${tag}`,
-            episodeId: BASE + 8,
-            sourceSha256: "f".repeat(64),
-            status: "published",
-          });
-          return run;
-        } finally {
-          await tx.execute(sql.raw("SET FOREIGN_KEY_CHECKS = 1"));
-        }
-      })
+    // The traces, in the scratch copies of the tables the migration looks into: a wallet purchase, and a publish
+    // run that names the episode and has no stage - the shape of a legacy run.
+    await database.execute(
+      sql`INSERT INTO ${sql.raw(`\`${scratchOf("episodePurchases")}\``)} (\`userId\`, \`novelId\`, \`episodeId\`, \`pricePaid\`) VALUES (${author.id}, ${novelId}, ${BASE + 7}, ${"5.00"})`
+    );
+    const run = insertId(
+      await database.execute(
+        sql`INSERT INTO ${sql.raw(`\`${scratchOf("workspacePublishRuns")}\``)} (\`destinationId\`, \`snapshotId\`, \`status\`, \`idempotencyKey\`) VALUES (${2_000_000_001}, ${2_000_000_001}, ${"ready"}, ${`scratch-run-${tag}`})`
+      )
+    );
+    await database.execute(
+      sql`INSERT INTO ${sql.raw(`\`${scratchOf("workspacePublishItems")}\``)} (\`runId\`, \`itemKey\`, \`episodeId\`, \`sourceSha256\`, \`status\`) VALUES (${run}, ${`scratch-item-${tag}`}, ${BASE + 8}, ${"f".repeat(64)}, ${"published"})`
     );
   }, 60_000);
 
   afterAll(async () => {
-    try {
-      await database.delete(episodePurchases).where(eq(episodePurchases.episodeId, BASE + 7));
-      await database.delete(workspacePublishItems).where(eq(workspacePublishItems.runId, publishRunId));
-      await database.delete(workspacePublishRuns).where(eq(workspacePublishRuns.id, publishRunId));
-    } finally {
-      await database.execute(sql.raw(`DROP TABLE IF EXISTS \`${scratch}\``));
-    }
+    for (const table of scratchTables) await database.execute(sql.raw(`DROP TABLE IF EXISTS \`${scratchOf(table)}\``));
   }, 30_000);
 
-  it("starts as a pre-migration table: neither column exists", async () => {
+  it("names no table this describe does not own: every table in the migration's text is one of its scratch copies", () => {
+    const statements = migrationStatements().slice(0, 12);
+    // From the migration's own text, so a table added to it later is caught here and not by a gate:
+    // the table it updates, every one it looks into, and nothing else.
+    const read = Array.from(new Set(statements.flatMap(tablesReadBy))).sort();
+    expect(read).toEqual([...ownedTables].sort());
+    // A table read without backticks would not be exchanged; only the schema's own are.
+    for (const statement of statements) {
+      for (const match of Array.from(withoutComments(statement).matchAll(/\b(?:UPDATE|FROM)\s+([A-Za-z_][A-Za-z0-9_.]*)/g))) {
+        expect(match[1]).toMatch(/^information_schema\./);
+      }
+    }
+    // And after the exchange no real table's name is left in what runs.
+    for (const statement of migrationFor()) {
+      for (const table of ownedTables) {
+        expect(statement, `${table} after the exchange`).not.toContain(`\`${table}\``);
+        expect(statement, `'${table}' after the exchange`).not.toContain(`'${table}'`);
+      }
+    }
+  });
+
+  it("starts as a pre-migration table - neither column exists - and the only traces it can find are the two seeded here", async () => {
     expect(await columnsOf("firstPublishedAt")).toEqual([]);
     expect(await columnsOf("draftProvenance")).toEqual([]);
     expect(await rows()).toHaveLength(legacy.length);
+    // What the migration will find is what this describe seeded, and nothing another suite left.
+    const seededTraces: Record<string, number> = { episodePurchases: 1, workspacePublishItems: 1 };
+    for (const table of evidenceTables) expect(await tracesIn(table), table).toBe(seededTraces[table] ?? 0);
   }, 30_000);
 
   it("adds both columns - provenance as a NOT NULL enum whose default is the unproven value", async () => {
