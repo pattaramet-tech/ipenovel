@@ -5,6 +5,7 @@ import { catalogNovelRevision, episodeEditorRevision, validateWriterEpisode } fr
 import {
   assertEpisodeMutableAsDraft,
   EpisodeDraftMutationGuardError,
+  episodeNumberIsLegacyRange,
   type EpisodeDraftMutationBlock,
 } from "../services/episodeDraftMutationGuard";
 import { isDuplicateKeyError } from "../helpers/databaseErrorClassifier";
@@ -52,7 +53,12 @@ import {
 //   draft guard     an episode that is published, or ever was, is refused;
 //                   R1 adds the mutation guard on top of it - an episode that
 //                   was sold, ordered, granted, packaged, mapped, filed or
-//                   staged is refused too, on locking reads
+//                   staged is refused too, on locking reads; R2 adds that the
+//                   episode must be TRACKED since birth (a row that predates
+//                   the never-published marker is refused: for it a NULL
+//                   marker proves nothing), that a publish run naming it
+//                   refuses it, and that the number written to an episode is
+//                   judged by the rule a stored row is judged by
 //   revision        the row must still hash to the revision the caller read
 //   mutation        the write itself, plus its ledger row, commit together
 //
@@ -75,7 +81,7 @@ export type CatalogDraftWriteCode =
   | "INVALID"
   /** The row changed since the caller read it. Read it again. */
   | "REVISION_CONFLICT"
-  /** The episode is published, or was published at some point. */
+  /** The episode is published, was published at some point, or predates the never-published marker so that cannot be proven. */
   | "EPISODE_NOT_DRAFT"
   /** The novel is published. */
   | "NOVEL_NOT_DRAFT"
@@ -87,11 +93,11 @@ export type CatalogDraftWriteCode =
   | "EPISODE_PURCHASED"
   /** An administrator granted the episode to a reader. */
   | "EPISODE_ENTITLED"
-  /** The episode is a package, or is mapped into one. */
+  /** The episode is a package, is mapped into one, or is numbered as a legacy range. */
   | "EPISODE_PACKAGE"
   /** The episode carries a legacy file. */
   | "EPISODE_LEGACY_FILE"
-  /** The episode is staged in Writer Studio. */
+  /** The episode is staged in Writer Studio, or one of its publish runs names it. */
   | "EPISODE_IN_EDITORIAL_FLOW";
 
 /**
@@ -144,6 +150,8 @@ export class CatalogDraftWriteError extends Error {
 const NO_CHANGES = "Name at least one field to change.";
 const EPISODE_FIELDS_INVALID =
   "The episode fields were rejected by the catalog rules: the episode number and the title must not be empty, and an episode that is not free needs a price above 0.";
+const EPISODE_NUMBER_IS_RANGE =
+  "The episode number must be a single number, not a range: a range such as \"436 - 508\" is how a legacy package is numbered, and these tools write single chapters only.";
 const FREE_WITH_PRICE = "A free episode carries no price: drop price, or set isFree to false.";
 const BATCH_TOO_LARGE = `The batch's text is longer than ${PLUGIN_CATALOG_DRAFT_BATCH_MAX_TOTAL_CHARS} code units. Send fewer or shorter episodes.`;
 const NO_AUTHOR_NAME =
@@ -249,10 +257,11 @@ function episodeResult(row: Episode, replayed: boolean): PluginCatalogDraftEpiso
 }
 
 /**
- * The durable draft guard of R1: the row itself (never published, no legacy
- * file, not a package) and, on locking reads, everything a reader or Writer
- * Studio may have ever done with the episode. Throws the draft tools' own
- * refusal code.
+ * The durable draft guard of R1 and R2: the row itself (tracked since birth,
+ * never published, no legacy file, not a package by column or by number) and,
+ * on locking reads, everything a reader or Writer Studio may have ever done
+ * with the episode, the publish runs that name it included. Throws the draft
+ * tools' own refusal code.
  */
 async function assertEpisodeIsAPlainDraft(tx: any, row: Episode): Promise<void> {
   try {
@@ -262,7 +271,7 @@ async function assertEpisodeIsAPlainDraft(tx: any, row: Episode): Promise<void> 
   }
 }
 
-/** What a new draft episode is stored as. A plugin draft is always an unpublished chapter. */
+/** What a new draft episode is stored as. A plugin draft is always an unpublished chapter, tracked since birth. */
 type EpisodeDraftValues = {
   episodeNumber: string;
   title: string;
@@ -274,7 +283,9 @@ type EpisodeDraftValues = {
   sortOrder?: number;
 };
 
-const PLUGIN_DRAFT_EPISODE_FIXED = { saleMode: "chapter" as const, isPublished: false };
+// draftProvenance (IPE-PLUGIN-002C-R2): the plugin creates the row unpublished and the
+// website's publish paths stamp the marker, so the row is tracked from its first moment.
+const PLUGIN_DRAFT_EPISODE_FIXED = { saleMode: "chapter" as const, isPublished: false, draftProvenance: "tracked" as const };
 
 /** The free / price pair of a draft: free means no price, and not free means a price above 0. */
 function saleTerms(isFree: boolean, price: string | undefined, current: string): { isFree: boolean; price: string } {
@@ -289,8 +300,18 @@ function saleTerms(isFree: boolean, price: string | undefined, current: string):
   return { isFree, price: effective };
 }
 
+/**
+ * IPE-PLUGIN-002C-R2: the number a write is about to store is judged by the
+ * rule the guard judges a stored row by. A range is how a legacy package is
+ * numbered, and the reader would sell this chapter as one.
+ */
+function assertPlainChapterNumber(episodeNumber: string): void {
+  if (episodeNumberIsLegacyRange(episodeNumber)) throw new CatalogDraftWriteError("INVALID", EPISODE_NUMBER_IS_RANGE);
+}
+
 function validateDraftTerms(values: { episodeNumber: string; title: string; price: string; isFree: boolean }) {
   if (validateWriterEpisode(values, false)) throw new CatalogDraftWriteError("INVALID", EPISODE_FIELDS_INVALID);
+  assertPlainChapterNumber(values.episodeNumber);
 }
 
 function draftEpisodeValues(fields: CatalogEpisodeDraftFields): EpisodeDraftValues {
@@ -473,6 +494,8 @@ export async function updateDraftEpisode(
   const identity = identityOf("catalog.episode.update_draft", principal, args);
   const { episodeId, expectedRevision, idempotencyKey: _idempotencyKey, ...patch } = args;
   if (Object.keys(patch).length === 0) throw new CatalogDraftWriteError("INVALID", NO_CHANGES);
+  // It is a rule about the argument, not about the row, so it is decided before anything is locked or read.
+  if (patch.episodeNumber !== undefined) assertPlainChapterNumber(patch.episodeNumber);
   // The episode write is addressed by the episode, so the shared helper reads
   // the episode before it decides on the actor. An account without catalog
   // access is refused HERE, whatever id it sent - otherwise NOT_FOUND (no such

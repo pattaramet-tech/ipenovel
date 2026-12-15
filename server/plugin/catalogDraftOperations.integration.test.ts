@@ -116,6 +116,8 @@ async function insertDraftEpisode(novelId: number, episodeNumber: string): Promi
       isPublished: false,
       firstPublishedAt: null,
       publishedAt: null,
+      // Born the way the application births a draft since R2 (tracked), so its NULL marker is a proof.
+      draftProvenance: "tracked",
       price: "0.00",
       isFree: true,
       content: null,

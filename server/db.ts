@@ -1465,6 +1465,8 @@ export async function createEpisode(data: {
   isPublished?: boolean;
   publishedAt?: Date;
   firstPublishedAt?: Date | null;
+  /** IPE-PLUGIN-002C-R2: a row this helper creates is tracked since birth unless the caller says otherwise. */
+  draftProvenance?: "tracked" | "untracked";
   sortOrder?: number;
 }, tx?: any) {
   const db = tx ?? (await getDb());
@@ -1480,6 +1482,10 @@ export async function createEpisode(data: {
   const firstPublishedAt = data.firstPublishedAt !== undefined
     ? data.firstPublishedAt
     : data.isPublished !== false ? new Date() : null;
+  // IPE-PLUGIN-002C-R2: this helper stamps the marker on every publish, so a
+  // row it creates has been tracked since it was born - which is what lets
+  // the plugin's draft tools trust a NULL marker on it later.
+  const draftProvenance = data.draftProvenance ?? "tracked";
 
   const result = await db.insert(episodes).values({
     novelId: data.novelId,
@@ -1495,6 +1501,7 @@ export async function createEpisode(data: {
     isPublished: data.isPublished !== false,
     publishedAt: data.publishedAt || null,
     firstPublishedAt,
+    draftProvenance,
     sortOrder: data.sortOrder || null,
     wordCount: wordCount,
   });
@@ -1531,6 +1538,10 @@ export async function updateEpisode(episodeId: number, data: any, tx?: any) {
   if (data.firstPublishedAt === undefined && (data.isPublished === true || data.publishedAt instanceof Date)) {
     data.firstPublishedAt = sql`coalesce(${episodes.firstPublishedAt}, NOW())`;
   }
+  // IPE-PLUGIN-002C-R2: draft provenance is decided at birth and by nothing
+  // else. No update carries it, so no route that hands its input to this
+  // helper can vouch for a row.
+  delete data.draftProvenance;
 
   await db.update(episodes).set(data).where(eq(episodes.id, episodeId));
 }

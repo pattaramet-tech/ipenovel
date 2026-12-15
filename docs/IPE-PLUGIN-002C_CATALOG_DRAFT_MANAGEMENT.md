@@ -13,6 +13,15 @@ technical lead.**
 > the legacy publication history; a refused write is audited; the ledger has
 > its check in the hard-delete registry. The paragraphs this touches carry an
 > **R1** note.
+>
+> **R2 closes three gaps of R1.**
+> [IPE-PLUGIN-002C-R2_FINAL_DRAFT_SAFETY.md](IPE-PLUGIN-002C-R2_FINAL_DRAFT_SAFETY.md)
+> is current wherever documents differ: the guard also refuses an episode a
+> Writer Studio publish run names (it has no editorial stage in a legacy
+> run); a row is a proven draft only when tracked since birth
+> (`episodes.draftProvenance`), so every episode that exists when this ships
+> is read-only for `catalog.episode.update_draft`; and the number written to
+> an episode is never a legacy package range. The tool contract is unchanged.
 Base: `main` @ `a4b9015ec5e15ebdb3e66fa6f55eb58b414a8beb`.
 Branch: `feat/ipe-plugin-catalog-draft`, worktree
 `C:\ai-workspace\ipenovel-plugin-catalog-draft`.

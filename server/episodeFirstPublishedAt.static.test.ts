@@ -141,7 +141,7 @@ describe("the migration that adds the marker and the ledger (IPE-PLUGIN-002C)", 
     expect(journal.entries[last]!.when).toBe(journal.entries[last - 1]!.when + 1000);
   });
 
-  it("is the only migration that names the ledger table or adds the column", () => {
+  it("is the only migration that names the ledger table or adds either column", () => {
     const naming = (pattern: RegExp) =>
       fs
         .readdirSync(path.join(repoRoot, "drizzle"))
@@ -149,13 +149,20 @@ describe("the migration that adds the marker and the ledger (IPE-PLUGIN-002C)", 
         .filter(name => pattern.test(read(`drizzle/${name}`)));
     expect(naming(/pluginCatalogWriteRequests/)).toEqual(["0084_plugin_catalog_draft.sql"]);
     expect(naming(/ADD `firstPublishedAt`/)).toEqual(["0084_plugin_catalog_draft.sql"]);
+    expect(naming(/ADD `draftProvenance`/)).toEqual(["0084_plugin_catalog_draft.sql"]);
   });
 
-  it("adds the column behind the information_schema guard, so a partial application can be re-run", () => {
+  it("adds both columns behind the information_schema guard, so a partial application can be re-run", () => {
     expect(statements).toContain("table_name = 'episodes' AND column_name = 'firstPublishedAt'");
     expect(statements).toContain("'ALTER TABLE `episodes` ADD `firstPublishedAt` timestamp NULL'");
     expect(statements).toContain("'DO 0'");
     expect(statements).toContain("PREPARE ipenovel_0084_col_stmt FROM @ipenovel_0084_col_sql;");
+    // IPE-PLUGIN-002C-R2: the column that makes a NULL marker a proof, fail-closed by its own default.
+    expect(statements).toContain("table_name = 'episodes' AND column_name = 'draftProvenance'");
+    expect(statements).toContain(
+      "'ALTER TABLE `episodes` ADD `draftProvenance` enum(''tracked'',''untracked'') NOT NULL DEFAULT ''untracked'''"
+    );
+    expect(statements).toContain("PREPARE ipenovel_0084_prov_stmt FROM @ipenovel_0084_prov_sql;");
     // Portable: no CHECK constraint, no explicit collation, no engine clause.
     expect(statements).not.toMatch(/\bCHECK\s*\(|\bCOLLATE\b|ENGINE\s*=/i);
   });
@@ -170,6 +177,9 @@ describe("the migration that adds the marker and the ledger (IPE-PLUGIN-002C)", 
     expect(statements).toMatch(
       /SET `firstPublishedAt` = COALESCE\(`publishedAt`, `updatedAt`\), `updatedAt` = `updatedAt`\r?\nWHERE `firstPublishedAt` IS NULL AND \(`isPublished` = 1 OR `publishedAt` IS NOT NULL\);/
     );
+    // IPE-PLUGIN-002C-R2: no statement rewrites a row to make it untracked. Every row that exists when the
+    // migration runs is untracked by the column's own default, and a publication date is never invented for it.
+    for (const statement of statements.match(/^UPDATE\b[^;]*;/gm) ?? []) expect(statement).not.toContain("draftProvenance");
   });
 
   it("the second pass fails closed over the legacy publication history the mutation guard reads", () => {
@@ -192,5 +202,64 @@ describe("the migration that adds the marker and the ledger (IPE-PLUGIN-002C)", 
     expect(statements).toContain("CREATE TABLE IF NOT EXISTS `pluginCatalogWriteRequests`");
     expect(statements).toContain("UNIQUE(`actorUserId`,`clientId`,`capability`,`idempotencyKey`)");
     expect(statements).toContain("REFERENCES `users`(`id`) ON DELETE CASCADE");
+  });
+});
+
+/**
+ * IPE-PLUGIN-002C-R2 - episodes.draftProvenance is the proof a NULL marker
+ * needs (server/services/episodeDraftMutationGuard.ts). What a file check
+ * adds is who may write it: it is decided at birth, by a writer that stamps
+ * the marker, and by nothing else - so no update, and no argument a caller
+ * sends, can turn an unproven row into a proven one.
+ */
+describe("episodes.draftProvenance is decided at birth, by the writers that stamp the marker (IPE-PLUGIN-002C-R2)", () => {
+  const sources = productionServerFiles().map(file => ({ file, source: fs.readFileSync(file, "utf8") }));
+  const source = (rel: string) => sources.find(entry => relative(entry.file) === rel)!.source;
+  /** The body of one exported function of db.ts, up to the next one. */
+  const dbFunction = (name: string, next: string) => {
+    const db = source("db.ts");
+    const start = db.indexOf(`export async function ${name}(`);
+    const end = db.indexOf(`export async function ${next}(`);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    return db.slice(start, end);
+  };
+
+  it("the production files that name the column are exactly the reviewed three: the two birth writers and the guard that reads it", () => {
+    const naming = sources.filter(entry => entry.source.includes("draftProvenance")).map(entry => relative(entry.file)).sort();
+    expect(naming).toEqual(["db.ts", "plugin/catalogDraftWrite.ts", "services/episodeDraftMutationGuard.ts"]);
+  });
+
+  it("db.createEpisode vouches for the row it creates - the helper stamps the marker on every publish", () => {
+    const create = dbFunction("createEpisode", "updateEpisode");
+    expect(create).toContain('data.draftProvenance ?? "tracked"');
+    expect(create).toMatch(/\n\s*draftProvenance,\r?\n/);
+  });
+
+  it("db.updateEpisode carries no provenance: no route that hands it an input can vouch for a row", () => {
+    const update = dbFunction("updateEpisode", "deleteEpisode");
+    expect(update).toContain("delete data.draftProvenance");
+    expect(update).not.toMatch(/draftProvenance\s*:/);
+  });
+
+  it("the plugin's creates say so explicitly, and nowhere else in the plugin is the column written", () => {
+    const write = source("plugin/catalogDraftWrite.ts");
+    expect((write.match(/draftProvenance\s*:[^,}\n]+/g) ?? []).map(match => match.trim())).toEqual(['draftProvenance: "tracked" as const']);
+  });
+
+  it("the three direct writers of other services do not vouch for their rows", () => {
+    // A staged draft, a split chapter and a repaired pack are born untracked, and each is refused by its own
+    // evidence anyway (a stage row, a mapping, the marker). A later change to one of them is reviewed here.
+    for (const rel of DIRECT_EPISODE_WRITERS) {
+      if (rel === "db.ts") continue;
+      expect(source(rel), rel).not.toContain("draftProvenance");
+    }
+  });
+
+  it("the guard refuses everything but the one value that vouches, in the row rules - before any table is read", () => {
+    const guard = source("services/episodeDraftMutationGuard.ts");
+    const rowRules = guard.slice(guard.indexOf("export function episodeRowDraftBlocks("), guard.indexOf("async function exists("));
+    expect(rowRules.length).toBeGreaterThan(0);
+    expect(rowRules).toContain('episode.draftProvenance !== "tracked"');
   });
 });

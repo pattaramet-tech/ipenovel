@@ -16,6 +16,8 @@ import {
   readingProgress,
   users,
   workspaceEditorialEpisodeStages,
+  workspacePublishItems,
+  workspacePublishRuns,
 } from "../../drizzle/schema";
 import * as db from "../db";
 import { getTestDb } from "../test-helpers/testDb";
@@ -35,6 +37,22 @@ import { CatalogDraftWriteError, updateDraftEpisode } from "./catalogDraftWrite"
 //   3. the plugin draft write refuses an episode that was published and then
 //      set back to draft - the case the marker exists for.
 //
+// IPE-PLUGIN-002C-R2 adds:
+//
+//   4. draft provenance - the migration adds episodes.draftProvenance with
+//      the default 'untracked' and rewrites NO row: every episode that exists
+//      when it runs is untracked, so its NULL marker is no proof, and no
+//      publication date is invented for it. Proven on the migration's own
+//      statements, run on a scratch copy of the episodes table that is taken
+//      back to its pre-migration shape and filled with legacy rows - every
+//      column as it was, the ALTER re-runnable, the default fail-closed;
+//   5. the backfill's legacy pass also fails closed on a publish-run item
+//      (a legacy run has no editorial stage);
+//   6. the helpers vouch for the rows they create, and no update can vouch
+//      for a row afterwards;
+//   7. the plugin draft write refuses an untracked legacy draft that has
+//      nothing but its silence to show.
+//
 // Only synthetic rows are used, and everything this file created is removed.
 
 const MIGRATION = path.resolve(import.meta.dirname, "..", "..", "drizzle", "0084_plugin_catalog_draft.sql");
@@ -50,6 +68,11 @@ function migrationStatements(): string[] {
 /** mysql2 returns [rows, fields]; some drivers return the rows alone. */
 function rowsOf(result: unknown): Array<Record<string, unknown>> {
   return (Array.isArray(result) ? result[0] : result) as Array<Record<string, unknown>>;
+}
+
+function insertId(result: unknown): number {
+  const header = Array.isArray(result) ? (result[0] as { insertId?: number }) : (result as { insertId?: number });
+  return Number(header?.insertId);
 }
 
 const tag = uniqueTestTag("c002cm");
@@ -90,6 +113,7 @@ async function markerOf(episodeId: number) {
       isPublished: episodes.isPublished,
       publishedAt: episodes.publishedAt,
       firstPublishedAt: episodes.firstPublishedAt,
+      draftProvenance: episodes.draftProvenance,
       updatedAt: episodes.updatedAt,
     })
     .from(episodes)
@@ -160,18 +184,24 @@ function withoutMarker(row: EpisodeRow): Record<string, unknown> {
 }
 
 describe("migration 0084 on a database that already has it", () => {
-  it("is a journal-tagged file whose statements are the guarded column, two backfill passes and the ledger table", () => {
+  it("is a journal-tagged file whose statements are two guarded columns, two backfill passes and the ledger table", () => {
     const statements = migrationStatements();
-    expect(statements).toHaveLength(8);
+    expect(statements).toHaveLength(13);
     expect(statements[0]).toContain("information_schema.columns");
-    expect(statements[0]).toContain("column_name = 'firstPublishedAt'");
+    expect(statements[0]).toContain("table_name = 'episodes' AND column_name = 'firstPublishedAt'");
     expect(statements[1]).toContain("'ALTER TABLE `episodes` ADD `firstPublishedAt` timestamp NULL'");
     expect(statements[1]).toContain("'DO 0'");
     expect(statements[2]).toMatch(/^PREPARE ipenovel_0084_col_stmt/);
     expect(statements[4]).toMatch(/^DEALLOCATE PREPARE ipenovel_0084_col_stmt/);
-    expect(statements[5]).toMatch(/^UPDATE `episodes`\r?\nSET `firstPublishedAt`/);
-    expect(statements[6]).toMatch(/^UPDATE `episodes` AS `e`/);
-    expect(statements[7]).toMatch(/^CREATE TABLE IF NOT EXISTS `pluginCatalogWriteRequests`/);
+    // IPE-PLUGIN-002C-R2: the proof a NULL marker needs, behind the same guard, fail-closed by its own default.
+    expect(statements[5]).toContain("table_name = 'episodes' AND column_name = 'draftProvenance'");
+    expect(statements[6]).toContain("'ALTER TABLE `episodes` ADD `draftProvenance` enum(''tracked'',''untracked'') NOT NULL DEFAULT ''untracked'''");
+    expect(statements[6]).toContain("'DO 0'");
+    expect(statements[7]).toMatch(/^PREPARE ipenovel_0084_prov_stmt/);
+    expect(statements[9]).toMatch(/^DEALLOCATE PREPARE ipenovel_0084_prov_stmt/);
+    expect(statements[10]).toMatch(/^UPDATE `episodes`\r?\nSET `firstPublishedAt`/);
+    expect(statements[11]).toMatch(/^UPDATE `episodes` AS `e`/);
+    expect(statements[12]).toMatch(/^CREATE TABLE IF NOT EXISTS `pluginCatalogWriteRequests`/);
     // What MySQL and MariaDB do not share is absent, so the file is one for every engine.
     const whole = statements.join("\n");
     expect(whole).not.toMatch(/\bCHECK\s*\(/i);
@@ -180,7 +210,7 @@ describe("migration 0084 on a database that already has it", () => {
     expect(whole).not.toMatch(/sql_mode/i);
   });
 
-  it("applies again without error and keeps the column, the table and the rows already in them", async () => {
+  it("applies again without error and keeps the columns, the table and the rows already in them", async () => {
     const database = await db.getDb();
     if (!database) throw new Error("Database not available");
     const ledger = await database.insert(pluginCatalogWriteRequests).values({
@@ -211,6 +241,16 @@ describe("migration 0084 on a database that already has it", () => {
     );
     // Once - not twice.
     expect(Number(columns[0].n)).toBe(1);
+    const provenance = rowsOf(
+      await database.execute(
+        sql.raw(
+          "SELECT COUNT(*) AS n FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'episodes' AND column_name = 'draftProvenance'"
+        )
+      )
+    );
+    expect(Number(provenance[0].n)).toBe(1);
+    // The re-run moved nothing: no row's provenance was rewritten and no timestamp moved.
+    // The re-run moved nothing: no row's provenance was rewritten and no timestamp moved.
     const kept = await getTestDb()
       .select({ id: pluginCatalogWriteRequests.id })
       .from(pluginCatalogWriteRequests)
@@ -247,13 +287,14 @@ describe("migration 0084 on a database that already has it", () => {
     // A date nothing else in the database has: if a row's updatedAt moved, it is no longer this.
     const old = new Date(Date.UTC(2024, 2, 4, 5, 6, 7));
     const date = (minute: number) => new Date(Date.UTC(2026, 0, 5, 10, minute, 0));
-    // Rows the backfill must mark through a row in another table.
-    const byHistory = ["walletBought", "orderBought", "ordered", "inCart", "credited", "gifted", "mappedChapter", "mappedPackage", "readBySomeone", "staged"];
+    // Rows the backfill must mark through a row in another table. R2 adds the last one: a publish-run item.
+    const byHistory = ["walletBought", "orderBought", "ordered", "inCart", "credited", "gifted", "mappedChapter", "mappedPackage", "readBySomeone", "staged", "publishItem"];
     // Rows it must mark through the episode row itself, published or not by the flag.
     const byRow = ["packageColumn", "legacyRange", "legacyFile"];
     const ids: Record<string, number> = {};
     const episodeIds: number[] = [];
     let buyerId = 0;
+    let publishRunId = 0;
     let before: Record<string, EpisodeRow> = {};
 
     async function episode(key: string, values: Parameters<typeof insertRawEpisode>[0]) {
@@ -286,6 +327,7 @@ describe("migration 0084 on a database that already has it", () => {
       await episode("legacyFile", { episodeNumber: `b-file-${tag}`, isPublished: false, publishedAt: null, fileUrl: `legacy/${tag}.pdf` });
       await episode("readBySomeone", { episodeNumber: `b-read-${tag}`, isPublished: false, publishedAt: null });
       await episode("staged", { episodeNumber: `b-staged-${tag}`, isPublished: false, publishedAt: null });
+      await episode("publishItem", { episodeNumber: `b-run-${tag}`, isPublished: false, publishedAt: null });
       // A hyphen that is not a range must not be taken for one.
       await episode("hyphenNotRange", { episodeNumber: `SP-${tag}`, isPublished: false, publishedAt: null });
 
@@ -347,6 +389,30 @@ describe("migration 0084 on a database that already has it", () => {
           await tx.execute(sql.raw("SET FOREIGN_KEY_CHECKS = 1"));
         }
       });
+      // IPE-PLUGIN-002C-R2: a publish run that names the episode and has no stage - the shape of a legacy run.
+      // The run's own parents (a destination, a snapshot) are left out; the item itself is a valid row.
+      publishRunId = insertId(
+        await database.transaction(async (tx: any) => {
+          await tx.execute(sql.raw("SET FOREIGN_KEY_CHECKS = 0"));
+          try {
+            return await tx.insert(workspacePublishRuns).values({
+              destinationId: 2_000_000_001,
+              snapshotId: 2_000_000_001,
+              status: "ready",
+              idempotencyKey: `legacy-run-${tag}`,
+            });
+          } finally {
+            await tx.execute(sql.raw("SET FOREIGN_KEY_CHECKS = 1"));
+          }
+        })
+      );
+      await database.insert(workspacePublishItems).values({
+        runId: publishRunId,
+        itemKey: `legacy-chapter-${tag}`,
+        episodeId: ids.publishItem,
+        sourceSha256: "f".repeat(64),
+        status: "published",
+      });
 
       for (const id of episodeIds) before[id] = await rowOf(id);
       await runBackfill();
@@ -354,6 +420,8 @@ describe("migration 0084 on a database that already has it", () => {
 
     afterAll(async () => {
       const database = getTestDb();
+      await database.delete(workspacePublishItems).where(eq(workspacePublishItems.episodeId, ids.publishItem));
+      if (publishRunId) await database.delete(workspacePublishRuns).where(eq(workspacePublishRuns.id, publishRunId));
       await database.delete(cartItems).where(inArray(cartItems.episodeId, episodeIds));
       await database.delete(readingProgress).where(inArray(readingProgress.episodeId, episodeIds));
       await database.delete(packageChapterMappings).where(inArray(packageChapterMappings.chapterEpisodeId, episodeIds));
@@ -393,9 +461,30 @@ describe("migration 0084 on a database that already has it", () => {
       }
     }, 30_000);
 
-    it("leaves alone only what the database proves was never reachable: a plain draft, and a hyphen that is no range", async () => {
+    it("keeps a NULL marker on what carries no trace - a plain draft, and a hyphen that is no range", async () => {
       expect((await rowOf(ids.plainDraft)).firstPublishedAt).toBeNull();
       expect((await rowOf(ids.hyphenNotRange)).firstPublishedAt).toBeNull();
+    }, 30_000);
+
+    it("R2: leaves EVERY pre-existing row untracked - a NULL marker is no proof, and no publication date was invented for one", async () => {
+      // Marked or not, published or not: no row that already existed can be vouched for.
+      for (const id of episodeIds) expect((await rowOf(id)).draftProvenance, `episode ${id}`).toBe("untracked");
+      // The two rows whose marker stayed NULL look exactly like plain drafts. That look is not a proof.
+      for (const key of ["plainDraft", "hyphenNotRange"]) {
+        expect(await markerOf(ids[key])).toMatchObject({ firstPublishedAt: null, draftProvenance: "untracked" });
+      }
+    }, 30_000);
+
+    it("R2: the plugin refuses the plain legacy draft although its marker is NULL, and the refusal records nothing", async () => {
+      const ledgerBefore = await ledgerCount(author.id);
+      await expect(
+        updateDraftEpisode(
+          { userId: author.id, clientId: `plg_${tag}` },
+          { episodeId: ids.plainDraft, expectedRevision: "0".repeat(64), title: "เปลี่ยนชื่อร่างเก่าผ่านปลั๊กอิน", idempotencyKey: `marker-legacy-plain-${tag}` }
+        )
+      ).rejects.toMatchObject({ name: "CatalogDraftWriteError", code: "EPISODE_NOT_DRAFT" });
+      expect((await rowOf(ids.plainDraft)).title).toBe(`ตอน b-plain-${tag} ${tag}`);
+      expect(await ledgerCount(author.id)).toBe(ledgerBefore);
     }, 30_000);
 
     it("is idempotent: both passes again change nothing, the new column included", async () => {
@@ -403,8 +492,190 @@ describe("migration 0084 on a database that already has it", () => {
       for (const id of episodeIds) snapshot[id] = await rowOf(id);
       await runBackfill();
       for (const id of episodeIds) expect(await rowOf(id), `episode ${id}`).toEqual(snapshot[id]);
-    }, 30_000);
+    });
   });
+});
+
+// ---------------------------------------------------------------------------
+// 1b. IPE-PLUGIN-002C-R2 - the whole of the migration on a table of legacy rows
+// ---------------------------------------------------------------------------
+
+/**
+ * A scratch copy of the episodes table, taken back to the shape it had before
+ * 0084 and filled with legacy rows, receives the migration's own statements
+ * with only the table's name exchanged (the ledger table's statement is left
+ * out: it is not about episodes). What the real migrator does to a table of
+ * legacy rows is what runs here, on this engine.
+ */
+describe("R2: the migration on a table of legacy rows (a scratch copy of the episodes table)", () => {
+  const database = getTestDb();
+  const scratch = `episodes_r2_${tag.replace(/[^A-Za-z0-9]/g, "")}`;
+  const BASE = 1_900_000_000;
+  // A date nothing else in the database has: if a row's updatedAt moved, it is no longer this.
+  const old = new Date(Date.UTC(2023, 4, 5, 6, 7, 8));
+  const date = (minute: number) => new Date(Date.UTC(2026, 0, 5, 10, minute, 0));
+  const legacy: Array<{ id: number; episodeNumber: string; isPublished: 0 | 1; publishedAt: Date | null }> = [
+    { id: BASE + 1, episodeNumber: "1", isPublished: 1, publishedAt: date(10) },
+    { id: BASE + 2, episodeNumber: "2", isPublished: 0, publishedAt: date(20) },
+    { id: BASE + 3, episodeNumber: "3", isPublished: 1, publishedAt: null },
+    // The plain legacy draft: no flag, no date, no trace anywhere.
+    { id: BASE + 4, episodeNumber: "4", isPublished: 0, publishedAt: null },
+    { id: BASE + 5, episodeNumber: "436 - 508", isPublished: 0, publishedAt: null },
+    { id: BASE + 6, episodeNumber: "SP-6", isPublished: 0, publishedAt: null },
+    // Marked through a row of another table: a wallet purchase, and a publish-run item that has no stage.
+    { id: BASE + 7, episodeNumber: "7", isPublished: 0, publishedAt: null },
+    { id: BASE + 8, episodeNumber: "8", isPublished: 0, publishedAt: null },
+  ];
+  let publishRunId = 0;
+  /** The rows as they were seeded, before the migration: every column the table had then. */
+  let seeded: Array<Record<string, unknown>> = [];
+
+  /** Every row of the scratch table, by id. */
+  const rows = async () => rowsOf(await database.execute(sql.raw(`SELECT * FROM \`${scratch}\` ORDER BY \`id\``)));
+  /** The migration's statements, for the scratch table. */
+  const migrationFor = () =>
+    migrationStatements()
+      .slice(0, 12)
+      .map(statement => statement.split("`episodes`").join(`\`${scratch}\``).split("'episodes'").join(`'${scratch}'`));
+  const runMigration = async () => {
+    // One connection for the whole file, as the real migrator does (the guard's user variable).
+    await database.transaction(async (tx: any) => {
+      for (const statement of migrationFor()) await tx.execute(sql.raw(statement));
+    });
+  };
+  const columnsOf = async (column: string) =>
+    rowsOf(
+      await database.execute(
+        sql.raw(
+          "SELECT COLUMN_TYPE AS declaration, IS_NULLABLE AS nullable, COLUMN_DEFAULT AS dflt FROM information_schema.COLUMNS " +
+            `WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '${scratch}' AND COLUMN_NAME = '${column}'`
+        )
+      )
+    );
+  const markerOfRow = (row: Record<string, unknown>) => {
+    const value = row.firstPublishedAt;
+    return value === null || value === undefined ? null : new Date(value as string).toISOString();
+  };
+
+  beforeAll(async () => {
+    await database.execute(sql.raw(`DROP TABLE IF EXISTS \`${scratch}\``));
+    await database.execute(sql.raw(`CREATE TABLE \`${scratch}\` LIKE \`episodes\``));
+    // Back to the shape before 0084.
+    await database.execute(sql.raw(`ALTER TABLE \`${scratch}\` DROP COLUMN \`draftProvenance\`, DROP COLUMN \`firstPublishedAt\``));
+    for (const row of legacy) {
+      await database.execute(
+        sql`INSERT INTO ${sql.raw(`\`${scratch}\``)} (\`id\`, \`novelId\`, \`episodeNumber\`, \`title\`, \`price\`, \`isFree\`, \`saleMode\`, \`contentFormat\`, \`isPublished\`, \`publishedAt\`, \`createdAt\`, \`updatedAt\`)
+          VALUES (${row.id}, ${novelId}, ${row.episodeNumber}, ${`legacy ${row.id}`}, ${"0.00"}, ${1}, ${"chapter"}, ${"plain_text"}, ${row.isPublished}, ${row.publishedAt}, ${old}, ${old})`
+      );
+    }
+    seeded = await rows();
+    await database.insert(episodePurchases).values({ userId: author.id, novelId, episodeId: BASE + 7, pricePaid: "5.00" });
+    // The run and its item name an episode that does not exist in the real table (it is the scratch table's):
+    // the check is off on this one connection and back on before it is released.
+    publishRunId = insertId(
+      await database.transaction(async (tx: any) => {
+        await tx.execute(sql.raw("SET FOREIGN_KEY_CHECKS = 0"));
+        try {
+          const run = await tx.insert(workspacePublishRuns).values({
+            destinationId: 2_000_000_001,
+            snapshotId: 2_000_000_001,
+            status: "ready",
+            idempotencyKey: `scratch-run-${tag}`,
+          });
+          await tx.insert(workspacePublishItems).values({
+            runId: insertId(run),
+            itemKey: `scratch-item-${tag}`,
+            episodeId: BASE + 8,
+            sourceSha256: "f".repeat(64),
+            status: "published",
+          });
+          return run;
+        } finally {
+          await tx.execute(sql.raw("SET FOREIGN_KEY_CHECKS = 1"));
+        }
+      })
+    );
+  }, 60_000);
+
+  afterAll(async () => {
+    try {
+      await database.delete(episodePurchases).where(eq(episodePurchases.episodeId, BASE + 7));
+      await database.delete(workspacePublishItems).where(eq(workspacePublishItems.runId, publishRunId));
+      await database.delete(workspacePublishRuns).where(eq(workspacePublishRuns.id, publishRunId));
+    } finally {
+      await database.execute(sql.raw(`DROP TABLE IF EXISTS \`${scratch}\``));
+    }
+  }, 30_000);
+
+  it("starts as a pre-migration table: neither column exists", async () => {
+    expect(await columnsOf("firstPublishedAt")).toEqual([]);
+    expect(await columnsOf("draftProvenance")).toEqual([]);
+    expect(await rows()).toHaveLength(legacy.length);
+  }, 30_000);
+
+  it("adds both columns - provenance as a NOT NULL enum whose default is the unproven value", async () => {
+    await runMigration();
+    expect(await columnsOf("firstPublishedAt")).toHaveLength(1);
+    const provenance = await columnsOf("draftProvenance");
+    expect(provenance).toHaveLength(1);
+    expect(String(provenance[0]!.declaration)).toBe("enum('tracked','untracked')");
+    expect(String(provenance[0]!.nullable)).toBe("NO");
+    // (MariaDB reports the default with its quotes, MySQL without.)
+    expect(String(provenance[0]!.dflt).replace(/'/g, "")).toBe("untracked");
+  }, 60_000);
+
+  it("leaves every row UNTRACKED - published, marked, or a plain draft with no trace at all", async () => {
+    for (const row of await rows()) expect(row.draftProvenance, `episode ${row.id}`).toBe("untracked");
+  }, 30_000);
+
+  it("rewrites nothing: every column every row had before is exactly as it was seeded, updatedAt included", async () => {
+    const after = await rows();
+    expect(Object.keys(seeded[0]!)).not.toContain("draftProvenance");
+    expect(Object.keys(seeded[0]!)).not.toContain("firstPublishedAt");
+    for (let index = 0; index < seeded.length; index += 1) {
+      const was = seeded[index]!;
+      const is = after.find(row => Number(row.id) === Number(was.id))!;
+      for (const column of Object.keys(was)) {
+        expect(is[column], `${column} of episode ${String(was.id)}`).toEqual(was[column]);
+      }
+      // And the seeded timestamp really is the old one, on this engine's own reading of it.
+      expect(new Date(is.updatedAt as string).toISOString()).toBe(old.toISOString());
+    }
+  }, 30_000);
+
+  it("fills the marker as before - and invents no date for what carries no trace", async () => {
+    const after = await rows();
+    const marker = (id: number) => markerOfRow(after.find(row => Number(row.id) === id)!);
+    expect(marker(BASE + 1)).toBe(date(10).toISOString());
+    expect(marker(BASE + 2)).toBe(date(20).toISOString());
+    // Published with no date to keep: the row's own update time is the best there is.
+    expect(marker(BASE + 3)).toBe(old.toISOString());
+    // R1's two passes: evidence of any kind marks, a range number marks.
+    expect(marker(BASE + 5)).toBe(old.toISOString());
+    expect(marker(BASE + 7)).toBe(old.toISOString());
+    // R2: a publish-run item with no stage is evidence of the same weight.
+    expect(marker(BASE + 8)).toBe(old.toISOString());
+    // And what carries no trace keeps a NULL marker - it is refused by its provenance, not by an invented date.
+    expect(marker(BASE + 4)).toBeNull();
+    expect(marker(BASE + 6)).toBeNull();
+  }, 30_000);
+
+  it("is re-runnable: the whole file again adds no column and moves no row", async () => {
+    const snapshot = await rows();
+    await runMigration();
+    expect(await columnsOf("draftProvenance")).toHaveLength(1);
+    expect(await columnsOf("firstPublishedAt")).toHaveLength(1);
+    expect(await rows()).toEqual(snapshot);
+  }, 60_000);
+
+  it("the default is the fail-closed one: a row inserted afterwards by a writer that says nothing is untracked", async () => {
+    await database.execute(
+      sql`INSERT INTO ${sql.raw(`\`${scratch}\``)} (\`id\`, \`novelId\`, \`episodeNumber\`, \`title\`, \`price\`, \`isFree\`, \`saleMode\`, \`contentFormat\`, \`isPublished\`, \`publishedAt\`, \`createdAt\`, \`updatedAt\`)
+        VALUES (${BASE + 9}, ${novelId}, ${"9"}, ${"legacy silent"}, ${"0.00"}, ${1}, ${"chapter"}, ${"plain_text"}, ${0}, ${null}, ${old}, ${old})`
+    );
+    const row = (await rows()).find(entry => Number(entry.id) === BASE + 9)!;
+    expect(row.draftProvenance).toBe("untracked");
+  }, 30_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -475,10 +746,28 @@ describe("db.createEpisode / db.updateEpisode keep episodes.firstPublishedAt", (
     expect((await markerOf(created.id)).firstPublishedAt).not.toBeNull();
   }, 30_000);
 
-  it("an unpublished legacy row that carries no date and no marker stays a plain draft", async () => {
+  it("an unpublished row the helper creates carries no date and no marker - and is TRACKED, so that NULL is a proof (R2)", async () => {
     const created = await db.createEpisode({ ...base(), episodeNumber: episodeNumber("legacy"), isPublished: false });
     createdEpisodeIds.push(created.id);
-    expect(await markerOf(created.id)).toMatchObject({ isPublished: false, publishedAt: null, firstPublishedAt: null });
+    expect(await markerOf(created.id)).toMatchObject({ isPublished: false, publishedAt: null, firstPublishedAt: null, draftProvenance: "tracked" });
+  }, 30_000);
+
+  it("R2: the helper vouches for every row it creates - a draft and a row born published alike", async () => {
+    const draft = await db.createEpisode({ ...base(), episodeNumber: episodeNumber("tracked"), isPublished: false });
+    const born = await db.createEpisode({ ...base(), episodeNumber: episodeNumber("born") });
+    createdEpisodeIds.push(draft.id, born.id);
+    expect((await markerOf(draft.id)).draftProvenance).toBe("tracked");
+    expect((await markerOf(born.id)).draftProvenance).toBe("tracked");
+  }, 30_000);
+
+  it("R2: a caller that will not vouch for its row can say so at birth - and nothing afterwards changes it", async () => {
+    const untracked = await db.createEpisode({ ...base(), episodeNumber: episodeNumber("untracked"), isPublished: false, draftProvenance: "untracked" });
+    createdEpisodeIds.push(untracked.id);
+    expect(await markerOf(untracked.id)).toMatchObject({ firstPublishedAt: null, draftProvenance: "untracked" });
+    // Provenance is decided at birth: an update that carries the column writes everything but that.
+    await db.updateEpisode(untracked.id, { draftProvenance: "tracked", title: "ชื่อใหม่" } as never);
+    const after = (await getTestDb().select().from(episodes).where(eq(episodes.id, untracked.id)).limit(1))[0];
+    expect(after).toMatchObject({ draftProvenance: "untracked", title: "ชื่อใหม่", firstPublishedAt: null });
   }, 30_000);
 });
 
@@ -526,6 +815,30 @@ describe("the plugin draft write refuses an episode that has ever been published
     const created = await insertRawEpisode({ episodeNumber: `g-legacy-${tag}`, isPublished: false, publishedAt: new Date("2025-06-01T00:00:00.000Z") });
     await getTestDb().update(episodes).set({ firstPublishedAt: null }).where(eq(episodes.id, created));
     await refuseUnchanged(created, "legacy");
+  }, 30_000);
+
+  it("R2: refuses an episode that predates the marker with nothing but its silence to show - the absence of a trace is no proof", async () => {
+    // A raw insert is how a pre-migration row arrives: no column vouches for it, so it is untracked.
+    const created = await insertRawEpisode({ episodeNumber: `g-legacy-plain-${tag}`, isPublished: false, publishedAt: null });
+    await getTestDb().update(episodes).set({ firstPublishedAt: null }).where(eq(episodes.id, created));
+    const row = await markerOf(created);
+    expect(row).toMatchObject({ publishedAt: null, firstPublishedAt: null, draftProvenance: "untracked" });
+    await refuseUnchanged(created, "legacy-plain");
+  }, 30_000);
+
+  it("R2: and the same silent row is editable once the application itself created it - that is what tracked means", async () => {
+    const created = await db.createEpisode({ ...base(), episodeNumber: `g-legacy-tracked-${tag}`, isPublished: false });
+    createdEpisodeIds.push(created.id);
+    // The same silence: no flag, no date, no marker, no evidence row. Only the provenance differs.
+    const row = (await getTestDb().select().from(episodes).where(eq(episodes.id, created.id)).limit(1))[0];
+    const { episodeEditorRevision } = await import("../services/episodeEditorRevision");
+    const answer = await updateDraftEpisode(principal, {
+      episodeId: created.id,
+      expectedRevision: episodeEditorRevision(row),
+      title: "ชื่อใหม่ของร่างที่แอปสร้าง",
+      idempotencyKey: key("legacy-tracked"),
+    });
+    expect(answer).toMatchObject({ episodeId: created.id, title: "ชื่อใหม่ของร่างที่แอปสร้าง", replayed: false });
   }, 30_000);
 
   it("an episode that was never published is editable, and that write is recorded", async () => {

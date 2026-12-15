@@ -784,8 +784,68 @@ describe("catalog.episode.create_draft", () => {
     expect((await episodeRow(first.episodeId)).title).toBe("เลขที่ใช้แล้ว");
   });
 
+  it("R2: refuses a number written as a legacy package range, and writes nothing", async () => {
+    const before = await episodeCount(f.draftB);
+    const ledgerBefore = (await ledgerRows(f.authorB.id)).length;
+    for (const number of ["436 - 508", "581-619", " 3 - 4 ", "1.2 - 1.5", "436 -", "1--2"]) {
+      const read = await callTool(f.grantAuthorB, "catalog.episode.create_draft", { novelId: f.draftB, episodeNumber: number, title: "ตอนที่เลขเป็นช่วง", idempotencyKey: key("range") });
+      expect(read.errorCode, number).toBe("INVALID_PARAMS");
+      expect(pluginTestErrorMessage(read), number).toBe(
+        "The episode number must be a single number, not a range: a range such as \"436 - 508\" is how a legacy package is numbered, and these tools write single chapters only."
+      );
+    }
+    expect(await episodeCount(f.draftB)).toBe(before);
+    expect((await ledgerRows(f.authorB.id)).length).toBe(ledgerBefore);
+    // A hyphen that is no range is a number of its own, as on the website.
+    const label = episodeOf(await create({ episodeNumber: `SP-${tag}`, title: "ตอนพิเศษ", idempotencyKey: key("ec") }));
+    expect(label.episodeNumber).toBe(`SP-${tag}`);
+    expect(await episodeRow(label.episodeId)).toMatchObject({ draftProvenance: "tracked", saleMode: "chapter" });
+  });
+
+  it("R2: a batch that carries a range among its numbers is refused whole - not one episode of it is written", async () => {
+    const before = await episodeCount(f.draftB);
+    const ledgerBefore = (await ledgerRows(f.authorB.id)).length;
+    const items = [
+      { episodeNumber: `b-ok-${tag}`, title: "ตอนที่ใช้ได้" },
+      { episodeNumber: "436 - 508", title: "ตอนที่เลขเป็นช่วง" },
+      { episodeNumber: `b-ok2-${tag}`, title: "อีกตอนที่ใช้ได้" },
+    ];
+    const read = await callTool(f.grantAuthorB, "catalog.episode.batch_create_drafts", { novelId: f.draftB, episodes: items, idempotencyKey: key("range-batch") });
+    expect(read.errorCode).toBe("INVALID_PARAMS");
+    expect(pluginTestErrorMessage(read)).toContain("must be a single number, not a range");
+    expect(await episodeCount(f.draftB)).toBe(before);
+    expect((await ledgerRows(f.authorB.id)).length).toBe(ledgerBefore);
+    expect(await getTestDb().select({ id: episodes.id }).from(episodes).where(eq(episodes.title, "ตอนที่ใช้ได้"))).toEqual([]);
+    // The range last, so the two before it would have been written one by one had the batch not been one write.
+    const rangeLast = await callTool(f.grantAuthorB, "catalog.episode.batch_create_drafts", {
+      novelId: f.draftB,
+      episodes: [items[0]!, items[2]!, { episodeNumber: "581-619", title: "ช่วงท้ายสุด" }],
+      idempotencyKey: key("range-batch"),
+    });
+    expect(rangeLast.errorCode).toBe("INVALID_PARAMS");
+    expect(await episodeCount(f.draftB)).toBe(before);
+    expect(await getTestDb().select({ id: episodes.id }).from(episodes).where(eq(episodes.title, "ตอนที่ใช้ได้"))).toEqual([]);
+    // With the numbers fixed, the same key is a first write.
+    const fixed = await ok(f.grantAuthorB, "catalog.episode.batch_create_drafts", {
+      novelId: f.draftB,
+      episodes: [items[0]!, { episodeNumber: "437", title: "ตอนที่เลขถูกแล้ว" }, items[2]!],
+      idempotencyKey: key("range-batch"),
+    });
+    expect(fixed).toMatchObject({ replayed: false });
+    expect(await episodeCount(f.draftB)).toBe(before + 3);
+  }, 60_000);
+
   it("takes no publication field: nothing a caller sends can publish the draft or stamp a date on it", async () => {
-    for (const extra of [{ isPublished: true }, { publishedAt: "2026-01-01T00:00:00.000Z" }, { firstPublishedAt: null }, { saleMode: "package" }, { wordCount: 5 }, { id: 99 }]) {
+    for (const extra of [
+      { isPublished: true },
+      { publishedAt: "2026-01-01T00:00:00.000Z" },
+      { firstPublishedAt: null },
+      { saleMode: "package" },
+      { wordCount: 5 },
+      { id: 99 },
+      // R2: the proof itself is not an argument either.
+      { draftProvenance: "tracked" },
+    ]) {
       const read = await callTool(f.grantAuthorB, "catalog.episode.create_draft", { novelId: f.draftB, episodeNumber: `c9-${tag}`, title: "ไม่รับฟิลด์นี้", idempotencyKey: key("strict"), ...extra });
       expect(read.errorCode, JSON.stringify(extra)).toBe("INVALID_PARAMS");
     }
@@ -881,6 +941,30 @@ describe("catalog.episode.update_draft", () => {
     expect(await episodeRow(draft)).toEqual(before);
   });
 
+  it("R2: refuses to renumber an editable draft to a legacy package range - the row does not move, whoever the caller is", async () => {
+    const created = episodeOf(
+      await ok(f.grantAuthorB, "catalog.episode.create_draft", { novelId: f.draftB, episodeNumber: `u4-${tag}`, title: "ก่อนเปลี่ยนเลข", content: "เนื้อหาเดิม", idempotencyKey: key("eu") })
+    );
+    const before = await episodeRow(created.episodeId);
+    const revision = await episodeRevision(f.grantAuthorB, f.draftB, created.episodeId);
+    for (const number of ["436 - 508", "581-619", " 3 - 4 ", "1.2 - 1.5", "436 -"]) {
+      const read = await update(created.episodeId, revision, { episodeNumber: number }, key("range"));
+      expect([read.errorCode, read.marker, read.result], number).toEqual(["INVALID_PARAMS", null, null]);
+      expect(pluginTestErrorMessage(read), number).toContain("must be a single number, not a range");
+    }
+    // A change that carries a range among its fields is refused whole: the title and the text are not written either.
+    const withText = await update(created.episodeId, revision, { episodeNumber: "1 - 2", title: "ชื่อที่ต้องไม่ถูกเขียน", content: "เนื้อหาที่ต้องไม่ถูกเขียน" }, key("range"));
+    expect(withText.errorCode).toBe("INVALID_PARAMS");
+    // It is a rule about the argument: an administrator is refused the same way.
+    const byAdmin = await callTool(f.grantAdmin, "catalog.episode.update_draft", { episodeId: created.episodeId, expectedRevision: revision, episodeNumber: "1 - 2", idempotencyKey: key("range") });
+    expect(byAdmin.errorCode).toBe("INVALID_PARAMS");
+    expect(await episodeRow(created.episodeId)).toEqual(before);
+    // A number with a hyphen that is no range still renumbers.
+    const labelled = await update(created.episodeId, revision, { episodeNumber: `u4-sp-${tag}` }, key("eu"));
+    expect(labelled.errorCode).toBeNull();
+    expect(await episodeRow(created.episodeId)).toMatchObject({ episodeNumber: `u4-sp-${tag}`, title: "ก่อนเปลี่ยนเลข", content: "เนื้อหาเดิม" });
+  });
+
   it("keeps free and price one meaning on a change too", async () => {
     const priced = episodeOf(
       await ok(f.grantAuthorB, "catalog.episode.update_draft", { episodeId: draft, expectedRevision: draftRevision, isFree: false, price: "30.00", idempotencyKey: key("eu") })
@@ -897,7 +981,15 @@ describe("catalog.episode.update_draft", () => {
 
   it("takes no field it does not have, and no empty change", async () => {
     const revision = await episodeRevision(f.grantAuthorB, f.draftB, draft);
-    for (const extra of [{ isPublished: true }, { publishedAt: "2026-01-01T00:00:00.000Z" }, { saleMode: "package" }, { novelId: f.draftA }, { fileUrl: "https://x/f.pdf" }]) {
+    for (const extra of [
+      { isPublished: true },
+      { publishedAt: "2026-01-01T00:00:00.000Z" },
+      { saleMode: "package" },
+      { novelId: f.draftA },
+      { fileUrl: "https://x/f.pdf" },
+      // R2: the proof itself is not an argument either.
+      { draftProvenance: "tracked" },
+    ]) {
       const read = await callTool(f.grantAuthorB, "catalog.episode.update_draft", { episodeId: draft, expectedRevision: revision, idempotencyKey: key("strict"), ...extra });
       expect(read.errorCode, JSON.stringify(extra)).toBe("INVALID_PARAMS");
     }
@@ -924,6 +1016,8 @@ describe("002C drafts stay drafts, and nothing else was touched", () => {
       expect(row.firstPublishedAt, row.episodeNumber).toBeNull();
       expect(row.publishedAt, row.episodeNumber).toBeNull();
       expect(row.saleMode, row.episodeNumber).toBe("chapter");
+      // R2: born through the plugin, so tracked since birth - the plugin's own rows are the ones it can edit later.
+      expect(row.draftProvenance, row.episodeNumber).toBe("tracked");
     }
     // Exactly two published rows exist among them - the two inserted that way.
     expect(own.filter(row => row.isPublished).map(row => row.episodeNumber).sort()).toEqual([`c8-${tag}`, `u2-${tag}`].sort());

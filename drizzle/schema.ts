@@ -387,6 +387,15 @@ export const episodes = mysqlTable(
     // legacy file. The backfill leaves every other column of every row as it
     // was, updatedAt included.
     firstPublishedAt: timestamp("firstPublishedAt"),
+    // IPE-PLUGIN-002C-R2: whether the row's publication state has been
+    // TRACKED since it was born - which is what makes a NULL firstPublishedAt
+    // a proof of "never published". 'tracked' is written only by the writers
+    // that stamp the marker (db.createEpisode and the plugin's draft
+    // creates). The default is 'untracked', so every row that existed when
+    // migration 0084 ran, and every row no writer vouches for, is refused by
+    // the plugin's draft tools: for such a row a NULL marker proves nothing.
+    // It is decided at birth; no update changes it.
+    draftProvenance: mysqlEnum("draftProvenance", ["tracked", "untracked"]).default("untracked").notNull(),
     wordCount: int("wordCount"), // For metadata/analytics
     sortOrder: int("sortOrder"), // Manual sort order within novel
     createdAt: timestamp("createdAt").defaultNow().notNull(),

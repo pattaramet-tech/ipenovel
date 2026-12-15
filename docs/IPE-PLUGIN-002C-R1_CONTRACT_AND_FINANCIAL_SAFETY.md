@@ -10,6 +10,17 @@ This round is one new commit on top of the first 002C candidate
 [IPE-PLUGIN-002C_CATALOG_DRAFT_MANAGEMENT.md](IPE-PLUGIN-002C_CATALOG_DRAFT_MANAGEMENT.md)
 differ, this one is current.
 
+> **R2 supersedes parts of this document.**
+> [IPE-PLUGIN-002C-R2_FINAL_DRAFT_SAFETY.md](IPE-PLUGIN-002C-R2_FINAL_DRAFT_SAFETY.md)
+> is current wherever the two differ. **R1's decision 6 rested on a wrong
+> fact:** `workspacePublishItems` does have an index that starts with the
+> episode id (`wpi_episode_fk`, the one InnoDB builds for the item's foreign
+> key), and the guard now reads the table. **R1's decision 9 is retired:** a
+> legacy row with no trace is no longer presumed never published - a new
+> column, `episodes.draftProvenance`, fails closed for every row that predates
+> the marker. The number a write is about to store is judged by the rule a
+> stored row is judged by. The places this touches carry an **R2** note.
+
 Everything here was measured on disposable local databases with synthetic rows
 (MySQL 8.0, MariaDB 11.4, MySQL 8.4). No Production change, no deploy, no
 merge, no push, no real novel data modified, no buyer entitlement changed, no
@@ -356,17 +367,25 @@ follow-up. It does.
    starts with the episode id, so a locking read would lock the whole table;
    the stage rows cover the current pipeline. Residual: a legacy publish run
    without a stage row.
+   **R2: retired - the fact was wrong.** InnoDB builds an index for the
+   item's foreign key (`wpi_episode_fk`, on `episodeId`), on every engine,
+   and the guard now reads the table with a locking read.
 7. **The migration's range rule is a superset** of the reader's: any number
    made only of digits, dots, spaces and a hyphen is treated as a legacy
-   range. A label such as `SP-1` is not.
+   range. A label such as `SP-1` is not. **R2:** the guard's rule for a stored
+   number and the rule for a number about to be written are now this rule.
 8. **Evidence-only rows get `COALESCE(publishedAt, updatedAt)`** - a bound,
    not a publish time. The column means "has been published", and such a row
-   was reachable, which is the property the guard needs.
+   was reachable, which is the property the guard needs. **R2:** unchanged,
+   and a row a publish-run item names is evidence of the same weight.
 9. **An unpublished row with no evidence anywhere is presumed never
    published.** Assumption: the website's unpublish never clears `publishedAt`.
    Residual: a publish path that never stamped `publishedAt`, followed by an
    unpublish before this deploy, leaves no evidence - such rows start as
    drafts, as they would have without R1.
+   **R2: retired.** The absence of a trace is no longer a proof.
+   `episodes.draftProvenance` fails closed for every row that predates the
+   marker.
 10. **Refused writes are audited for the five draft tools only**, with the
     event type the trail already has (`mcp_tool_denied`); a failed write is
     recorded under the same event with reason `SERVER_ERROR`.
@@ -521,8 +540,11 @@ The same four as the first candidate, each checked again in this gate:
 - **The contract is the developer's reading of an undelivered specification**
   (decision 1).
 - **`workspacePublishItems` is not read by the guard** (decision 6).
+  **R2:** closed - it is read, on InnoDB's own index for the item's foreign key.
 - **The migration presumes "never published" for an evidence-free
   unpublished row** (decision 9).
+  **R2:** closed - no row that predates the marker is presumed anything;
+  `episodes.draftProvenance` fails closed for it.
 - **The gift read locks by novel.** `adminGiftEntitlements` has no episode
   index, so the guard's locking read covers the novel's gift rows for the
   length of the write. Writes are short; a gift to a reader of the same novel

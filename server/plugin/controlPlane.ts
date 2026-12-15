@@ -280,7 +280,11 @@ export const PLUGIN_CAPABILITIES = {
   // and only while its target has never been published. R1: an episode is
   // also refused while any reader could ever have reached it - sold, ordered,
   // granted, packaged, mapped, filed or staged (server/services/
-  // episodeDraftMutationGuard.ts).
+  // episodeDraftMutationGuard.ts). R2: an episode is editable only when its
+  // never-published state is PROVEN - tracked since birth, not named by a
+  // publish run - and the number written to it is never a legacy range.
+  // The tool contract (names, scopes, arguments, answers, conflict codes) is
+  // unchanged; three descriptions say what R2 refuses.
   "catalog.novel.create_draft": {
     requiredScope: "catalog:write",
     effect: "MUTATION",
@@ -297,19 +301,19 @@ export const PLUGIN_CAPABILITIES = {
     requiredScope: "episode:write",
     effect: "MUTATION",
     description:
-      "Create ONE episode of a catalog novel as an unpublished draft: episodeNumber, title, description, content (plain_text, markdown or html - default plain_text), isFree and price, sortOrder. A plugin draft is always a single chapter (saleMode 'chapter') and is never published - publishing stays on the website. Access to the novel as catalog.novel.update_draft. The number must be free in the novel, aliases counting as the same number (1 and 001): CONFLICT EPISODE_NUMBER_CONFLICT. The answer names the episode and gives its revision. idempotencyKey as in catalog.novel.create_draft.",
+      "Create ONE episode of a catalog novel as an unpublished draft: episodeNumber, title, description, content (plain_text, markdown or html - default plain_text), isFree and price, sortOrder. A plugin draft is always a single chapter (saleMode 'chapter') with a single number - never a range such as '436 - 508', which numbers a legacy package (INVALID) - and it is never published; publishing stays on the website. Access to the novel as catalog.novel.update_draft. The number must be free in the novel, aliases counting as the same number (1 and 001): CONFLICT EPISODE_NUMBER_CONFLICT. The answer names the episode and gives its revision. idempotencyKey as in catalog.novel.create_draft.",
   },
   "catalog.episode.update_draft": {
     requiredScope: "episode:write",
     effect: "MUTATION",
     description:
-      "Change ONE catalog episode's number, title, description, content, contentFormat, free flag / price or sortOrder - only while the episode is a plain draft that no reader could ever have reached. CONFLICT EPISODE_NOT_DRAFT: it is published, or it was published and later set back to draft; no revision makes that editable here. CONFLICT EPISODE_PURCHASED: a purchase, order, cart line or package-upgrade credit names it. CONFLICT EPISODE_ENTITLED: an administrator granted it to a reader. CONFLICT EPISODE_PACKAGE: it is a package or is mapped into one. CONFLICT EPISODE_LEGACY_FILE: it carries a legacy file. CONFLICT EPISODE_IN_EDITORIAL_FLOW: it is staged in Writer Studio - continue there. Each of them is final for this tool: edit such an episode on the website. Access to its novel as catalog.novel.update_draft. Send expectedRevision, the editorRevision of catalog.episode.get or the revision of the last write: CONFLICT REVISION_CONFLICT means the episode changed since it was read - read it again. A new number must be free in the novel: CONFLICT EPISODE_NUMBER_CONFLICT. idempotencyKey as in catalog.novel.create_draft.",
+      "Change ONE catalog episode's number, title, description, content, contentFormat, free flag / price or sortOrder - only while the episode is a plain draft that no reader could ever have reached. CONFLICT EPISODE_NOT_DRAFT: it is published, or it was published and later set back to draft, or it predates the never-published marker so that cannot be proven; no revision makes that editable here. CONFLICT EPISODE_PURCHASED: a purchase, order, cart line or package-upgrade credit names it. CONFLICT EPISODE_ENTITLED: an administrator granted it to a reader. CONFLICT EPISODE_PACKAGE: it is a package, is mapped into one, or is numbered as a legacy range. CONFLICT EPISODE_LEGACY_FILE: it carries a legacy file. CONFLICT EPISODE_IN_EDITORIAL_FLOW: it is staged in Writer Studio, or one of its publish runs names it - continue there. Each of them is final for this tool: edit such an episode on the website. Access to its novel as catalog.novel.update_draft. Send expectedRevision, the editorRevision of catalog.episode.get or the revision of the last write: CONFLICT REVISION_CONFLICT means the episode changed since it was read - read it again. A new number must be a single number, never a range such as '436 - 508' (INVALID), and free in the novel: CONFLICT EPISODE_NUMBER_CONFLICT. idempotencyKey as in catalog.novel.create_draft.",
   },
   "catalog.episode.batch_create_drafts": {
     requiredScope: "episode:write",
     effect: "MUTATION",
     description:
-      "Create several draft episodes of ONE catalog novel in a single write - all of them or none. episodes holds 1 to 20 items with the fields of catalog.episode.create_draft (no novelId), at most 1,000,000 code units of text in total. Every number must be free in the novel, also against the other items of the same batch: CONFLICT EPISODE_NUMBER_CONFLICT and the whole batch is not written. Access to the novel as catalog.novel.update_draft. One idempotencyKey covers the whole batch. The answer lists the episodes in the order given, each with its revision.",
+      "Create several draft episodes of ONE catalog novel in a single write - all of them or none. episodes holds 1 to 20 items with the fields of catalog.episode.create_draft (no novelId), at most 1,000,000 code units of text in total. Every number must be a single number - never a range such as '436 - 508' (INVALID, and the whole batch is not written) - and free in the novel, also against the other items of the same batch: CONFLICT EPISODE_NUMBER_CONFLICT and the whole batch is not written. Access to the novel as catalog.novel.update_draft. One idempotencyKey covers the whole batch. The answer lists the episodes in the order given, each with its revision.",
   },
 } as const satisfies Record<string, PluginCapabilityDefinition>;
 

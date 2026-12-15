@@ -1,4 +1,4 @@
--- IPE-PLUGIN-002C: Catalog Draft Management. Two additive changes for the
+-- IPE-PLUGIN-002C: Catalog Draft Management. Three additive changes for the
 -- plugin's catalog draft write tools:
 --
 -- 1. episodes.firstPublishedAt - set the first time an episode is published
@@ -15,7 +15,7 @@
 --
 -- The backfill (IPE-PLUGIN-002C-R1) fills the new column for rows that already
 -- exist. It FAILS CLOSED - a row is left NULL only when the database itself
--- proves the episode was never reachable by a reader:
+-- shows no trace of a reader:
 --
 --   a) direct evidence: the row is published now, or carries a publishedAt
 --      (the website's unpublish never clears it);
@@ -24,8 +24,10 @@
 --      read the episode - a wallet purchase, an order entitlement, an order
 --      line of ANY status, a cart line, a package-upgrade credit, an
 --      administrator gift, a package mapping on either side, a reading
---      progress row, an editorial stage - and every episode that is a package
---      by any definition (saleMode, a legacy file, a range-style number).
+--      progress row, an editorial stage, a publish-run item (IPE-PLUGIN-002C-R2:
+--      a legacy publish run leaves no stage row behind) - and every episode
+--      that is a package by any definition (saleMode, a legacy file, a
+--      range-style number).
 --
 -- The two UPDATE statements change NOTHING but the new column. episodes.updatedAt
 -- carries ON UPDATE CURRENT_TIMESTAMP, so both assign it its own value on
@@ -33,6 +35,17 @@
 -- fill NULLs, so re-running them changes nothing. No CHECK constraint and no
 -- engine-specific collation is used, so the statements are identical on MySQL
 -- 8.0/8.4 and MariaDB 11.4.
+--
+-- 3. episodes.draftProvenance (IPE-PLUGIN-002C-R2) - the proof a NULL marker
+--    needs. A NULL firstPublishedAt means "never published" only for a row
+--    whose publication state has been tracked since it was born, and the
+--    absence of a publication trace is NOT taken for that proof. The column
+--    is added with the default 'untracked', behind the same guard as the
+--    marker, so EVERY row that exists when this migration runs is 'untracked'
+--    - and stays refused for the plugin's draft tools - without a single row
+--    being rewritten and without writing a publication date that never
+--    happened. Rows created afterwards are 'tracked' only by the writers that
+--    stamp the marker (db.createEpisode and the plugin's draft creates).
 
 SET @ipenovel_0084_col_exists = (
 	SELECT COUNT(*) FROM information_schema.columns
@@ -50,6 +63,23 @@ PREPARE ipenovel_0084_col_stmt FROM @ipenovel_0084_col_sql;
 EXECUTE ipenovel_0084_col_stmt;
 --> statement-breakpoint
 DEALLOCATE PREPARE ipenovel_0084_col_stmt;
+--> statement-breakpoint
+SET @ipenovel_0084_prov_exists = (
+	SELECT COUNT(*) FROM information_schema.columns
+	WHERE table_schema = DATABASE() AND table_name = 'episodes' AND column_name = 'draftProvenance'
+);
+--> statement-breakpoint
+SET @ipenovel_0084_prov_sql = IF(
+	@ipenovel_0084_prov_exists = 0,
+	'ALTER TABLE `episodes` ADD `draftProvenance` enum(''tracked'',''untracked'') NOT NULL DEFAULT ''untracked''',
+	'DO 0'
+);
+--> statement-breakpoint
+PREPARE ipenovel_0084_prov_stmt FROM @ipenovel_0084_prov_sql;
+--> statement-breakpoint
+EXECUTE ipenovel_0084_prov_stmt;
+--> statement-breakpoint
+DEALLOCATE PREPARE ipenovel_0084_prov_stmt;
 --> statement-breakpoint
 UPDATE `episodes`
 SET `firstPublishedAt` = COALESCE(`publishedAt`, `updatedAt`), `updatedAt` = `updatedAt`
@@ -75,6 +105,8 @@ WHERE `e`.`firstPublishedAt` IS NULL
 		OR EXISTS (SELECT 1 FROM `packageChapterMappings` `m` WHERE `m`.`packageEpisodeId` = `e`.`id`)
 		OR EXISTS (SELECT 1 FROM `readingProgress` `r` WHERE `r`.`episodeId` = `e`.`id`)
 		OR EXISTS (SELECT 1 FROM `workspaceEditorialEpisodeStages` `s` WHERE `s`.`episodeId` = `e`.`id`)
+		-- A publish run that names the episode, in ANY item status: a legacy run has no stage row.
+		OR EXISTS (SELECT 1 FROM `workspacePublishItems` `w` WHERE `w`.`episodeId` = `e`.`id`)
 	);
 --> statement-breakpoint
 CREATE TABLE IF NOT EXISTS `pluginCatalogWriteRequests` (

@@ -10,8 +10,8 @@ import {
   purchases,
   readingProgress,
   workspaceEditorialEpisodeStages,
+  workspacePublishItems,
 } from "../../drizzle/schema";
-import { RANGE_EPISODE_NUMBER_PATTERN } from "./readerService";
 
 /**
  * IPE-PLUGIN-002C-R1: the transactional mutation guard for EPISODE rows.
@@ -21,16 +21,20 @@ import { RANGE_EPISODE_NUMBER_PATTERN } from "./readerService";
  * is not proven safe is refused:
  *
  *   EPISODE_NOT_DRAFT          it is published, or ever was (firstPublishedAt
- *                              is never cleared, so an unpublish cannot hide it)
+ *                              is never cleared, so an unpublish cannot hide
+ *                              it) - or its draft state cannot be proven at
+ *                              all: the row is not 'tracked'
+ *                              (episodes.draftProvenance, R2 below)
  *   EPISODE_PURCHASED          a purchase, order line, cart line or package-
  *                              upgrade credit names it - any channel, any status
  *   EPISODE_ENTITLED           an administrator granted it to a reader
  *   EPISODE_PACKAGE            it is a package, or is mapped into one (as the
- *                              chapter or as the package)
+ *                              chapter or as the package), or its number is a
+ *                              legacy range
  *   EPISODE_LEGACY_FILE        it carries a legacy file: its text is not the
  *                              caller's to change
- *   EPISODE_IN_EDITORIAL_FLOW  it was staged through Writer Studio: the staged
- *                              hashes and the controlled publish own it
+ *   EPISODE_IN_EDITORIAL_FLOW  Writer Studio owns it: it was staged, or one of
+ *                              its publish runs names it
  *
  * Why every table read is a LOCKING read. Three ways a reader gains an
  * episode never lock the episode row - the wallet purchase (the publication
@@ -50,9 +54,27 @@ import { RANGE_EPISODE_NUMBER_PATTERN } from "./readerService";
  * hasPurchasedEpisode, server/services/packageOwnershipService.ts
  * entitledEpisodeIds and isChapterCoveredByOwnedPackage) plus the sources a
  * reader never needs but a writer must respect (cart lines, upgrade credits,
- * reading progress, editorial stages). A static test keeps the two sets in
- * step. This is a row-level check at the moment of writing; it is not a
- * checksum and does not depend on one.
+ * reading progress, editorial stages, publish-run items). A static test keeps
+ * the two sets in step. This is a row-level check at the moment of writing; it
+ * is not a checksum and does not depend on one.
+ *
+ * IPE-PLUGIN-002C-R2 - draft provenance. "Never published" used to be read
+ * off a NULL marker alone. That reading presumed something for rows that
+ * predate the marker: publishedAt is nullable and client-suppliable, and an
+ * old publish path that never stamped it leaves no trace at all - so the
+ * ABSENCE of a trace proved nothing. A row is now a proven draft only when
+ * its publication state has been tracked since it was born
+ * (episodes.draftProvenance = 'tracked'): such a row was created while every
+ * publish path stamped the marker, which a static test holds, so for it a
+ * NULL marker is a proof. Every other row is refused as EPISODE_NOT_DRAFT
+ * whatever else it carries.
+ *
+ * IPE-PLUGIN-002C-R2 - the publish run. A publish run names the episodes it
+ * is about to publish in workspacePublishItems; a run of the kind that
+ * predates the editorial stage leaves that row and no other. The guard reads
+ * it by episode id, on the index InnoDB builds for the item's foreign key to
+ * episodes (wpi_episode_fk), so the read is a covering index lookup and locks
+ * the range of this episode id only.
  */
 
 export type EpisodeDraftMutationBlock =
@@ -76,11 +98,26 @@ export class EpisodeDraftMutationGuardError extends Error {
 /** The part of an episode row the guard reads. */
 export type EpisodeDraftGuardRow = Pick<
   Episode,
-  "id" | "novelId" | "episodeNumber" | "isPublished" | "publishedAt" | "firstPublishedAt" | "saleMode" | "fileUrl" | "fileMimeType" | "fileSize"
+  "id" | "novelId" | "episodeNumber" | "isPublished" | "publishedAt" | "firstPublishedAt" | "draftProvenance" | "saleMode" | "fileUrl" | "fileMimeType" | "fileSize"
 >;
 
 function nonEmpty(value: unknown): boolean {
   return value !== null && value !== undefined && String(value).trim().length > 0;
+}
+
+/**
+ * The number of a single chapter is never a range. "436 - 508" is how a
+ * legacy package is numbered, and the reader opens and sells such a number as
+ * a package whatever the saleMode column says (readerService.resolveSaleMode).
+ *
+ * The rule is migration 0084's - a number made only of digits, dots, spaces
+ * and a hyphen - and it is applied to a stored row and to the number about to
+ * be written alike (catalogDraftWrite.ts), so the two are judged by one rule.
+ * A label such as "SP-1" is not a range.
+ */
+export function episodeNumberIsLegacyRange(episodeNumber: unknown): boolean {
+  const value = String(episodeNumber ?? "");
+  return /-/.test(value) && !/[^0-9.\s-]/.test(value);
 }
 
 /**
@@ -95,10 +132,13 @@ export function episodeRowDraftBlocks(episode: EpisodeDraftGuardRow): EpisodeDra
   if (episode.isPublished === true || Number(episode.isPublished) === 1 || episode.publishedAt != null || episode.firstPublishedAt != null) {
     blocks.push("EPISODE_NOT_DRAFT");
   }
+  // A NULL marker proves "never published" only for a row whose publication state has been tracked since it was born.
+  // Anything but the one value that says so - an older row, a missing column on a raw row - is not a proven draft.
+  if (episode.draftProvenance !== "tracked") blocks.push("EPISODE_NOT_DRAFT");
   if (nonEmpty(episode.fileUrl) || nonEmpty(episode.fileMimeType) || episode.fileSize != null) {
     blocks.push("EPISODE_LEGACY_FILE");
   }
-  if (episode.saleMode === "package" || RANGE_EPISODE_NUMBER_PATTERN.test(String(episode.episodeNumber ?? ""))) {
+  if (episode.saleMode === "package" || episodeNumberIsLegacyRange(episode.episodeNumber)) {
     blocks.push("EPISODE_PACKAGE");
   }
   return blocks;
@@ -129,6 +169,8 @@ function episodeIdReads(tx: any, episodeId: number) {
     readBySomeone: () => exists(tx.select({ one }).from(readingProgress).where(eq(readingProgress.episodeId, episodeId)).limit(1).for("update")),
     staged: () =>
       exists(tx.select({ one }).from(workspaceEditorialEpisodeStages).where(eq(workspaceEditorialEpisodeStages.episodeId, episodeId)).limit(1).for("update")),
+    publishRunItem: () =>
+      exists(tx.select({ one }).from(workspacePublishItems).where(eq(workspacePublishItems.episodeId, episodeId)).limit(1).for("update")),
   };
 }
 
@@ -163,6 +205,8 @@ async function episodeTableDraftBlocks(tx: any, episode: EpisodeDraftGuardRow): 
   // Nobody can read an episode that was never published.
   if (await reads.readBySomeone()) blocks.push("EPISODE_NOT_DRAFT");
   if (await reads.staged()) blocks.push("EPISODE_IN_EDITORIAL_FLOW");
+  // Any item status, published or not: from its first item a publish run owns the episode.
+  if (await reads.publishRunItem()) blocks.push("EPISODE_IN_EDITORIAL_FLOW");
   return blocks;
 }
 
@@ -179,9 +223,10 @@ export async function episodeDraftMutationBlocks(tx: any, episode: EpisodeDraftG
 
 /**
  * Throws `EpisodeDraftMutationGuardError` unless the episode is proven to be
- * a plain draft nobody has ever been able to reach: never published, never
- * sold, ordered, claimed or credited, never granted, not a package and not
- * mapped into one, no legacy file, and not staged in Writer Studio.
+ * a plain draft nobody has ever been able to reach: tracked since birth,
+ * never published, never sold, ordered, claimed or credited, never granted,
+ * not a package and not mapped into one, no legacy file, and neither staged
+ * in Writer Studio nor named by one of its publish runs.
  *
  * The caller must already hold the episode row (`SELECT ... FOR UPDATE`) and
  * run this before the revision check, so the answer does not depend on the

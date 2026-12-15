@@ -16,6 +16,19 @@ import { createHash } from "node:crypto";
 //      the write runs: the write waits for its lock, then refuses;
 //   4. every refusal is audited by tool and code only.
 //
+// IPE-PLUGIN-002C-R2 adds:
+//
+//   5. an episode that predates the never-published marker (untracked) is
+//      refused although nothing in the database names it - the absence of a
+//      trace is no proof - with the caller's CURRENT revision, for an
+//      administrator too;
+//   6. a publish run that names the episode and has no editorial stage
+//      refuses it, whatever the item's status; a run that is COMMITTING
+//      while the write runs makes the write wait, then refuse - and a run
+//      that is rolled back leaves the write through;
+//   7. the index the guard's locking read of the publish items needs really
+//      exists on this engine, and the engine's plan for the read uses it.
+//
 // The evidence rows are written directly into the reader's tables (no
 // application path sells an unpublished episode). Nothing here changes real
 // data: every row is synthetic and is removed.
@@ -43,6 +56,8 @@ import {
   purchases,
   readingProgress,
   workspaceEditorialEpisodeStages,
+  workspacePublishItems,
+  workspacePublishRuns,
 } from "../../drizzle/schema";
 import { getTestDb } from "../test-helpers/testDb";
 // The website's own episode write path, to publish and unpublish a row the way the admin routes do.
@@ -127,7 +142,12 @@ async function insertNovel(owner: TestUserFixture, label: string): Promise<numbe
   return id;
 }
 
-/** A plain never-published draft of the author's novel. */
+/**
+ * A plain never-published draft of the author's novel, born the way the
+ * application births a draft since R2: TRACKED (episodes.draftProvenance), so
+ * its NULL marker is a proof. An episode that predates the marker is the
+ * "untracked" scenario below.
+ */
 async function insertDraftEpisode(novelId: number, episodeNumber: string): Promise<number> {
   return insertId(
     await getTestDb().insert(episodes).values({
@@ -138,11 +158,77 @@ async function insertDraftEpisode(novelId: number, episodeNumber: string): Promi
       isPublished: false,
       firstPublishedAt: null,
       publishedAt: null,
+      draftProvenance: "tracked",
       price: "0.00",
       isFree: true,
       content: null,
     })
   );
+}
+
+const createdRunIds: number[] = [];
+
+/**
+ * IPE-PLUGIN-002C-R2 - a Writer Studio publish run that names the episode and
+ * has NO editorial stage: the shape of a legacy run. The run's own parents (a
+ * destination, a snapshot) are left out the way the stage's are above; the
+ * item itself is a fully valid row, its run and its episode both existing.
+ * Returns the run's id.
+ */
+async function insertLegacyPublishRunItem(episodeId: number, status: "pending" | "publishing" | "published" | "failed" | "skipped"): Promise<number> {
+  return getTestDb().transaction(async (tx: any) => {
+    await tx.execute(sql.raw("SET FOREIGN_KEY_CHECKS = 0"));
+    let runId = 0;
+    try {
+      runId = insertId(
+        await tx.insert(workspacePublishRuns).values({
+          destinationId: PARENT,
+          snapshotId: PARENT,
+          status: "ready",
+          idempotencyKey: `legacy-run-${tag}-${episodeId}-${status}`,
+        })
+      );
+    } finally {
+      await tx.execute(sql.raw("SET FOREIGN_KEY_CHECKS = 1"));
+    }
+    await tx.insert(workspacePublishItems).values({
+      runId,
+      // Not an editorial item key: this run never had a stage.
+      itemKey: `legacy-chapter-${episodeId}`,
+      episodeId,
+      sourceSha256: "f".repeat(64),
+      status,
+    });
+    createdRunIds.push(runId);
+    return runId;
+  });
+}
+
+async function removePublishRun(runId: number) {
+  const database = getTestDb();
+  await database.delete(workspacePublishItems).where(eq(workspacePublishItems.runId, runId));
+  await database.delete(workspacePublishRuns).where(eq(workspacePublishRuns.id, runId));
+}
+
+async function removePublishRunsNaming(episodeId: number) {
+  const database = getTestDb();
+  const items = await database
+    .select({ runId: workspacePublishItems.runId })
+    .from(workspacePublishItems)
+    .where(eq(workspacePublishItems.episodeId, episodeId));
+  for (const item of items) await removePublishRun(item.runId);
+}
+
+/** The publish-run items an episode is named by, and the stage rows it has. */
+async function runItemsOf(episodeId: number) {
+  return getTestDb().select({ id: workspacePublishItems.id }).from(workspacePublishItems).where(eq(workspacePublishItems.episodeId, episodeId));
+}
+
+async function stageRowsOf(episodeId: number) {
+  return getTestDb()
+    .select({ id: workspaceEditorialEpisodeStages.id })
+    .from(workspaceEditorialEpisodeStages)
+    .where(eq(workspaceEditorialEpisodeStages.episodeId, episodeId));
 }
 
 async function episodeRow(episodeId: number) {
@@ -357,17 +443,52 @@ const SCENARIOS: Scenario[] = [
       await database().delete(workspaceEditorialEpisodeStages).where(eq(workspaceEditorialEpisodeStages.episodeId, id));
     },
   },
+  // ---- IPE-PLUGIN-002C-R2: the two gaps R1 left ----
+  {
+    name: "the episode predates the never-published marker, so nothing can prove it was never published",
+    code: "EPISODE_NOT_DRAFT",
+    plant: async id => {
+      await database().update(episodes).set({ draftProvenance: "untracked" }).where(eq(episodes.id, id));
+    },
+    clear: async id => {
+      await database().update(episodes).set({ draftProvenance: "tracked" }).where(eq(episodes.id, id));
+    },
+  },
+  {
+    name: "a Writer Studio publish run names the episode and it has no editorial stage (a pending item)",
+    code: "EPISODE_IN_EDITORIAL_FLOW",
+    plant: async id => {
+      await insertLegacyPublishRunItem(id, "pending");
+    },
+    clear: async id => {
+      await removePublishRunsNaming(id);
+    },
+  },
+  {
+    name: "a Writer Studio publish run names the episode and it has no editorial stage (a failed item)",
+    code: "EPISODE_IN_EDITORIAL_FLOW",
+    plant: async id => {
+      await insertLegacyPublishRunItem(id, "failed");
+    },
+    clear: async id => {
+      await removePublishRunsNaming(id);
+    },
+  },
 ];
 
-/** Episodes of the publication and race tests. */
+/** Episodes of the publication, provenance and race tests. */
 const OTHER_EPISODES = [
   "formerlyPublishedDated",
   "formerlyPublishedUndated",
   "publishedNow",
+  "legacyDraft",
+  "publishRunStatuses",
   "raceWalletPurchase",
   "raceOrderPurchase",
   "raceAdminGift",
   "racePublish",
+  "racePublishRunCommit",
+  "racePublishRunRollback",
 ];
 
 /** Every [tool, code] this file expects the audit trail to hold for its refusals. */
@@ -419,6 +540,10 @@ afterAll(async () => {
     await connection.delete(pluginCatalogWriteRequests).where(inArray(pluginCatalogWriteRequests.actorUserId, createdUserIds));
     await connection.delete(pluginOAuthAuthorizations).where(inArray(pluginOAuthAuthorizations.clientId, harness.clientIds));
     await connection.delete(pluginOAuthClients).where(inArray(pluginOAuthClients.clientId, harness.clientIds));
+    // The runs come out first: their items reference them, and an item's episode reference is set null on delete.
+    if (createdRunIds.length > 0) {
+      await connection.delete(workspacePublishRuns).where(inArray(workspacePublishRuns.id, createdRunIds));
+    }
     const ownEpisodes = await connection.select({ id: episodes.id }).from(episodes).where(inArray(episodes.novelId, createdNovelIds));
     await deleteFixtures({ episodeIds: ownEpisodes.map(row => row.id), novelIds: createdNovelIds, userIds: createdUserIds });
   }
@@ -435,7 +560,9 @@ async function expectRefused(token: string, episodeId: number, code: string, ide
   expectedAudit.push([UPDATE_TOOL, code]);
 }
 
-describe.each(SCENARIOS)("R1 mutation guard: $name", scenario => {
+// Each scenario is a reason to refuse: the fourteen of R1 and, since R2, an episode that predates the
+// never-published marker and a publish run that has no editorial stage (the last three).
+describe.each(SCENARIOS)("mutation guard (R1, R2): $name", scenario => {
   it(`is refused as ${scenario.code}, whatever the revision and for an administrator too; nothing moves, nothing is recorded, and the corrected call is a first write`, async () => {
     const episodeId = ids[scenario.name]!;
     await scenario.plant(episodeId);
@@ -499,6 +626,114 @@ describe("R1 mutation guard: an episode that is published, or was published at s
     await db.updateEpisode(episodeId, { isPublished: true, content: "เนื้อหาเว็บ" });
     await refuseWithTheCurrentRevision(episodeId, f.grantAuthorA);
     await refuseWithTheCurrentRevision(episodeId, f.grantAdmin);
+  }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// 1b. IPE-PLUGIN-002C-R2 - draft provenance, and the publish run
+// ---------------------------------------------------------------------------
+
+describe("R2 draft provenance: an episode that predates the never-published marker", () => {
+  it("is refused with the caller's CURRENT revision although nothing in the database names it - for the author and for an administrator", async () => {
+    const episodeId = ids.legacyDraft!;
+    await database().update(episodes).set({ draftProvenance: "untracked" }).where(eq(episodes.id, episodeId));
+    const before = await episodeRow(episodeId);
+    // The row looks like the plainest draft there is. That look is not a proof.
+    expect([false, 0]).toContain(before.isPublished);
+    expect(before).toMatchObject({ publishedAt: null, firstPublishedAt: null, draftProvenance: "untracked", saleMode: "chapter", fileUrl: null });
+    for (const token of [f.grantAuthorA, f.grantAdmin]) {
+      const idempotencyKey = key("legacy");
+      const read = await callTool(token, UPDATE_TOOL, {
+        episodeId,
+        expectedRevision: await episodeRevision(token, f.draftA, episodeId),
+        title: `${REFUSED_TITLE} ${tag}`,
+        idempotencyKey,
+      });
+      expect([read.errorCode, read.marker, read.result]).toEqual([null, "CONFLICT", { code: "EPISODE_NOT_DRAFT" }]);
+      expect(await episodeRow(episodeId)).toEqual(before);
+      expect(await ledgerRowsOf(f.authorA.id, idempotencyKey)).toHaveLength(0);
+      expect(await ledgerRowsOf(f.admin.id, idempotencyKey)).toHaveLength(0);
+      expectedAudit.push([UPDATE_TOOL, "EPISODE_NOT_DRAFT"]);
+    }
+  }, 30_000);
+
+  it("stays refused with no evidence row to remove: the refusal is the row's own, not something planted next to it", async () => {
+    const episodeId = ids.legacyDraft!;
+    // Nothing of the reader's names it, on the two tables R2 added to that set.
+    expect(await runItemsOf(episodeId)).toHaveLength(0);
+    expect(await stageRowsOf(episodeId)).toHaveLength(0);
+    const read = await callTool(f.grantAuthorA, UPDATE_TOOL, {
+      episodeId,
+      expectedRevision: await episodeRevision(f.grantAuthorA, f.draftA, episodeId),
+      content: `${REFUSED_TITLE} ${tag}`,
+      idempotencyKey: key("legacy-again"),
+    });
+    expect(read.result).toEqual({ code: "EPISODE_NOT_DRAFT" });
+    expectedAudit.push([UPDATE_TOOL, "EPISODE_NOT_DRAFT"]);
+  }, 30_000);
+
+  it("is still the website's to edit, and no update of the website's write path can vouch for it", async () => {
+    const episodeId = ids.legacyDraft!;
+    // The restriction is the plugin's: the website's own write path edits the row as it always did.
+    await db.updateEpisode(episodeId, { content: "เนื้อหาที่เว็บแก้ได้" });
+    expect((await episodeRow(episodeId)).content).toBe("เนื้อหาที่เว็บแก้ได้");
+    // Provenance is decided at birth. An update that carries the column is not an update of it.
+    await db.updateEpisode(episodeId, { draftProvenance: "tracked", title: "ชื่อที่เว็บแก้" } as never);
+    expect(await episodeRow(episodeId)).toMatchObject({ draftProvenance: "untracked", title: "ชื่อที่เว็บแก้", content: "เนื้อหาที่เว็บแก้ได้" });
+    await db.updateEpisode(episodeId, { content: null, title: `ตอน ${numbers[episodeId]} ${tag}` });
+  }, 30_000);
+});
+
+describe("R2 publish run: a legacy run that has no editorial stage", () => {
+  it("every item status refuses the episode - published, publishing, pending, failed or skipped - and the item alone is what refuses", async () => {
+    const episodeId = ids.publishRunStatuses!;
+    const revision = await episodeRevision(f.grantAuthorA, f.draftA, episodeId);
+    const before = await episodeRow(episodeId);
+    const statuses: Array<"published" | "publishing" | "pending" | "failed" | "skipped"> = ["published", "publishing", "pending", "failed", "skipped"];
+    for (const status of statuses) {
+      const runId = await insertLegacyPublishRunItem(episodeId, status);
+      // No stage row anywhere for this episode, and its row says "never published": only the item names it.
+      expect(await stageRowsOf(episodeId)).toHaveLength(0);
+      expect(before).toMatchObject({ publishedAt: null, firstPublishedAt: null });
+      const idempotencyKey = key("run-status");
+      const read = await callTool(f.grantAuthorA, UPDATE_TOOL, { episodeId, expectedRevision: revision, title: `${REFUSED_TITLE} ${tag}`, idempotencyKey });
+      expect([read.errorCode, read.marker, read.result], status).toEqual([null, "CONFLICT", { code: "EPISODE_IN_EDITORIAL_FLOW" }]);
+      expect(await episodeRow(episodeId)).toEqual(before);
+      expect(await ledgerRowsOf(f.authorA.id, idempotencyKey)).toHaveLength(0);
+      expectedAudit.push([UPDATE_TOOL, "EPISODE_IN_EDITORIAL_FLOW"]);
+      await removePublishRun(runId);
+    }
+    // With the run gone the episode is a plain draft again.
+    const applied = await ok(f.grantAuthorA, UPDATE_TOOL, { episodeId, expectedRevision: revision, title: `แก้ได้เมื่อรันหาย ${tag}`, idempotencyKey: key("run-after") });
+    expect(applied).toMatchObject({ episodeId, replayed: false });
+  }, 60_000);
+
+  it("the index InnoDB built for the item's foreign key is there on this engine, and the engine's plan for the guard's read uses it", async () => {
+    const database = getTestDb();
+    const rowsOf = (result: unknown) => (Array.isArray(result) ? result[0] : result) as Array<Record<string, unknown>>;
+    // Every index whose FIRST column is the episode id.
+    const index = rowsOf(
+      await database.execute(
+        sql.raw(
+          "SELECT INDEX_NAME AS indexName, SEQ_IN_INDEX AS position FROM information_schema.STATISTICS " +
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'workspacePublishItems' AND COLUMN_NAME = 'episodeId' AND SEQ_IN_INDEX = 1"
+        )
+      )
+    );
+    expect(index.map(row => [String(row.indexName), Number(row.position)])).toEqual([["wpi_episode_fk", 1]]);
+    // The guard's statement, as the engine would run it.
+    const plan = rowsOf(
+      await database.execute(sql.raw(`EXPLAIN SELECT 1 FROM workspacePublishItems WHERE episodeId = ${ids.publishRunStatuses!} LIMIT 1 FOR UPDATE`))
+    );
+    const pick = (row: Record<string, unknown>, ...names: string[]) => {
+      for (const name of names) if (row[name] !== undefined) return row[name];
+      return undefined;
+    };
+    expect(String(pick(plan[0]!, "key", "KEY"))).toBe("wpi_episode_fk");
+    expect(String(pick(plan[0]!, "type", "TYPE"))).toBe("ref");
+    // A covering lookup of one index entry - not a scan of the table.
+    expect(Number(pick(plan[0]!, "rows", "ROWS"))).toBeLessThanOrEqual(3);
+    expect(String(pick(plan[0]!, "Extra", "extra"))).toContain("Using index");
   }, 30_000);
 });
 
@@ -669,6 +904,95 @@ describe("R1 concurrent mutation: a publish that is committing while the write r
   }, 30_000);
 });
 
+describe("R2 concurrent mutation: a publish run that is writing its item while the write runs", () => {
+  /**
+   * A transaction that has inserted a run and an item for the episode and
+   * holds them. The check is off for the two inserts on purpose: an item
+   * inserted with it on takes a shared lock on the episode row, and the write
+   * would wait for THAT. With it off the write gets its episode row as usual
+   * and is stopped by the guard's own read of the item - the lock R2 added.
+   */
+  async function holdPublishRun(episodeId: number, endsIn: "commit" | "rollback") {
+    let runId = 0;
+    const held = heldTransaction(
+      async tx => {
+        await tx.execute(sql.raw("SET FOREIGN_KEY_CHECKS = 0"));
+        try {
+          runId = insertId(
+            await tx.insert(workspacePublishRuns).values({
+              destinationId: PARENT,
+              snapshotId: PARENT,
+              status: "ready",
+              idempotencyKey: `race-run-${tag}-${episodeId}`,
+            })
+          );
+          await tx.insert(workspacePublishItems).values({
+            runId,
+            itemKey: `legacy-chapter-${episodeId}`,
+            episodeId,
+            sourceSha256: "f".repeat(64),
+            status: "pending",
+          });
+        } finally {
+          await tx.execute(sql.raw("SET FOREIGN_KEY_CHECKS = 1"));
+        }
+      },
+      // A holder that ends in a rollback dies the way a failed run planner does.
+      endsIn === "rollback"
+        ? async () => {
+            throw new Error("the run planner failed and rolled back");
+          }
+        : undefined
+    );
+    await held.locked;
+    return { held, runId };
+  }
+
+  it("the run commits: the write waits for the item, then refuses as EPISODE_IN_EDITORIAL_FLOW", async () => {
+    const episodeId = ids.racePublishRunCommit!;
+    const revision = await episodeRevision(f.grantAuthorA, f.draftA, episodeId);
+    const before = await episodeRow(episodeId);
+    const idempotencyKey = key("race-run");
+    const { held, runId } = await holdPublishRun(episodeId, "commit");
+    const write = callTool(f.grantAuthorA, UPDATE_TOOL, { episodeId, expectedRevision: revision, title: `${REFUSED_TITLE} ${tag}`, idempotencyKey });
+    try {
+      await expectStillPending(write);
+    } finally {
+      held.release();
+      await held.done;
+    }
+    const read = await write;
+    expect([read.errorCode, read.marker, read.result]).toEqual([null, "CONFLICT", { code: "EPISODE_IN_EDITORIAL_FLOW" }]);
+    expect(await episodeRow(episodeId)).toEqual(before);
+    expect(await ledgerRowsOf(f.authorA.id, idempotencyKey)).toHaveLength(0);
+    // The run itself is exactly what the other transaction wrote, and it is still there.
+    expect(await runItemsOf(episodeId)).toHaveLength(1);
+    await removePublishRun(runId);
+    expectedAudit.push([UPDATE_TOOL, "EPISODE_IN_EDITORIAL_FLOW"]);
+  }, 30_000);
+
+  it("the run is rolled back instead: nothing ever named the episode, and the waiting write goes through", async () => {
+    const episodeId = ids.racePublishRunRollback!;
+    const revision = await episodeRevision(f.grantAuthorA, f.draftA, episodeId);
+    const idempotencyKey = key("race-run-rollback");
+    const { held } = await holdPublishRun(episodeId, "rollback");
+    const write = callTool(f.grantAuthorA, UPDATE_TOOL, { episodeId, expectedRevision: revision, title: `แก้ได้เมื่อรันถูกยกเลิก ${tag}`, idempotencyKey });
+    // While the run's transaction lives, the write waits exactly as it does for one that commits.
+    try {
+      await expectStillPending(write);
+    } finally {
+      held.release();
+      await held.done.catch(() => undefined);
+    }
+    const read = await write;
+    expect(read.errorCode).toBeNull();
+    expect(read.result).toMatchObject({ episodeId, replayed: false });
+    expect((await episodeRow(episodeId)).title).toBe(`แก้ได้เมื่อรันถูกยกเลิก ${tag}`);
+    expect(await runItemsOf(episodeId)).toHaveLength(0);
+    expect(await ledgerRowsOf(f.authorA.id, idempotencyKey)).toHaveLength(1);
+  }, 30_000);
+});
+
 // ---------------------------------------------------------------------------
 // 3. the audit trail of the refusals above, and the fingerprint
 // ---------------------------------------------------------------------------
@@ -694,9 +1018,10 @@ describe("R1 safe audit of refused writes", () => {
       return [String(metadata.capability), String(metadata.reason)] as [string, string];
     });
     expect(recorded.sort()).toEqual([...expectedAudit].sort());
-    // Nothing a caller sent, nothing stored: no key, no episode id, no title.
+    // Nothing a caller sent, nothing stored: no key, no episode id, no title - in what the TOOL calls
+    // left behind. (The consent flow's own audit rows are not this suite's: they carry a scope list.)
     const needles = [tag, REFUSED_TITLE, ...Object.values(ids).map(String)];
-    for (const row of rows) {
+    for (const row of rows.filter(entry => entry.eventType === "mcp_tool_denied" || entry.eventType === "mcp_tool_allowed")) {
       for (const needle of needles) expect(row.safeMetadata).not.toContain(needle);
     }
   }, 30_000);
