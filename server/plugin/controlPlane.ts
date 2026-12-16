@@ -50,6 +50,11 @@
 // novel; an author: their own). A pair is bound at most once. Binding is not
 // publishing and edits nothing - the mutation surface grows by exactly these
 // two writes, and the 38 tools before them keep their scopes.
+//
+// 002D-R1 (Access Hardening) narrows what the status read discloses: only an
+// ACTIVE binding's answer carries the novel; for "paused" and "unlinked" it is
+// the binding's metadata and novel null. No tool, scope, argument schema or
+// answer shape changes - still 41 tools and 19 scopes.
 
 export const PLUGIN_PERMISSION_SCOPES = [
   "identity:read",
@@ -341,7 +346,7 @@ export const PLUGIN_CAPABILITIES = {
     requiredScope: "novel:read",
     effect: "READ_ONLY",
     description:
-      "Read the binding of ONE catalog novel in ONE Workspace you can see - whether the novel is part of that Workspace's editorial scope. status: 'active' (bound), 'unlinked' or 'paused' (a binding exists but is closed), or 'none' (never bound). For any status but none the answer carries the binding row (workspaceNovelId, the id the novel's editorial knowledge hangs on), its version, and the novel summarized as novel.get summarizes it. A Workspace you cannot see is NOT_FOUND. An actively bound novel is also listed by novel.list; this tool is how you tell a novel that was unlinked from one that was never bound.",
+      "Read the binding of ONE catalog novel in ONE Workspace you can see - whether the novel is part of that Workspace's editorial scope. status: 'active' (bound), 'unlinked' or 'paused' (a binding exists but is closed), or 'none' (never bound). For any status but none the answer carries the binding row (workspaceNovelId, the id the novel's editorial knowledge hangs on) and its version. The novel itself - title, slug, publicationStatus and storyStatus, summarized as novel.get summarizes it - comes with an ACTIVE binding only. For 'unlinked' and 'paused' novel is null: a closed binding is no longer the Workspace's to show, so no title, slug or current status of that novel is disclosed here; a novel that is in your catalog scope is described by catalog.novel.get. A Workspace you cannot see is NOT_FOUND. An actively bound novel is also listed by novel.list; this tool is how you tell a novel that was unlinked from one that was never bound.",
   },
   "workspace.binding.bind": {
     requiredScope: "workspace:write",
@@ -353,7 +358,7 @@ export const PLUGIN_CAPABILITIES = {
     requiredScope: "workspace:write",
     effect: "MUTATION",
     description:
-      "Unbind ONE catalog novel from ONE Workspace: the binding's status becomes 'unlinked' and the editorial tools no longer reach that novel in that Workspace (novel.list, novel_memory, story data, issues and checkpoints answer NOT_FOUND for it there). Nothing is deleted - the novel, its episodes and every row that hangs on the binding stay, and workspace.binding.bind opens the link again. Same access as workspace.binding.bind: a Workspace you cannot see, or a novel that is not yours or does not exist, is NOT_FOUND; a reviewer or viewer of the Workspace is denied. CONFLICT BINDING_NOT_ACTIVE: the pair is not actively bound (never bound, paused, or already unlinked) - there is nothing to unbind. idempotencyKey: a retry with the same key and the same arguments returns the first answer instead of writing again; the same key with different arguments is CONFLICT IDEMPOTENCY_CONFLICT.",
+      "Unbind ONE catalog novel from ONE Workspace: the binding's status becomes 'unlinked' and the editorial tools no longer reach that novel in that Workspace (novel.list, novel_memory, story data, issues and checkpoints answer NOT_FOUND for it there, and workspace.binding.get no longer describes the novel - its answer is the binding's metadata with novel null). Nothing is deleted - the novel, its episodes and every row that hangs on the binding stay, and workspace.binding.bind opens the link again. Same access as workspace.binding.bind: a Workspace you cannot see, or a novel that is not yours or does not exist, is NOT_FOUND; a reviewer or viewer of the Workspace is denied. CONFLICT BINDING_NOT_ACTIVE: the pair is not actively bound (never bound, paused, or already unlinked) - there is nothing to unbind. idempotencyKey: a retry with the same key and the same arguments returns the first answer instead of writing again; the same key with different arguments is CONFLICT IDEMPOTENCY_CONFLICT.",
   },
 } as const satisfies Record<string, PluginCapabilityDefinition>;
 

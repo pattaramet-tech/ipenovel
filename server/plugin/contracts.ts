@@ -534,7 +534,14 @@ export type PluginWorkspaceBindingResult = {
   status: PluginWorkspaceBindingStatus;
   /** The binding row's version - it moves with every change of its status; null when status is none. */
   version: number | null;
-  /** The novel as novel.get summarizes it; null when status is none. */
+  /**
+   * The novel as novel.get summarizes it - carried by an ACTIVE binding only.
+   * null for "none", "paused" and "unlinked": a closed binding discloses no
+   * title, slug or status of the novel (IPE-PLUGIN-002D-R1). Also null for an
+   * active binding whose novel the read model does not return - the binding
+   * closed, or the Workspace hidden, between the binding read and the novel
+   * read of one call: the answer then fails closed.
+   */
   novel: Omit<PluginNovelSummary, "workspaceNovelId"> | null;
 };
 

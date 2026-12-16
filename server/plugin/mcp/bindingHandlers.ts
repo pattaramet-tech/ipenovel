@@ -5,7 +5,7 @@ import {
   unbindWorkspaceNovel,
   type WorkspaceBindingPrincipal,
 } from "./bindingWrite";
-import { findPluginVisibleWorkspace, findPluginWorkspaceBinding } from "../store";
+import { findPluginVisibleWorkspace, findPluginWorkspaceBinding, findPluginWorkspaceNovel } from "../store";
 import type { PluginWorkspaceBindingResult } from "../contracts";
 import type { WorkspaceBindingBindArgs, WorkspaceBindingGetArgs, WorkspaceBindingUnbindArgs } from "./binding";
 
@@ -17,12 +17,20 @@ import type { WorkspaceBindingBindArgs, WorkspaceBindingGetArgs, WorkspaceBindin
 export type WorkspaceBindingToolDeps = {
   findVisibleWorkspace: typeof findPluginVisibleWorkspace;
   findWorkspaceBinding: typeof findPluginWorkspaceBinding;
+  /** The novel of an ACTIVE binding only (IPE-PLUGIN-002D-R1) - the read model novel.get uses. */
+  findWorkspaceNovel: typeof findPluginWorkspaceNovel;
   bindWorkspaceNovel: typeof bindWorkspaceNovel;
   unbindWorkspaceNovel: typeof unbindWorkspaceNovel;
 };
 
 export function defaultWorkspaceBindingToolDeps(): WorkspaceBindingToolDeps {
-  return { findVisibleWorkspace: findPluginVisibleWorkspace, findWorkspaceBinding: findPluginWorkspaceBinding, bindWorkspaceNovel, unbindWorkspaceNovel };
+  return {
+    findVisibleWorkspace: findPluginVisibleWorkspace,
+    findWorkspaceBinding: findPluginWorkspaceBinding,
+    findWorkspaceNovel: findPluginWorkspaceNovel,
+    bindWorkspaceNovel,
+    unbindWorkspaceNovel,
+  };
 }
 
 /**
@@ -56,8 +64,13 @@ async function answer<T>(run: () => Promise<T>): Promise<EditorialToolStatus<T>>
  * workspace.binding.get: the status of one pair in a Workspace the caller can
  * see. A Workspace that is not visible is NOT_FOUND; a pair without a binding
  * row is the ordinary answer "none" (the novel is then not summarized: an
- * unbound novel is not the Workspace's to show). Every status names the same
- * novel summary novel.get gives for an actively bound one.
+ * unbound novel is not the Workspace's to show).
+ *
+ * IPE-PLUGIN-002D-R1 - what a closed binding discloses. Only an ACTIVE
+ * binding is the Workspace's to show, and only its answer carries the novel,
+ * as the novel summary novel.get gives. For "paused" and "unlinked" the
+ * answer is the binding's METADATA and novel is null: the novel is not even
+ * looked up, so its title, slug and current status cannot reach the caller.
  */
 /** What the read answers for a Workspace the caller cannot see. */
 const NOT_VISIBLE = Symbol("not-visible");
@@ -72,31 +85,28 @@ export async function handleWorkspaceBindingGet(
   const status = await answer(async () => {
     const workspace = await deps.findVisibleWorkspace(args.workspaceId, principal.userId);
     if (!workspace) return NOT_VISIBLE;
+    const pair = { workspaceId: args.workspaceId, novelId: args.novelId };
     const binding = await deps.findWorkspaceBinding(args.workspaceId, args.novelId, principal.userId);
     if (!binding) {
-      return {
-        workspaceId: args.workspaceId,
-        novelId: args.novelId,
-        workspaceNovelId: null,
-        status: "none",
-        version: null,
-        novel: null,
-      } satisfies PluginWorkspaceBindingResult;
+      return { ...pair, workspaceNovelId: null, status: "none", version: null, novel: null } satisfies PluginWorkspaceBindingResult;
     }
+    // A binding that is not active is closed: nothing of its novel is read.
+    const novel = binding.status === "active" ? await deps.findWorkspaceNovel(args.workspaceId, args.novelId, principal.userId) : null;
     return {
-      workspaceId: args.workspaceId,
-      novelId: args.novelId,
+      ...pair,
       workspaceNovelId: binding.workspaceNovelId,
       status: binding.status,
       version: binding.version,
-      novel: {
-        workspaceId: args.workspaceId,
-        novelId: binding.novelId,
-        title: binding.title,
-        slug: binding.slug,
-        publicationStatus: binding.publicationStatus,
-        storyStatus: binding.storyStatus,
-      },
+      novel: novel
+        ? {
+            workspaceId: args.workspaceId,
+            novelId: novel.novelId,
+            title: novel.title,
+            slug: novel.slug,
+            publicationStatus: novel.publicationStatus,
+            storyStatus: novel.storyStatus,
+          }
+        : null,
     } satisfies PluginWorkspaceBindingResult;
   });
   if (status.status === "ok" && status.value === NOT_VISIBLE) return { status: "not_found" };

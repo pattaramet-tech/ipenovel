@@ -5,11 +5,13 @@
 | Branch | `feat/ipe-plugin-workspace-binding` |
 | Worktree | `C:\ai-workspace\ipenovel-plugin-workspace-binding` |
 | Base HEAD | `768ab29bc50c83abf0f0b40b766c6657ff647c64` (main, the merge of PR #187) |
-| Candidate | this commit (local; not pushed) |
+| Candidate | `1e7ae5f01b0d78f0491dec4198ad232982e77658` (the first candidate of 002D; the evidence below is its qualification) |
 | Migration | none - no table, column or index is added |
-| Scope of the stop | Local qualification PASS, candidate commit, evidence for a review diff. Nothing was pushed, merged or deployed; no OAuth credential and no production database was touched |
+| Scope of the stop | Local qualification PASS, candidate commit, evidence for a review diff. At that stop nothing was pushed, merged or deployed; no OAuth credential and no production database was touched |
 
 Every contract choice below is the developer's reading of the ticket: the ticket names no tool, no scope and no code. Section 6 lists each decision with the alternative that was not taken.
+
+**A round followed this document.** IPE-PLUGIN-002D-R1 (`IPE-PLUGIN-002D-R1_ACCESS_HARDENING.md`) narrows what `workspace.binding.get` discloses: only an `active` binding carries the novel, a `paused` or `unlinked` binding answers its metadata with `novel: null`. Statements below that it changes are marked **R1** and describe the current behaviour.
 
 ## What 002D adds
 
@@ -17,7 +19,7 @@ Three tools - 38 become 41 - and one scope - 18 become 19. Nothing that existed 
 
 | Tool | Scope | Effect | Arguments | Answer |
 |---|---|---|---|---|
-| `workspace.binding.get` | `novel:read` | READ_ONLY | `workspaceId`, `novelId` | the pair's binding: `status` (`none`, `active`, `paused` or `unlinked`), `workspaceNovelId`, `version`, and the novel summarized as `novel.get` summarizes it (`null` values when `none`) |
+| `workspace.binding.get` | `novel:read` | READ_ONLY | `workspaceId`, `novelId` | the pair's binding: `status` (`none`, `active`, `paused` or `unlinked`), `workspaceNovelId`, `version`, and - **R1:** for an `active` binding only - the novel summarized as `novel.get` summarizes it; for a `paused` or `unlinked` binding `novel` is `null`, for `none` every value is |
 | `workspace.binding.bind` | `workspace:write` (new) | MUTATION | `workspaceId`, `novelId`, `idempotencyKey` | `workspaceNovelId`, `status: "active"`, `created`, `previousStatus`, `replayed` |
 | `workspace.binding.unbind` | `workspace:write` | MUTATION | `workspaceId`, `novelId`, `idempotencyKey` | `workspaceNovelId`, `status: "unlinked"`, `replayed` |
 
@@ -43,7 +45,7 @@ The state machine is the website's:
 | `active` | writes nothing (`created: false`, `previousStatus: "active"`) | `unlinked`, version + 1 |
 | `unlinked` / `paused` | back to `active`, version + 1, **same row** - no second source, no second ownership | `CONFLICT BINDING_NOT_ACTIVE` |
 
-An unbind closes the link and deletes nothing: the binding row, its source, its ownership, the Story Standards, the Novel Memory, the story data, the issues, the checkpoints and every draft stay. The editorial tools answer `NOT_FOUND` for that novel in that Workspace until it is bound again - and the knowledge is still there when it is (proved in the suite).
+An unbind closes the link and deletes nothing: the binding row, its source, its ownership, the Story Standards, the Novel Memory, the story data, the issues, the checkpoints and every draft stay. The editorial tools answer `NOT_FOUND` for that novel in that Workspace until it is bound again - and the knowledge is still there when it is (proved in the suite). **R1:** the status read no longer describes the novel either; it answers the binding's metadata with `novel: null`.
 
 ## 2. Authorization: two proofs, on locked rows
 
@@ -54,7 +56,7 @@ A binding write needs both, and each is decided on rows the transaction holds - 
 
 Proof 2 is what keeps a binding from crossing accounts: a novel can only be moved by its own author or by an administrator, and only into a Workspace the mover owns or edits.
 
-| Caller | Effective role in the Workspace | The novel | `bind` / `unbind` | `workspace.binding.get` |
+| Caller | Effective role in the Workspace | The novel | `bind` / `unbind` | `workspace.binding.get` (R1: the novel only while the binding is `active`; a closed binding answers its metadata with `novel: null`) |
 |---|---|---|---|---|
 | the Workspace's owner | owner | own (author) / any (admin) | allowed | the binding |
 | a member | editor | own (author) / any (admin) | allowed | the binding |
@@ -71,7 +73,7 @@ Refusals follow the plugin's existing shapes:
 
 The Workspace is decided first. A reviewer or viewer therefore gets the same `WORKSPACE_FORBIDDEN` whether the novel they name exists, is theirs, or is somebody else's: a low-grade member learns nothing about novels (proved).
 
-The status read has no catalog rule, by design. It answers for any pair in a Workspace the caller can see, exactly as `novel.list` and `novel.get` answer for that Workspace's actively bound novels. A pair without a binding row answers `none` with no novel data, so it tells a nonexistent novel and an unbound one apart in nothing.
+The status read has no catalog rule, by design. It answers for any pair in a Workspace the caller can see, exactly as `novel.list` and `novel.get` answer for that Workspace's actively bound novels. A pair without a binding row answers `none` with no novel data, so it tells a nonexistent novel and an unbound one apart in nothing. **R1:** it summarizes the novel only for an actively bound pair; for a `paused` or `unlinked` binding it answers the binding's metadata with `novel: null`, so a novel that left the Workspace's scope leaves its name behind nowhere in that Workspace.
 
 Every refusal of a binding write leaves an audit record - the tool and one fixed reason, never an id, a key or a message - the way a refused 002C write does (`auditRefusedWrite` in `protocol.ts`).
 
@@ -264,7 +266,7 @@ These are outside the ticket.
 - **A novel bound through the plugin has no episode packs** (section 5): the pack tools do not apply to it until Writer Studio stages episodes.
 - **A paused binding cannot be unbound** - the website's rule too; it has to be bound again (back to `active`) first. Nothing in the repository sets a binding to `paused` today.
 - **The scope upgrade is an operator step** (decision 2): existing OAuth clients do not see the two writes until their allowlist is widened and the account re-consents. Until then the tools answer the in-band `INSUFFICIENT_SCOPE` challenge naming `workspace:write`.
-- **The status read shows a Workspace's binding history to every member**, including its viewers: which novels were bound and later unlinked. Before 002D a member saw only the active ones.
+- **The status read shows a Workspace's binding history to every member**, including its viewers: that a binding row exists for a novel id the caller itself names, and its status. **R1:** not which novel it is any more - a closed binding answers no title, slug or status, where the first candidate did. Before 002D a member saw only the active bindings.
 - **One token, one Workspace**: the binding tools are addressed by `workspaceId`; there is no "default Workspace", and none was asked for.
 
 ## 11. What a pull request and a deployment will touch

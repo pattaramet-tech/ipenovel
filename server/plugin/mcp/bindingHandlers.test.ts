@@ -19,16 +19,26 @@ const unused = vi.fn(async () => {
 
 const WORKSPACE = { workspaceId: 5, ownerUserId: 42, name: "Studio", viewerRole: "owner" as const };
 
+/** The binding row's metadata - all that the binding read returns (IPE-PLUGIN-002D-R1). */
 const BINDING = {
   workspaceNovelId: 77,
   novelId: 9,
   status: "active" as const,
   version: 1,
+};
+
+/** The novel of an ACTIVE binding, as the read model of novel.get returns it. */
+const NOVEL = {
+  workspaceNovelId: 77,
+  novelId: 9,
   title: "นิยายตัวอย่าง",
   slug: "novel-9",
   publicationStatus: "archived" as const,
   storyStatus: "ongoing" as const,
 };
+
+/** Every value of the novel that a closed binding must not disclose. */
+const NOVEL_FACTS = ["นิยายตัวอย่าง", "novel-9", "archived", "ongoing"];
 
 function fakeDeps(overrides: Partial<WorkspaceBindingToolDeps> = {}): WorkspaceBindingToolDeps {
   const refuse = vi.fn(async () => {
@@ -38,6 +48,7 @@ function fakeDeps(overrides: Partial<WorkspaceBindingToolDeps> = {}): WorkspaceB
   return {
     findVisibleWorkspace: nothing,
     findWorkspaceBinding: nothing,
+    findWorkspaceNovel: nothing,
     bindWorkspaceNovel: refuse,
     unbindWorkspaceNovel: refuse,
     ...overrides,
@@ -129,6 +140,16 @@ describe("002D tools/list", () => {
       expect(JSON.stringify(schema), name).not.toMatch(/actorUserId|role|status/i);
     }
   });
+
+  it("tells the model what a closed binding discloses: only an active binding carries the novel, and unbinding closes it (IPE-PLUGIN-002D-R1)", () => {
+    const read = toolOf("workspace.binding.get").description;
+    expect(read).toContain("comes with an ACTIVE binding only");
+    expect(read).toContain("For 'unlinked' and 'paused' novel is null");
+    expect(read).toContain("no title, slug or current status of that novel is disclosed");
+    // And where the model may still look for a novel that is its own to read.
+    expect(read).toContain("catalog.novel.get");
+    expect(toolOf("workspace.binding.unbind").description).toContain("workspace.binding.get no longer describes the novel");
+  });
 });
 
 describe("workspace.binding.get over the MCP protocol (deps faked)", () => {
@@ -140,12 +161,14 @@ describe("workspace.binding.get over the MCP protocol (deps faked)", () => {
     expect(String(wire.result?._meta?.["mcp/www_authenticate"])).toContain('scope="novel:read"');
     expect(deps.findVisibleWorkspace).not.toHaveBeenCalled();
     expect(deps.findWorkspaceBinding).not.toHaveBeenCalled();
+    expect(deps.findWorkspaceNovel).not.toHaveBeenCalled();
   });
 
   it("answers the binding with its status, the binding row and the novel summarized as novel.get summarizes it", async () => {
     const deps = fakeDeps({
       findVisibleWorkspace: vi.fn(async () => WORKSPACE),
       findWorkspaceBinding: vi.fn(async () => BINDING),
+      findWorkspaceNovel: vi.fn(async () => NOVEL),
     });
     const { body, audit } = await call("workspace.binding.get", { workspaceId: 5, novelId: 9 }, ["novel:read"], deps);
     const wire = body as Wire;
@@ -168,19 +191,47 @@ describe("workspace.binding.get over the MCP protocol (deps faked)", () => {
     // The ids come from the validated arguments; the caller comes from the token.
     expect(deps.findVisibleWorkspace).toHaveBeenCalledWith(5, 42);
     expect(deps.findWorkspaceBinding).toHaveBeenCalledWith(5, 9, 42);
+    // An ACTIVE binding's novel is read through novel.get's own read model - the same visibility rule twice.
+    expect(deps.findWorkspaceNovel).toHaveBeenCalledTimes(1);
+    expect(deps.findWorkspaceNovel).toHaveBeenCalledWith(5, 9, 42);
     expect(audit.records.map(record => [record.eventType, record.safeMetadata])).toEqual([
       ["mcp_tool_allowed", JSON.stringify({ capability: "workspace.binding.get", reason: "ALLOW" })],
     ]);
   });
 
-  it("tells an unlinked binding from a pair that was never bound - and never summarizes a novel that is not bound", async () => {
-    const linked = fakeDeps({ findVisibleWorkspace: vi.fn(async () => WORKSPACE), findWorkspaceBinding: vi.fn(async () => ({ ...BINDING, status: "unlinked" as const, version: 3 })) });
-    const unlinked = ((await call("workspace.binding.get", { workspaceId: 5, novelId: 9 }, ["novel:read"], linked)).body as Wire).result?.structuredContent;
-    expect(unlinked).toMatchObject({ workspaceId: 5, novelId: 9, workspaceNovelId: 77, status: "unlinked", version: 3, novel: { novelId: 9, title: "นิยายตัวอย่าง" } });
+  it.each(["unlinked", "paused"] as const)(
+    "a %s binding answers the binding's metadata and novel null - the novel is never looked up, so nothing of it reaches the wire (IPE-PLUGIN-002D-R1)",
+    async status => {
+      const deps = fakeDeps({
+        findVisibleWorkspace: vi.fn(async () => WORKSPACE),
+        findWorkspaceBinding: vi.fn(async () => ({ ...BINDING, status, version: 3 })),
+        findWorkspaceNovel: vi.fn(async () => NOVEL),
+      });
+      const { body, wire } = await call("workspace.binding.get", { workspaceId: 5, novelId: 9 }, ["novel:read"], deps);
+      expect((body as Wire).result?.isError).toBe(false);
+      expect((body as Wire).result?.structuredContent).toEqual({ workspaceId: 5, novelId: 9, workspaceNovelId: 77, status, version: 3, novel: null });
+      expect(deps.findWorkspaceNovel).not.toHaveBeenCalled();
+      for (const fact of NOVEL_FACTS) expect(wire, fact).not.toContain(fact);
+    }
+  );
 
-    const never = fakeDeps({ findVisibleWorkspace: vi.fn(async () => WORKSPACE) });
-    const none = ((await call("workspace.binding.get", { workspaceId: 5, novelId: 9 }, ["novel:read"], never)).body as Wire).result?.structuredContent;
-    expect(none).toEqual({ workspaceId: 5, novelId: 9, workspaceNovelId: null, status: "none", version: null, novel: null });
+  it("an active binding whose novel the read model does not return - closed or hidden between the two reads - answers novel null, never a summary from elsewhere", async () => {
+    const deps = fakeDeps({
+      findVisibleWorkspace: vi.fn(async () => WORKSPACE),
+      findWorkspaceBinding: vi.fn(async () => BINDING),
+      findWorkspaceNovel: vi.fn(async () => null),
+    });
+    const { body, wire } = await call("workspace.binding.get", { workspaceId: 5, novelId: 9 }, ["novel:read"], deps);
+    expect((body as Wire).result?.structuredContent).toEqual({ workspaceId: 5, novelId: 9, workspaceNovelId: 77, status: "active", version: 1, novel: null });
+    for (const fact of NOVEL_FACTS) expect(wire, fact).not.toContain(fact);
+  });
+
+  it("tells a binding that was never bound by 'none' - with nulls, and without summarizing the novel", async () => {
+    const never = fakeDeps({ findVisibleWorkspace: vi.fn(async () => WORKSPACE), findWorkspaceNovel: vi.fn(async () => NOVEL) });
+    const { body, wire } = await call("workspace.binding.get", { workspaceId: 5, novelId: 9 }, ["novel:read"], never);
+    expect((body as Wire).result?.structuredContent).toEqual({ workspaceId: 5, novelId: 9, workspaceNovelId: null, status: "none", version: null, novel: null });
+    expect(never.findWorkspaceNovel).not.toHaveBeenCalled();
+    for (const fact of NOVEL_FACTS) expect(wire, fact).not.toContain(fact);
   });
 
   it("a Workspace the caller cannot see is the ordinary NOT_FOUND, audited as a tenant miss, and its binding row is never looked up", async () => {

@@ -5,7 +5,7 @@ import { PLUGIN_WRITE_IDEMPOTENCY_KEY_SCHEMA } from "./catalogDraft";
 // IPE-PLUGIN-002D: the strict tool arguments of the three Workspace Binding
 // tools, and the JSON Schema tools/list advertises for them (DERIVED from the
 // zod arguments, like every tool since 001E). Nothing here reads a database:
-// the write module (workspaceBindingWrite.ts) proves access, replays or
+// the write module (bindingWrite.ts) proves access, replays or
 // refuses, and then changes the binding inside one transaction.
 
 const positiveInt = z.number().int().positive();

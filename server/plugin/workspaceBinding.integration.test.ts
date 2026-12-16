@@ -22,6 +22,10 @@ import { createHash } from "node:crypto";
 //   8. the whole editorial workflow runs through the plugin on a novel it
 //      created itself - and no step publishes, or edits a published episode;
 //   9. nothing here touches an entitlement or financial row.
+//   10. (IPE-PLUGIN-002D-R1) a CLOSED binding - unlinked or paused - discloses
+//       the binding's metadata and nothing of the novel, to every member grade;
+//       access is decided on the rows as they are, after the token was issued;
+//       an idempotency key outlives the server.
 //
 // Every call goes through the real OAuth flow and the real HTTP transport.
 // Only synthetic rows are used, and everything this file created is removed.
@@ -128,6 +132,7 @@ const { callTool, ok } = harness;
 const BIND = "workspace.binding.bind";
 const UNBIND = "workspace.binding.unbind";
 const GET = "workspace.binding.get";
+const WRITES = [BIND, UNBIND] as const;
 
 const createdUserIds: number[] = [];
 const createdNovelIds: number[] = [];
@@ -585,10 +590,11 @@ describe("002D workspace.binding.get", () => {
     });
   });
 
-  it("tells an unlinked binding from a pair that was never bound", async () => {
+  it("tells an unlinked binding from a pair that was never bound - and, since IPE-PLUGIN-002D-R1, no longer describes the novel", async () => {
     await ok(f.grantC, UNBIND, { workspaceId: f.wsA, novelId: f.novelC, idempotencyKey: key("get-unlinked") });
-    const unlinked = await ok(f.grantC, GET, { workspaceId: f.wsA, novelId: f.novelC });
-    expect(unlinked).toMatchObject({ status: "unlinked", workspaceNovelId: expect.any(Number), novel: { novelId: f.novelC } });
+    const read = await callTool(f.grantC, GET, { workspaceId: f.wsA, novelId: f.novelC });
+    expect(read.result).toEqual({ workspaceId: f.wsA, novelId: f.novelC, workspaceNovelId: expect.any(Number), status: "unlinked", version: expect.any(Number), novel: null });
+    for (const undisclosed of [`002D novel C ${tag}`, (await novelRow(f.novelC))!.slug]) expect(read.wire).not.toContain(undisclosed);
     await ok(f.grantC, BIND, { workspaceId: f.wsA, novelId: f.novelC, idempotencyKey: key("get-rebind") });
   });
 
@@ -1102,7 +1108,280 @@ describe("002D integrated editorial workflow - a novel the plugin created, bound
 });
 
 // ---------------------------------------------------------------------------
-// 10. the financial guard
+// 10. IPE-PLUGIN-002D-R1 access hardening: what a closed binding discloses, and
+//     access decided on the rows as they are - after the token was issued
+// ---------------------------------------------------------------------------
+
+describe("002D-R1 a closed binding discloses no novel", () => {
+  /** Every grade that can see wsA - each with the token that was issued to it in beforeAll. */
+  const members = (): Array<[string, string]> => [
+    ["the owner", f.grantA],
+    ["an editor", f.grantC],
+    ["a reviewer", f.grantReviewer],
+    ["a viewer", f.grantViewer],
+    ["an editor whose account has no catalog access", f.grantPlain],
+    ["an administrator who is an editor", f.grantAdminMember],
+  ];
+  /** The editorial reads that address a novel through its binding. */
+  const EDITORIAL_READS = ["novel.get", "novel_memory.get", "story_standards.get", "story_data.list", "issue.list", "review_checkpoint.get"];
+
+  /** A status read that must be a plain answer; the raw response is returned with it. */
+  const answered = async (token: string, target: { workspaceId: number; novelId: number }) => {
+    const read = await callTool(token, GET, target);
+    expect(read, JSON.stringify(read)).toMatchObject({ marker: null, errorCode: null });
+    return read;
+  };
+  const membershipOf = (userId: number) => and(eq(workspaceMembers.workspaceId, f.wsA), eq(workspaceMembers.userId, userId));
+
+  it("active: every member grade reads the novel - unlinked, and paused: every member grade reads the binding's metadata and novel null - bound again: the novel again", async () => {
+    const novel = await insertNovel(f.authorA, "novel closed");
+    const target = { workspaceId: f.wsA, novelId: novel };
+    const row = (await novelRow(novel))!;
+    const facts = [row.title, row.slug, row.publicationStatus, row.storyStatus];
+    const summary = { ...target, title: row.title, slug: row.slug, publicationStatus: row.publicationStatus, storyStatus: row.storyStatus };
+    const bound = await ok(f.grantA, BIND, { ...target, idempotencyKey: key("r1-bind") });
+
+    // Active: the Workspace's to show, for every grade that can see the Workspace.
+    for (const [name, token] of members()) {
+      expect((await answered(token, target)).result, name).toEqual({ ...target, workspaceNovelId: bound.workspaceNovelId, status: "active", version: expect.any(Number), novel: summary });
+    }
+
+    // Unlinked: the binding's metadata alone. On the wire there is no title, no slug and no status of the novel.
+    await ok(f.grantA, UNBIND, { ...target, idempotencyKey: key("r1-unbind") });
+    const closed = {
+      ...target,
+      workspaceNovelId: bound.workspaceNovelId,
+      status: "unlinked",
+      version: (await pairRows(f.wsA, novel)).bindings[0]!.version,
+      novel: null,
+    };
+    for (const [name, token] of members()) {
+      const read = await answered(token, target);
+      expect(read.result, name).toEqual(closed);
+      for (const fact of facts) expect(read.wire, `${name}: ${fact}`).not.toContain(fact);
+    }
+    // The editorial reads are closed with it - for the owner as for anyone.
+    for (const tool of EDITORIAL_READS) expect(await callTool(f.grantA, tool, target), tool).toMatchObject(NOT_FOUND);
+    const listed = (await ok(f.grantViewer, "novel.list", { workspaceId: f.wsA })).novels as Array<{ novelId: number }>;
+    expect(listed.filter(entry => entry.novelId === novel)).toEqual([]);
+
+    // Paused: the same answer with the other status. Nothing in the repository pauses a binding today, so the row is set the way the website's own model would.
+    const db = getTestDb();
+    const bindingId = Number(bound.workspaceNovelId);
+    await db.update(workspaceNovels).set({ status: "paused" }).where(eq(workspaceNovels.id, bindingId));
+    for (const [name, token] of members()) {
+      const read = await answered(token, target);
+      expect(read.result, name).toEqual({ ...closed, status: "paused" });
+      for (const fact of facts) expect(read.wire, `${name}: ${fact}`).not.toContain(fact);
+    }
+    expect(await callTool(f.grantA, "novel.get", target)).toMatchObject(NOT_FOUND);
+    await db.update(workspaceNovels).set({ status: "unlinked" }).where(eq(workspaceNovels.id, bindingId));
+
+    // Bound again: the same row is active, and the novel is the Workspace's to show again.
+    expect(await ok(f.grantA, BIND, { ...target, idempotencyKey: key("r1-rebind") })).toMatchObject({
+      workspaceNovelId: bound.workspaceNovelId,
+      created: false,
+      previousStatus: "unlinked",
+      status: "active",
+    });
+    for (const [name, token] of members()) {
+      expect((await answered(token, target)).result, name).toMatchObject({
+        ...target,
+        workspaceNovelId: bound.workspaceNovelId,
+        status: "active",
+        novel: { novelId: novel, title: row.title, slug: row.slug },
+      });
+    }
+    expect(await ok(f.grantViewer, "novel.get", target)).toMatchObject({ novelId: novel });
+  }, 60_000);
+
+  it("a closed binding is nobody else's business: an account outside the Workspace learns nothing of it, and no title, slug or status of a novel that is not theirs reaches a member", async () => {
+    // Author B's novel, bound into wsA by an administrator who is one of its editors.
+    const novel = await insertNovel(f.authorB, "novel foreign");
+    const target = { workspaceId: f.wsA, novelId: novel };
+    const row = (await novelRow(novel))!;
+    const facts = [row.title, row.slug, row.publicationStatus, row.storyStatus];
+    const bound = await ok(f.grantAdminMember, BIND, { ...target, idempotencyKey: key("r1-foreign-bind") });
+
+    // While the binding is ACTIVE the novel is in the Workspace's editorial scope, as novel.list and novel.get show it to every member. That is the Workspace's own model, and R1 does not change it.
+    expect((await answered(f.grantA, target)).result).toMatchObject({ status: "active", novel: { novelId: novel, title: row.title } });
+    expect(await ok(f.grantViewer, "novel.get", target)).toMatchObject({ novelId: novel });
+
+    await ok(f.grantAdminMember, UNBIND, { ...target, idempotencyKey: key("r1-foreign-unbind") });
+
+    // Closed: a member who has no catalog access to the novel learns only that a binding row exists - whoever they are in the Workspace.
+    for (const [name, token] of members()) {
+      const read = await answered(token, target);
+      expect(read.result, name).toEqual({ ...target, workspaceNovelId: bound.workspaceNovelId, status: "unlinked", version: expect.any(Number), novel: null });
+      for (const fact of facts) expect(read.wire, `${name}: ${fact}`).not.toContain(fact);
+    }
+    // The novel's own author, who is not a member of the Workspace, sees nothing - not even that the binding exists: the same bytes as for a Workspace that does not exist.
+    const gone = await callTool(f.grantB, GET, { workspaceId: await missingWorkspaceId(), novelId: novel });
+    const foreign = await callTool(f.grantB, GET, target);
+    expect(foreign).toMatchObject(NOT_FOUND);
+    expect(foreign.wire).toBe(gone.wire);
+    // The catalog rule keeps the novel from the members there as well, and leaves it with its own author.
+    expect(await callTool(f.grantC, "catalog.novel.get", { novelId: novel })).toMatchObject(NOT_FOUND);
+    expect(await ok(f.grantB, "catalog.novel.get", { novelId: novel })).toMatchObject({ novelId: novel, title: row.title });
+  });
+
+  it("the token issued BEFORE a change of membership decides by the row as it is now: a viewer still reads, a suspended, invited or removed member reads nothing, and nobody below editor writes", async () => {
+    const novel = await insertNovel(f.authorC, "novel demoted read");
+    const target = { workspaceId: f.wsA, novelId: novel };
+    const row = (await novelRow(novel))!;
+    const facts = [row.title, row.slug];
+    const bound = await ok(f.grantC, BIND, { ...target, idempotencyKey: key("r1-late-bind") });
+    const db = getTestDb();
+    const changes = [
+      { name: "demoted to viewer", set: { role: "viewer" as const, status: "active" as const }, visible: true, write: { marker: null, result: null, errorCode: "WORKSPACE_FORBIDDEN" } },
+      { name: "suspended", set: { role: "editor" as const, status: "suspended" as const }, visible: false, write: NOT_FOUND },
+      { name: "left with the invitation open", set: { role: "editor" as const, status: "invited" as const }, visible: false, write: NOT_FOUND },
+      { name: "removed", set: { role: "editor" as const, status: "removed" as const }, visible: false, write: NOT_FOUND },
+    ];
+    let index = 0;
+    try {
+      for (const change of changes) {
+        await db.update(workspaceMembers).set(change.set).where(membershipOf(f.authorC.id));
+        // While the binding is active.
+        if (change.visible) {
+          expect((await answered(f.grantC, target)).result, change.name).toMatchObject({ status: "active", novel: { novelId: novel, title: row.title } });
+        } else {
+          expect(await callTool(f.grantC, GET, target), change.name).toMatchObject(NOT_FOUND);
+        }
+        // An administrator who is an editor of the Workspace - the one account here that may decide both the Workspace and this novel - closes the binding; the same token reads what is left of it.
+        await ok(f.grantAdminMember, UNBIND, { ...target, idempotencyKey: key(`r1-late-unbind-${index}`) });
+        if (change.visible) {
+          const read = await answered(f.grantC, target);
+          expect(read.result, change.name).toEqual({ ...target, workspaceNovelId: bound.workspaceNovelId, status: "unlinked", version: expect.any(Number), novel: null });
+          for (const fact of facts) expect(read.wire, `${change.name}: ${fact}`).not.toContain(fact);
+        } else {
+          expect(await callTool(f.grantC, GET, target), change.name).toMatchObject(NOT_FOUND);
+        }
+        // And writes nothing more, with either tool.
+        for (const tool of WRITES) {
+          expect(await callTool(f.grantC, tool, { ...target, idempotencyKey: key(`r1-late-${tool}-${index}`) }), `${change.name}: ${tool}`).toMatchObject(change.write);
+        }
+        // The same administrator opens it again for the next change.
+        await ok(f.grantAdminMember, BIND, { ...target, idempotencyKey: key(`r1-late-rebind-${index}`) });
+        index += 1;
+      }
+    } finally {
+      await db.update(workspaceMembers).set({ role: "editor", status: "active" }).where(membershipOf(f.authorC.id));
+    }
+    // An editor again: the same token writes again.
+    await ok(f.grantAdminMember, UNBIND, { ...target, idempotencyKey: key("r1-late-final-unbind") });
+    expect(await ok(f.grantC, BIND, { ...target, idempotencyKey: key("r1-late-restored") })).toMatchObject({
+      workspaceNovelId: bound.workspaceNovelId,
+      created: false,
+      previousStatus: "unlinked",
+    });
+  }, 60_000);
+
+  it("the other way round: a viewer promoted to editor writes with the token issued while they were a viewer, and a suspended Workspace answers even its owner nothing until it is back", async () => {
+    const novel = await insertNovel(f.viewerA, "novel promoted");
+    const target = { workspaceId: f.wsA, novelId: novel };
+    const db = getTestDb();
+    // Issued while a viewer: no write.
+    expect(await callTool(f.grantViewer, BIND, { ...target, idempotencyKey: key("r1-promoted-before") })).toMatchObject({ marker: null, result: null, errorCode: "WORKSPACE_FORBIDDEN" });
+    await db.update(workspaceMembers).set({ role: "editor" }).where(membershipOf(f.viewerA.id));
+    try {
+      // Promoted: that same token binds, reads the novel, unbinds, and reads the metadata.
+      expect(await ok(f.grantViewer, BIND, { ...target, idempotencyKey: key("r1-promoted-bind") })).toMatchObject({ created: true });
+      expect((await answered(f.grantViewer, target)).result).toMatchObject({ status: "active", novel: { novelId: novel } });
+      expect(await ok(f.grantViewer, UNBIND, { ...target, idempotencyKey: key("r1-promoted-unbind") })).toMatchObject({ status: "unlinked" });
+      expect((await answered(f.grantViewer, target)).result).toMatchObject({ status: "unlinked", novel: null });
+    } finally {
+      await db.update(workspaceMembers).set({ role: "viewer" }).where(membershipOf(f.viewerA.id));
+    }
+    // A viewer again, that token still in hand: the write is refused and the read is a viewer's read.
+    expect(await callTool(f.grantViewer, BIND, { ...target, idempotencyKey: key("r1-demoted-again") })).toMatchObject({ marker: null, result: null, errorCode: "WORKSPACE_FORBIDDEN" });
+    expect((await answered(f.grantViewer, target)).result).toMatchObject({ status: "unlinked", novel: null });
+
+    // A Workspace that was suspended answers even its owner nothing, until it is active again.
+    const own = await insertWorkspace("late suspended", f.authorA, []);
+    const ownTarget = { workspaceId: own, novelId: novel };
+    await db.update(workspaceWorkspaces).set({ status: "suspended" }).where(eq(workspaceWorkspaces.id, own));
+    expect(await callTool(f.grantA, GET, ownTarget)).toMatchObject(NOT_FOUND);
+    await db.update(workspaceWorkspaces).set({ status: "active" }).where(eq(workspaceWorkspaces.id, own));
+    expect(await ok(f.grantA, GET, ownTarget)).toMatchObject({ status: "none", novel: null });
+  });
+
+  it("a novel that changed hands after the token was issued: its former author decides the binding no more, and once the binding is closed learns nothing of the novel", async () => {
+    const novel = await insertNovel(f.authorC, "novel handed over");
+    const target = { workspaceId: f.wsA, novelId: novel };
+    const row = (await novelRow(novel))!;
+    const bound = await ok(f.grantC, BIND, { ...target, idempotencyKey: key("r1-hands-bind") });
+    const db = getTestDb();
+    // The novel becomes author A's.
+    await db.update(novels).set({ authorUserId: f.authorA.id }).where(eq(novels.id, novel));
+    try {
+      // Still in the Workspace's editorial scope while active, as for any member (above).
+      expect((await answered(f.grantC, target)).result).toMatchObject({ status: "active" });
+      // But its former author - still an editor of the Workspace - cannot move the binding any more: for them the novel is now any other author's.
+      for (const tool of WRITES) {
+        expect(await callTool(f.grantC, tool, { ...target, idempotencyKey: key(`r1-hands-${tool}`) }), tool).toMatchObject(NOT_FOUND);
+      }
+      expect((await pairRows(f.wsA, novel)).bindings[0]).toMatchObject({ id: bound.workspaceNovelId, status: "active" });
+      // The new author, who owns the Workspace, closes it.
+      await ok(f.grantA, UNBIND, { ...target, idempotencyKey: key("r1-hands-unbind") });
+      // And the former author's token reads the binding's metadata - never the novel, here or in the catalog.
+      const read = await answered(f.grantC, target);
+      expect(read.result).toEqual({ ...target, workspaceNovelId: bound.workspaceNovelId, status: "unlinked", version: expect.any(Number), novel: null });
+      for (const fact of [row.title, row.slug]) expect(read.wire).not.toContain(fact);
+      expect(await callTool(f.grantC, "catalog.novel.get", { novelId: novel })).toMatchObject(NOT_FOUND);
+    } finally {
+      await db.update(novels).set({ authorUserId: f.authorC.id }).where(eq(novels.id, novel));
+    }
+  });
+
+  it("an idempotency key outlives the server: a retry after a restart is a replay of the first answer, not a second write", async () => {
+    const novel = await insertNovel(f.authorA, "novel durable");
+    const args = { workspaceId: f.wsA, novelId: novel, idempotencyKey: key("r1-durable") };
+    const first = await ok(f.grantA, BIND, args);
+    expect(await ok(f.grantA, BIND, args)).toEqual({ ...first, replayed: true });
+    const ledgerBefore = await ledgerFor(f.authorA.id, args.idempotencyKey);
+    expect(ledgerBefore).toHaveLength(1);
+
+    // A new server on the same database: nothing a process held in memory survives.
+    await harness.stop();
+    await harness.start();
+    expect(await ok(f.grantA, BIND, args)).toEqual({ ...first, replayed: true });
+    expect((await pairRows(f.wsA, novel)).bindings).toHaveLength(1);
+    expect(await ledgerFor(f.authorA.id, args.idempotencyKey)).toMatchObject(ledgerBefore.map(entry => ({ capability: entry.capability, novelId: entry.novelId, payloadSha256: entry.payloadSha256 })));
+
+    // The same for the other write, across another restart.
+    const unbindArgs = { ...args, idempotencyKey: key("r1-durable-unbind") };
+    const unbound = await ok(f.grantA, UNBIND, unbindArgs);
+    await harness.stop();
+    await harness.start();
+    expect(await ok(f.grantA, UNBIND, unbindArgs)).toEqual({ ...unbound, replayed: true });
+    // And the key still means ONE set of arguments: with another novel it is the conflict it always was, and nothing is bound.
+    const other = await insertNovel(f.authorA, "novel durable other");
+    expect(await callTool(f.grantA, BIND, { ...args, novelId: other })).toMatchObject({ marker: "CONFLICT", errorCode: null, result: { code: "IDEMPOTENCY_CONFLICT" } });
+    expect((await pairRows(f.wsA, other)).bindings).toEqual([]);
+  }, 60_000);
+
+  it("a retry of the key that bound a pair does not undo the unbind that followed: the replay is the first answer again, writes nothing, and names no novel", async () => {
+    const novel = await insertNovel(f.authorA, "novel replay closed");
+    const target = { workspaceId: f.wsA, novelId: novel };
+    const row = (await novelRow(novel))!;
+    const bindArgs = { ...target, idempotencyKey: key("r1-replay-bind") };
+    const bound = await ok(f.grantA, BIND, bindArgs);
+    await ok(f.grantA, UNBIND, { ...target, idempotencyKey: key("r1-replay-unbind") });
+    const rowsBefore = await pairRows(f.wsA, novel);
+
+    // The bind's key, retried after the unbind: the ledger's first answer again, marked as a replay - and the binding stays closed.
+    const read = await callTool(f.grantA, BIND, bindArgs);
+    expect(read.result).toEqual({ ...bound, replayed: true });
+    expect(await pairRows(f.wsA, novel)).toEqual(rowsBefore);
+    expect((await answered(f.grantA, target)).result).toMatchObject({ status: "unlinked", novel: null });
+    // No answer of a binding write names the novel.
+    for (const fact of [row.title, row.slug]) expect(read.wire).not.toContain(fact);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 11. the financial guard
 // ---------------------------------------------------------------------------
 
 describe("002D financial integrity", () => {
