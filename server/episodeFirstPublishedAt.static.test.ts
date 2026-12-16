@@ -122,13 +122,14 @@ describe("the migration that adds the marker and the ledger (IPE-PLUGIN-002C)", 
   const migration = read("drizzle/0084_plugin_catalog_draft.sql");
   const statements = migration.replace(/^--[^\n]*\n/gm, "");
 
-  it("0084 is the journal's last entry, right after 0083, on a contiguous index and a rising clock", () => {
+  it("0084 follows 0083 and 0085 guards rollback, on a contiguous index and a rising clock", () => {
     const tags = journal.entries.map(entry => entry.tag);
     const last = journal.entries.length - 1;
     expect(tags.filter(tag => tag === "0084_plugin_catalog_draft")).toHaveLength(1);
-    expect(tags[last]).toBe("0084_plugin_catalog_draft");
-    expect(tags[last - 1]).toBe("0083_plugin_editorial_intelligence");
-    // The index is the file number and the file number is the position: no gap, nothing after.
+    expect(tags[84]).toBe("0084_plugin_catalog_draft");
+    expect(tags[83]).toBe("0083_plugin_editorial_intelligence");
+    expect(tags[85]).toBe("0085_plugin_draft_rollback_guard");
+    // The index is the file number and the file number is the position: no gap.
     journal.entries.forEach((entry, index) => {
       expect(entry.idx, entry.tag).toBe(index);
       expect(entry.tag, entry.tag).toMatch(new RegExp(`^${String(index).padStart(4, "0")}_`));
@@ -139,6 +140,15 @@ describe("the migration that adds the marker and the ledger (IPE-PLUGIN-002C)", 
       );
     }
     expect(journal.entries[last]!.when).toBe(journal.entries[last - 1]!.when + 1000);
+  });
+
+  it("0085 installs only a forward-compatible, replayable update trigger", () => {
+    const guard = read("drizzle/0085_plugin_draft_rollback_guard.sql").replace(/^--[^\n]*\n/gm, "");
+    expect(guard).toContain("CREATE TRIGGER IF NOT EXISTS ipe_episode_first_published_bu");
+    expect(guard).toContain("BEFORE UPDATE ON episodes");
+    expect(guard).toContain("COALESCE(OLD.firstPublishedAt, NEW.firstPublishedAt");
+    expect(guard).not.toMatch(/\b(?:ALTER TABLE|DROP TRIGGER|DELETE FROM|INSERT INTO|UPDATE episodes SET)\b/i);
+    expect(guard.trim().split(";").filter(s => s.trim())).toHaveLength(1);
   });
 
   it("is the only migration that names the ledger table or adds either column", () => {

@@ -926,6 +926,61 @@ describe("catalog.episode.update_draft", () => {
     expect(await episodeRow(created.episodeId)).toEqual(row);
   });
 
+  it("002E: old writer flag-only publish/unpublish cannot erase tracked publication history", async () => {
+    const created = episodeOf(await ok(f.grantAuthorB, "catalog.episode.create_draft", {
+      novelId: f.draftB, episodeNumber: `rollback-cycle-${tag}`, title: "Rollback cycle", idempotencyKey: key("rollback-create"),
+    }));
+    const target = eq(episodes.id, created.episodeId);
+    expect(await episodeRow(created.episodeId)).toMatchObject({ draftProvenance: "tracked", isPublished: false, firstPublishedAt: null, publishedAt: null });
+    // Exact legacy update shape: the pre-0084 db.updateEpisode sends only the flag.
+    // Do NOT call the current helper, since it would mask the missing trigger.
+    await getTestDb().update(episodes).set({ isPublished: true }).where(target);
+    const marked = (await episodeRow(created.episodeId)).firstPublishedAt;
+    expect(marked).not.toBeNull();
+    await getTestDb().update(episodes).set({ isPublished: false }).where(target);
+    expect((await episodeRow(created.episodeId)).firstPublishedAt).toEqual(marked);
+    await getTestDb().update(episodes).set({ firstPublishedAt: null }).where(target);
+    const before = await episodeRow(created.episodeId);
+    expect(before).toMatchObject({ draftProvenance: "tracked", isPublished: false, publishedAt: null, firstPublishedAt: marked });
+    const ledgerBefore = await ledgerRows(f.authorB.id);
+    const read = await update(created.episodeId, await episodeRevision(f.grantAuthorB, f.draftB, created.episodeId),
+      { title: "Must not change" }, key("rollback-refuse"));
+    expect(read.result).toEqual({ code: "EPISODE_NOT_DRAFT" });
+    expect(await episodeRow(created.episodeId)).toEqual(before);
+    expect(await ledgerRows(f.authorB.id)).toEqual(ledgerBefore);
+  }, 30_000);
+
+  it("002E: a legacy timestamp-only write also leaves irreversible publication evidence", async () => {
+    const created = episodeOf(await ok(f.grantAuthorB, "catalog.episode.create_draft", {
+      novelId: f.draftB, episodeNumber: `rollback-date-${tag}`, title: "Rollback date", idempotencyKey: key("rollback-create"),
+    }));
+    const target = eq(episodes.id, created.episodeId);
+    await getTestDb().update(episodes).set({ publishedAt: new Date("2025-01-01T00:00:00Z") }).where(target);
+    const marked = (await episodeRow(created.episodeId)).firstPublishedAt;
+    expect(marked).not.toBeNull();
+    await getTestDb().update(episodes).set({ publishedAt: null, firstPublishedAt: null }).where(target);
+    expect(await episodeRow(created.episodeId)).toMatchObject({ isPublished: false, publishedAt: null, firstPublishedAt: marked });
+    const read = await update(created.episodeId, await episodeRevision(f.grantAuthorB, f.draftB, created.episodeId),
+      { title: "Must not change" }, key("rollback-refuse"));
+    expect(read.result).toEqual({ code: "EPISODE_NOT_DRAFT" });
+  }, 30_000);
+
+  it("002E: a failed publication transaction does not taint a genuine draft", async () => {
+    const created = episodeOf(await ok(f.grantAuthorB, "catalog.episode.create_draft", {
+      novelId: f.draftB, episodeNumber: `rollback-tx-${tag}`, title: "Rollback transaction", idempotencyKey: key("rollback-create"),
+    }));
+    const before = await episodeRow(created.episodeId);
+    await expect(getTestDb().transaction(async tx => {
+      await tx.update(episodes).set({ isPublished: true }).where(eq(episodes.id, created.episodeId));
+      throw new Error("synthetic rollback");
+    })).rejects.toThrow("synthetic rollback");
+    expect(await episodeRow(created.episodeId)).toEqual(before);
+    const applied = await ok(f.grantAuthorB, "catalog.episode.update_draft", {
+      episodeId: created.episodeId, expectedRevision: created.revision, title: "Still editable", idempotencyKey: key("rollback-edit"),
+    });
+    expect(applied).toMatchObject({ episodeId: created.episodeId, title: "Still editable", replayed: false });
+  }, 30_000);
+
   it("renumbers to a free number, and refuses one the novel holds - exactly or as an alias", async () => {
     await insertEpisode(f.draftB, "900", false);
     const moved = episodeOf(
@@ -1010,7 +1065,7 @@ describe("002C drafts stay drafts, and nothing else was touched", () => {
     const own = await getTestDb().select().from(episodes).where(inArray(episodes.novelId, createdNovelIds));
     expect(own.length).toBeGreaterThan(10);
     // The rows this FILE created or published by hand, through the website's own paths.
-    const byTheWebsite = [`c8-${tag}`, `u2-${tag}`, `u3-${tag}`, "9", "900"];
+    const byTheWebsite = [`rollback-cycle-${tag}`, `rollback-date-${tag}`, `c8-${tag}`, `u2-${tag}`, `u3-${tag}`, "9", "900"];
     for (const row of own) {
       if (byTheWebsite.includes(row.episodeNumber)) continue;
       expect(row.isPublished, row.episodeNumber).toBe(false);
