@@ -109,6 +109,9 @@ describe("payout UI guards",()=>{
     fireEvent.click(button("จัดการรอบปิดงวด"));
     expect(button("ยืนยันปิดงวดที่เลือก").disabled).toBe(true);
     for (const label of ["ยอดขายก่อนส่วนลด", "คูปอง", "ส่วนลดจากแต้ม", "ลูกค้าชำระสุทธิ", "ส่วนแบ่งนักเขียนสุทธิ"]) expect(screen.getByRole("columnheader", { name: label })).toBeTruthy();
+    const periodGuide = screen.getByRole("note", { name: "วิธีอ่านยอดปิดงวด" }).textContent;
+    expect(periodGuide).toContain("ลูกค้าชำระ ฿95 นักเขียนได้ ฿50");
+    expect(periodGuide).toContain("ยอดสะสมต่ำกว่า 100 บาทยกไปงวดถัดไป");
     const readyRow = screen.getByText(/Ready Author/).closest("tr")!;
     const cells = Array.from(readyRow.querySelectorAll("td")).map(td => td.textContent);
     expect(cells.slice(2, 7).map(value => value?.replace(/[^\d.]/g, ""))).toEqual(["50.00", "100.00", "0.00", "5.00", "95.00"]);

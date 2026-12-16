@@ -40,7 +40,11 @@ export default function AdminPayoutPeriods({accountId}:{accountId:number}){
   const fresh=items.length>0&&items.length===Object.keys(selected).length&&items.length<=SETTLEMENT_BULK_LIMIT;
   return <section className="space-y-3 min-w-0" aria-label="จัดการรอบปิดงวด">
     <h2 className="font-semibold">จัดการรอบปิดงวดนักเขียน</h2>
-    <p className="text-xs text-muted-foreground">รอบวันที่ 1–15 และวันที่ 16–สิ้นเดือน (เวลาไทย) · ปิดงวดเพื่อบันทึกใบสรุปรายได้ ไม่ใช่การจ่ายเงิน คูปองและแต้มเป็นภาระเว็บไซต์ ไม่หักฐานส่วนแบ่งนักเขียน · ดูสถานะเข้าเกณฑ์จ่ายและยอดสะสมต่ำกว่า 100 บาทในศูนย์จัดการยอดจ่าย</p>
+    <div className="space-y-1 text-xs text-muted-foreground" role="note" aria-label="วิธีอ่านยอดปิดงวด">
+      <p>รอบวันที่ 1–15 และ 16–สิ้นเดือน (เวลาไทย) ปิดงวดเพื่อบันทึกส่วนแบ่ง ไม่ใช่การโอนเงิน ตรวจยอดพร้อมโอนในศูนย์จัดการยอดจ่าย ยอดสะสมต่ำกว่า 100 บาทยกไปงวดถัดไป</p>
+      <p>คูปองและแต้มเป็นภาระเว็บไซต์ ไม่ลดฐานส่วนแบ่ง เช่น ขาย ฿100 ใช้แต้มลด ฿5 ลูกค้าชำระ ฿95 นักเขียนได้ ฿50 ที่อัตรา 50% ก่อนกลับยอดหรือปรับยอด</p>
+      <p>เมื่ออัปเกรดแพ็ก ฐานขายหักเครดิตจากตอนที่ซื้อไปแล้วก่อนคิดคูปองและแต้ม ยอดลูกค้าชำระสุทธิเป็นยอด ณ ตอนซื้อก่อนคืนเงิน ไม่ใช่ยอดเงินสดรับ</p>
+    </div>
     <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={busy||!d} onClick={()=>d&&changePeriod(d.currentPeriod)}>รอบปัจจุบัน</Button><Button variant="outline" disabled={busy||!d} onClick={()=>d&&changePeriod(d.previousPeriod)}>รอบล่าสุดที่สิ้นสุด</Button></div>
     <div className="grid gap-2 sm:grid-cols-3 items-end">
       <label className="text-sm min-w-0">เดือน<input aria-label="เดือน" className="block w-full rounded border bg-background p-2" type="month" min={SETTLEMENT_PERIOD_MIN} max={SETTLEMENT_PERIOD_MAX} value={currentMonth} disabled={busy} onChange={e=>{reset();setHalf(currentHalf);setMonth(e.target.value)}}/></label>

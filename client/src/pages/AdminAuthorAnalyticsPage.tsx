@@ -289,6 +289,13 @@ export default function AdminAuthorAnalyticsPage() {
           </p>
         )}
 
+        <aside aria-label="วิธีอ่านยอดขาย" className="space-y-1 rounded-lg border bg-muted/30 p-3 text-sm text-muted-foreground">
+          <p><strong className="text-foreground">ยอดลูกค้าชำระสุทธิ</strong> รวมยอดที่ใช้จาก Wallet ซึ่งอาจมีโบนัสจากเว็บ ไม่ใช่ยอดเงินสดที่เว็บรับหรือยอดพร้อมโอน</p>
+          <p><strong className="text-foreground">ยอดขายก่อนส่วนลด</strong> คือราคาก่อนหักคูปองและแต้ม หากอัปเกรดแพ็ก ระบบหักเครดิตจากตอนที่ซื้อไปแล้วก่อนคิดยอดนี้</p>
+          <p>ออเดอร์หลายเรื่องแบ่งคูปองและแต้มตามสัดส่วน ยอดรายเรื่องอาจต่างจากใบปิดงวดเป็นสตางค์เพราะปัดเศษคนละขั้น ถ้าข้อมูลเก่าแยกส่วนลดไม่ได้จะแสดง — ไม่ใช่ศูนย์</p>
+          <p>รายงานอิงวันที่ขายและเจ้าของนิยายปัจจุบัน ใช้ใบปิดงวดยืนยันส่วนแบ่ง และใช้ศูนย์จัดการยอดจ่ายตรวจยอดพร้อมโอน</p>
+        </aside>
+
         {/* IPE-070: admin-only cross-author selector. The options come from
             the grouped report; each row stays keyed by owner id so shared
             pen names never merge. */}
@@ -453,7 +460,7 @@ export default function AdminAuthorAnalyticsPage() {
                           <th className="px-4 py-3 text-left font-semibold">Author</th>
                           <th className="px-4 py-3 text-right font-semibold">Novels</th>
                           <th className="px-4 py-3 text-right font-semibold">Order revenue</th>
-                          <th className="px-4 py-3 text-right font-semibold">Wallet revenue</th>
+                          <th className="px-4 py-3 text-right font-semibold">ยอดที่ใช้จาก Wallet</th>
                           <th className="px-4 py-3 text-right font-semibold">ยอดขายก่อนส่วนลด</th>
                           <th className="px-4 py-3 text-right font-semibold">คูปอง</th>
                           <th className="px-4 py-3 text-right font-semibold">ส่วนลดจากแต้ม</th>
@@ -779,7 +786,6 @@ export default function AdminAuthorAnalyticsPage() {
 
         <p className="text-xs text-muted-foreground">
           Revenue and purchases follow the selected period. Current Wishlists is a current-state count and is not period-filtered.
-          <br />ยอดชำระสุทธิรวมการใช้ Wallet ซื้อเนื้อหา ไม่ใช่ยอดเงินสดรับหรือยอดพร้อมโอน คูปองและแต้มในออเดอร์กระจายตามสัดส่วนของนิยาย หากหลักฐานเดิมแยกประเภทไม่ได้จะแสดง — รายงานนี้อิงวันที่ขายและเจ้าของนิยายปัจจุบัน จึงอาจต่างจากใบปิดงวดที่รวมรายการตกค้างและกลับยอด
           {" "}Custom range ใช้วันปฏิทินไทย (Asia/Bangkok) รวมวันเริ่มต้นและวันสิ้นสุด — เลือกวันเดียวได้ด้วยวันเริ่มเท่ากับวันสิ้นสุด
         </p>
       </div>
