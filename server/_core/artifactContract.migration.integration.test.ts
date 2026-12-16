@@ -36,6 +36,8 @@ import {
  * Databases (disposable, never production):
  *   PREVIEW_TEST_DATABASE_URL  must name exactly ipenovel_preview_pr135.
  *                              DROPPED TO AN EMPTY SCHEMA by this file.
+ *   RESTRICTED_PREVIEW_TEST_DATABASE_URL  fresh loopback-only preview schema
+ *                              for the denied-trigger case. Never reset.
  *   TEST_DATABASE_URL          the integration project's ipenovel_test.
  *
  * Both are gated twice before anything destructive: on the connection string
@@ -68,6 +70,18 @@ if (process.env.IPE_REQUIRE_PREVIEW_TEST_DB === "1" && !previewUrl) {
   );
 }
 if (previewUrl) assertPreviewTestDatabaseUrl(previewUrl);
+
+const restrictedUrl = process.env.RESTRICTED_PREVIEW_TEST_DATABASE_URL?.trim() || undefined;
+if (process.env.IPE_REQUIRE_PREVIEW_TEST_DB === "1" && !restrictedUrl) {
+  throw new Error("CI requires the restricted preview database for the 0085 refusal test.");
+}
+if (restrictedUrl) {
+  assertPreviewTestDatabaseUrl(restrictedUrl);
+  const target = new URL(restrictedUrl);
+  if (target.hostname !== "127.0.0.1" || !previewUrl || target.host === new URL(previewUrl).host) {
+    throw new Error("The restricted preview fixture requires a separate loopback MySQL instance.");
+  }
+}
 
 const hasPreviewDb = Boolean(previewUrl);
 const hasTestDb = Boolean(process.env.TEST_DATABASE_URL);
@@ -166,7 +180,7 @@ async function latestRecordedMigration(conn: mysql.Connection): Promise<number |
  * marker, a build variable or a port, all of which each test sets itself.
  */
 const NOT_INHERITED =
-  /^(DATABASE_URL|TEST_DATABASE_URL|PREVIEW_TEST_DATABASE_URL|TEST_DATABASE_TRANSPORT|IPE_BUILD_TARGET|IPE_REQUIRE_PREVIEW_TEST_DB|DEPLOYMENT_ENVIRONMENT|PREVIEW_DB_FINGERPRINT|PRODUCTION(_STAGING)?_DB_FINGERPRINT|NODE_ENV|PORT)$/;
+  /^(DATABASE_URL|TEST_DATABASE_URL|PREVIEW_TEST_DATABASE_URL|RESTRICTED_PREVIEW_TEST_DATABASE_URL|TEST_DATABASE_TRANSPORT|IPE_BUILD_TARGET|IPE_REQUIRE_PREVIEW_TEST_DB|DEPLOYMENT_ENVIRONMENT|PREVIEW_DB_FINGERPRINT|PRODUCTION(_STAGING)?_DB_FINGERPRINT|NODE_ENV|PORT)$/;
 const inheritedEnv: ChildEnv = Object.fromEntries(
   Object.entries(process.env).filter(([key, value]) => !NOT_INHERITED.test(key) && value !== undefined)
 );
@@ -338,6 +352,38 @@ describe.skipIf(!hasPreviewDb || !hasTestDb).sequential(
       expect(await baseTableCount(preview)).toBe(0);
     }, 120_000);
 
+    it.runIf(restrictedUrl)("0085 refuses to start without trigger privileges and never records a successful migration", async () => {
+      if (!restrictedUrl) throw new Error("missing restricted preview fixture");
+      const conn = await mysql.createConnection(previewConnectionOptions(restrictedUrl));
+      try {
+        const [live] = await conn.query<RowDataPacket[]>(
+          "SELECT DATABASE() AS db, @@GLOBAL.log_bin AS binlog, @@GLOBAL.log_bin_trust_function_creators AS trustCreators"
+        );
+        expect(live[0]).toMatchObject({ db: PREVIEW_EXPECTED_DATABASE, binlog: 1, trustCreators: 0 });
+        // This is a new, empty CI schema. Never reset the restricted database.
+        expect(await baseTableCount(conn)).toBe(0);
+        const run = await bootServerUntilListening(contracted, {
+          ...inheritedEnv,
+          DEPLOYMENT_ENVIRONMENT: "preview",
+          DATABASE_URL: restrictedUrl,
+          PREVIEW_DB_FINGERPRINT: databaseIdentityFingerprint(restrictedUrl),
+        }, { port: await findFreePort() });
+        expect(run.started).toBe(false);
+        expect(run.exitCode).toBe(1);
+        expect(reachedMigrationLock(run.output)).toBe(true);
+        expect(run.output).toContain("code=ER_BINLOG_CREATE_ROUTINE_NEED_SUPER errno=1419");
+        const guard = readMigrationJournal(migrationsFolderOf(contracted))
+          .find(entry => entry.tag === "0085_plugin_draft_rollback_guard");
+        expect(guard).toBeDefined();
+        const recorded = await latestRecordedMigration(conn);
+        expect(recorded).not.toBeNull();
+        expect(recorded!).toBeLessThan(guard!.when);
+        await expectMigrationLockFree(conn);
+      } finally {
+        await closeMysqlConnectionSafely(conn);
+      }
+    }, 240_000);
+
     it("the contracted runner migrates an EMPTY preview database, proving the live identity before the lock", async () => {
       await resetPreviewDatabaseToEmpty(preview, previewUrl);
       const result = runBundledRunner(contracted, { ...inheritedEnv, ...PREVIEW_ENV });
@@ -354,6 +400,14 @@ describe.skipIf(!hasPreviewDb || !hasTestDb).sequential(
 
       const head = Math.max(...readMigrationJournal(migrationsFolderOf(contracted)).map((entry) => entry.when));
       expect(await latestRecordedMigration(preview)).toBe(head);
+      const [triggers] = await preview.query<RowDataPacket[]>(`
+        SELECT TRIGGER_NAME AS name, DEFINER = CURRENT_USER() AS ownDefiner
+        FROM information_schema.TRIGGERS
+        WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = 'episodes'
+          AND TRIGGER_NAME = 'ipe_episode_first_published_bu'
+          AND EVENT_MANIPULATION = 'UPDATE' AND ACTION_TIMING = 'BEFORE'
+      `);
+      expect(triggers).toEqual([{ name: "ipe_episode_first_published_bu", ownDefiner: 1 }]);
       for (const table of ["users", "novels", "episodes", "dailyCheckins", "coupons"]) {
         expect(await tableExists(preview, table), table).toBe(true);
       }

@@ -485,11 +485,22 @@ pnpm exec vitest run -c vitest.integration.config.ts \
   server/_core/artifactContract.migration.integration.test.ts
 ```
 
-The release-gate workflow provisions that database in its own MySQL service
-and sets `IPE_REQUIRE_PREVIEW_TEST_DB=1`, which makes a missing variable a
-failure instead of a skip. None of the artifact tests read the repository's
-`dist/`: every test that boots an executable builds it first, through the
-real `scripts/build-server.mjs`, into its own directory under `dist/`.
+For migration 0085 the successful preview fixture needs the schema-scoped
+`TRIGGER` privilege. CI starts a separate disposable MySQL 8.0 instance
+on loopback with `--skip-log-bin` for this test. It checks the installed
+trigger and its definer. The main MySQL service keeps its default binary
+logging and original account grants. On that service a fresh, empty
+`ipenovel_preview_pr135` schema at `RESTRICTED_PREVIEW_TEST_DATABASE_URL`
+must reject startup at 0085 without recording that migration. This negative
+case requires an empty schema on every run. CI sets `IPE_REQUIRE_PREVIEW_TEST_DB=1`
+to require both fixtures. No application account receives global grants.
+
+These disposable fixtures do not establish deployment privileges. Before
+deploying 0085, verify the target's trigger and binary logging requirements
+separately. Keep the deployment server's backup and replication settings intact.
+
+Each test that boots an executable first builds its own copy with
+`scripts/build-server.mjs` in a dedicated directory under `dist/`.
 
 **Never point `TEST_DATABASE_URL` or `DATABASE_URL` (while running tests)
 at a database whose name doesn't clearly identify it as disposable** (e.g.

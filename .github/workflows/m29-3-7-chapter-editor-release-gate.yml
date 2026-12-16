@@ -78,16 +78,12 @@ jobs:
           server/previewDeployRegressionGate.static.test.ts
 
 
-      # IPE-135-R34A (F03): the REAL migration artifact against real MySQL.
-      # The PR #135 preview guard only accepts its dedicated database, so the
-      # disposable preview database is provisioned here with an account scoped
-      # to that database alone - the least privilege the deployment design
-      # gives the preview app. IPE_REQUIRE_PREVIEW_TEST_DB makes a missing
-      # database a FAILURE of this step, never a silently skipped test file.
-      # Both files build their own artifact through the real build script.
+      # Keep the original limited account on stock MySQL as a refusal case.
+      # The success case needs TRIGGER after 0085. Use a separate, loopback-only
+      # service with no replication and leave the main service's binlog intact.
       - name: Artifact contract migration qualification
         env:
-          PREVIEW_TEST_DATABASE_URL: mysql://ipe_preview_pr135:preview-disposable@127.0.0.1:3306/ipenovel_preview_pr135
+          RESTRICTED_PREVIEW_TEST_DATABASE_URL: mysql://ipe_preview_pr135:preview-disposable@127.0.0.1:3306/ipenovel_preview_pr135
           IPE_REQUIRE_PREVIEW_TEST_DB: "1"
         run: |
           set -euo pipefail
@@ -96,6 +92,28 @@ jobs:
           CREATE USER IF NOT EXISTS 'ipe_preview_pr135'@'%' IDENTIFIED BY 'preview-disposable';
           GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER ON ipenovel_preview_pr135.* TO 'ipe_preview_pr135'@'%';
           SQL
+
+          preview=$(docker run -d --rm -p 127.0.0.1::3306 \
+            -e MYSQL_ROOT_HOST=localhost -e MYSQL_ROOT_PASSWORD=preview-root \
+            mysql:8.0 --skip-log-bin)
+          trap 'docker stop --time 10 "$preview" >/dev/null' EXIT
+          admin=(docker exec -i "$preview" mysql -uroot -ppreview-root)
+          # The image initializes using a temporary server with networking off.
+          for attempt in {1..60}; do
+            if [[ "$("${admin[@]}" -Nse 'SELECT NOT @@GLOBAL.skip_networking AND NOT @@GLOBAL.log_bin' 2>/dev/null)" == 1 ]]; then
+              break
+            fi
+            sleep 1
+          done
+          test "$("${admin[@]}" -Nse 'SELECT NOT @@GLOBAL.skip_networking AND NOT @@GLOBAL.log_bin')" = 1
+          "${admin[@]}" <<'SQL'
+          CREATE DATABASE ipenovel_preview_pr135 CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+          CREATE USER 'ipe_trigger_ci'@'%' IDENTIFIED BY 'preview-disposable';
+          GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER, TRIGGER ON ipenovel_preview_pr135.* TO 'ipe_trigger_ci'@'%';
+          SQL
+          addr=$(docker port "$preview" 3306/tcp)
+          [[ "$addr" =~ ^127\.0\.0\.1:[0-9]+$ ]]
+          export PREVIEW_TEST_DATABASE_URL="mysql://ipe_trigger_ci:preview-disposable@$addr/ipenovel_preview_pr135"
           pnpm exec vitest run -c vitest.integration.config.ts \
             server/_core/artifactContract.migration.integration.test.ts \
             server/_core/startupMigrationBootstrap.integration.test.ts
