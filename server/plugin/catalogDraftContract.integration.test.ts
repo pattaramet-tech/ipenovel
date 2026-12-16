@@ -31,7 +31,7 @@ import { createPluginMcpHarness } from "../test-helpers/pluginMcpHarness";
 const ALL_SCOPES =
   "identity:read workspace:read novel:read pack:read chapter:read draft:read draft:write checker:read checker:run story:read story:write review:read review:write " +
   "catalog:read episode:read episode_content:read " +
-  "catalog:write episode:write";
+  "catalog:write episode:write workspace:write";
 
 const CREATE = "catalog.novel.create_draft";
 const UPDATE = "catalog.novel.update_draft";
@@ -212,7 +212,7 @@ afterAll(async () => {
 describe("R1 tool contract: the five names", () => {
   it("tools/list offers exactly the Approved Specification's names, and none of the names they replace", async () => {
     const names = (await harness.listTools(f.grantAuthorA)).map(tool => String(tool.name));
-    expect(names).toHaveLength(38);
+    expect(names).toHaveLength(41);
     for (const name of SPEC_NAMES) expect(names).toContain(name);
     for (const name of RETIRED_NAMES) expect(names).not.toContain(name);
     expect(names.filter(name => name.startsWith("catalog."))).toHaveLength(CATALOG_TOOL_COUNT);

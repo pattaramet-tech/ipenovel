@@ -151,6 +151,18 @@ import {
 
 /** The real 002C writes - the routes' deps, the same way as the 002B reads. */
 export { defaultCatalogDraftToolDeps } from "./catalogDraftHandlers";
+// IPE-PLUGIN-002D: the Workspace Binding schemas and handlers. The writes
+// themselves live in bindingWrite.ts behind WorkspaceBindingToolDeps.
+import { WORKSPACE_BINDING_TOOL_JSON_SCHEMAS, WORKSPACE_BINDING_TOOL_SCHEMAS, WORKSPACE_BINDING_WRITE_CAPABILITIES, type WorkspaceBindingCapability } from "./binding";
+import {
+  handleWorkspaceBindingBind,
+  handleWorkspaceBindingGet,
+  handleWorkspaceBindingUnbind,
+  type WorkspaceBindingToolDeps,
+} from "./bindingHandlers";
+
+/** The real 002D binding writes - the routes' deps, the same way. */
+export { defaultWorkspaceBindingToolDeps } from "./bindingHandlers";
 
 // Remove the placeholder duplicate import block if the earlier edit left one
 // (getEditorialDraftReadModel etc. were imported from editorialDraft.service
@@ -185,6 +197,8 @@ export type McpDispatchDependencies = {
   catalogTools: CatalogToolDeps;
   /** Catalog Draft Management deps (002C) - the five writes, each one authorized, idempotent, revision-guarded transaction. */
   catalogDraftTools: CatalogDraftToolDeps;
+  /** Workspace Binding deps (002D) - the binding read and the two binding writes, each one authorized on locked rows and idempotent. */
+  workspaceBindingTools: WorkspaceBindingToolDeps;
   /**
    * R4A: URL of the Protected Resource Metadata document the scope challenge
    * points the client at. Absent when no public base URL is configured - the
@@ -452,6 +466,8 @@ export function buildPluginToolsList(): Array<{
   const catalogSchemas = CATALOG_TOOL_JSON_SCHEMAS as Record<CatalogCapability, Record<string, unknown>>;
   // The 002C catalog draft writes are derived the same way.
   const catalogDraftSchemas = CATALOG_DRAFT_TOOL_JSON_SCHEMAS as Record<CatalogDraftCapability, Record<string, unknown>>;
+  // The 002D binding tools too.
+  const bindingSchemas = WORKSPACE_BINDING_TOOL_JSON_SCHEMAS as Record<WorkspaceBindingCapability, Record<string, unknown>>;
   return PLUGIN_V1_ENABLED_CAPABILITIES.map(capability => {
     const requiredScope = PLUGIN_CAPABILITIES[capability].requiredScope;
     return {
@@ -461,7 +477,8 @@ export function buildPluginToolsList(): Array<{
         schemas[capability] ??
         intelligenceSchemas[capability as IntelligenceCapability] ??
         catalogSchemas[capability as CatalogCapability] ??
-        catalogDraftSchemas[capability as CatalogDraftCapability],
+        catalogDraftSchemas[capability as CatalogDraftCapability] ??
+        bindingSchemas[capability as WorkspaceBindingCapability],
       // R4A: the policy sits where the documentation shows it - on the tool,
       // and mirrored under its _meta. Separate arrays: nothing is shared
       // between tools on the wire.
@@ -799,6 +816,32 @@ function pluginToolDispatch(
         return toToolOutcome(await handleCatalogEpisodeBatchCreate(catalogPrincipal, parsed, deps.catalogDraftTools));
       },
     },
+    // ---- IPE-PLUGIN-002D Workspace Binding & Catalog Integration ----
+    // The binding writes get the client id too: their idempotency key is
+    // scoped to the caller (user + OAuth client) as well as the tool.
+    "workspace.binding.get": {
+      argsSchema: WORKSPACE_BINDING_TOOL_SCHEMAS["workspace.binding.get"],
+      run: async args => {
+        const parsed = WORKSPACE_BINDING_TOOL_SCHEMAS["workspace.binding.get"].parse(args);
+        return toToolOutcome(
+          await handleWorkspaceBindingGet({ userId: principal.userId }, parsed, deps.workspaceBindingTools)
+        );
+      },
+    },
+    "workspace.binding.bind": {
+      argsSchema: WORKSPACE_BINDING_TOOL_SCHEMAS["workspace.binding.bind"],
+      run: async args => {
+        const parsed = WORKSPACE_BINDING_TOOL_SCHEMAS["workspace.binding.bind"].parse(args);
+        return toToolOutcome(await handleWorkspaceBindingBind(catalogPrincipal, parsed, deps.workspaceBindingTools));
+      },
+    },
+    "workspace.binding.unbind": {
+      argsSchema: WORKSPACE_BINDING_TOOL_SCHEMAS["workspace.binding.unbind"],
+      run: async args => {
+        const parsed = WORKSPACE_BINDING_TOOL_SCHEMAS["workspace.binding.unbind"].parse(args);
+        return toToolOutcome(await handleWorkspaceBindingUnbind(catalogPrincipal, parsed, deps.workspaceBindingTools));
+      },
+    },
   };
 }
 
@@ -832,7 +875,8 @@ function argumentValidationMessage(capability: string, error: { issues: Readonly
   if (
     !(capability in INTELLIGENCE_TOOL_SCHEMAS) &&
     !(capability in CATALOG_TOOL_SCHEMAS) &&
-    !(capability in CATALOG_DRAFT_TOOL_SCHEMAS)
+    !(capability in CATALOG_DRAFT_TOOL_SCHEMAS) &&
+    !(capability in WORKSPACE_BINDING_TOOL_SCHEMAS)
   ) {
     return "Tool arguments failed validation.";
   }
@@ -927,9 +971,17 @@ async function executeAuthorizedTool(
    * are not recorded, as for every other tool: they are refused before any
    * transaction starts. The other tools keep exactly their three records
    * (allowed, tenant miss, scope).
+   *
+   * IPE-PLUGIN-002D: the two binding writes are recorded the same way - they
+   * change what a Workspace's editorial tools can reach.
    */
   async function auditRefusedWrite(code: string): Promise<void> {
-    if (!(capability in CATALOG_DRAFT_TOOL_SCHEMAS)) return;
+    if (
+      !(capability in CATALOG_DRAFT_TOOL_SCHEMAS) &&
+      !(WORKSPACE_BINDING_WRITE_CAPABILITIES as readonly string[]).includes(capability)
+    ) {
+      return;
+    }
     await audit("mcp_tool_denied", FIXED_AUDIT_REASON.test(code) ? code : "UNCLASSIFIED");
   }
 }

@@ -376,7 +376,7 @@ describe("plugin OAuth 2.1 + PKCE flow (happy path)", () => {
       required: ["workspaceId"],
       additionalProperties: false,
     });
-    // The tools/list surface exposes exactly the 38 tools (001B-001D's 13 + 001E's 13 + 002B's 7 + 002C's 5).
+    // The tools/list surface exposes exactly the 41 tools (001B-001D's 13 + 001E's 13 + 002B's 7 + 002C's 5 + 002D's 3).
     expect([...tools.map(tool => tool.name)].sort()).toEqual(
       [
         "catalog.category.list",
@@ -415,6 +415,9 @@ describe("plugin OAuth 2.1 + PKCE flow (happy path)", () => {
         "story_data.upsert",
         "story_standards.get",
         "story_standards.set",
+        "workspace.binding.bind",
+        "workspace.binding.get",
+        "workspace.binding.unbind",
         "workspace.get",
         "workspace.list",
       ].sort()

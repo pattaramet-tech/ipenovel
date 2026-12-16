@@ -43,6 +43,7 @@ function dispatchDeps(draft: CatalogDraftToolDeps, audit: InMemoryPluginAuditSin
     intelligenceTools: new Proxy({}, { get: () => unused }) as never,
     catalogTools: new Proxy({}, { get: () => unused }) as never,
     catalogDraftTools: draft,
+    workspaceBindingTools: new Proxy({}, { get: () => unused }) as never,
   };
 }
 

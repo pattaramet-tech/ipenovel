@@ -217,10 +217,10 @@ describe("002B tools/list inputSchema", () => {
 
   it("names the three catalog scopes in the registry, after the thirteen existing ones", () => {
     expect(PLUGIN_PERMISSION_SCOPES.slice(13, 16)).toEqual(["catalog:read", "episode:read", "episode_content:read"]);
-    // 002C appends its two write scopes after the 002B reads.
-    expect(PLUGIN_PERMISSION_SCOPES.slice(16)).toEqual(["catalog:write", "episode:write"]);
-    expect(PLUGIN_PERMISSION_SCOPES).toHaveLength(18);
-    expect(Object.keys(PLUGIN_CAPABILITIES)).toHaveLength(38);
+    // 002C appends its two write scopes after the 002B reads; 002D its binding scope after those.
+    expect(PLUGIN_PERMISSION_SCOPES.slice(16)).toEqual(["catalog:write", "episode:write", "workspace:write"]);
+    expect(PLUGIN_PERMISSION_SCOPES).toHaveLength(19);
+    expect(Object.keys(PLUGIN_CAPABILITIES)).toHaveLength(41);
   });
 });
 

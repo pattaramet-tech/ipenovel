@@ -1024,6 +1024,7 @@ function dispatchDeps(catalog: CatalogToolDeps, audit = new InMemoryPluginAuditS
     intelligenceTools: new Proxy({}, { get: () => unused }) as never,
     catalogTools: catalog,
     catalogDraftTools: new Proxy({}, { get: () => unused }) as never,
+    workspaceBindingTools: new Proxy({}, { get: () => unused }) as never,
   };
 }
 

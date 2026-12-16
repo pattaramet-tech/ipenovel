@@ -160,9 +160,11 @@ const CATEGORY_UNKNOWN = "A category id does not exist. List the ids with catalo
 const AUTHOR_NAME_AUTHOR =
   "An author's novels carry the author name of the account. Only an administrator may set the author name of a novel.";
 
-type WriteIdentity = {
+/** The identity of one idempotent write: whose key, for which tool, with which arguments. */
+export type WriteIdentity = {
   principal: CatalogDraftPrincipal;
-  capability: CatalogDraftCapability;
+  /** The tool's name - the ledger namespace of the key. */
+  capability: string;
   idempotencyKey: string;
   payloadSha256: string;
 };
@@ -198,8 +200,11 @@ function replay<T extends { replayed: boolean }>(responseJson: string): T {
  * tool, key). An earlier accepted write with this key is answered from the
  * ledger and nothing is written; a new write runs, and its ledger row commits
  * in the same transaction as the write itself - or not at all.
+ *
+ * IPE-PLUGIN-002D: the workspace binding writes pass through this same
+ * boundary (one ledger, one meaning of a key), with their own tool names.
  */
-async function accepted<T extends { novelId: number; replayed: boolean }>(
+export async function accepted<T extends { novelId: number; replayed: boolean }>(
   identity: WriteIdentity,
   tx: any,
   write: () => Promise<T>

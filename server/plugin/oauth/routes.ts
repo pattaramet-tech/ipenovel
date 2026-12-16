@@ -29,6 +29,7 @@ import {
   defaultEditorialToolDeps,
   defaultIntelligenceToolDeps,
   defaultLoadUserDisplay,
+  defaultWorkspaceBindingToolDeps,
   defaultWorkspaceToolDeps,
   dispatchPluginMcpRequest,
 } from "../mcp/protocol";
@@ -368,6 +369,7 @@ export function registerPluginFoundationRoutes(app: Express) {
           intelligenceTools: defaultIntelligenceToolDeps(),
           catalogTools: defaultCatalogToolDeps(),
           catalogDraftTools: defaultCatalogDraftToolDeps(),
+          workspaceBindingTools: defaultWorkspaceBindingToolDeps(),
         });
         if (outcome.kind === "notification_accepted") {
           res.status(202).end();

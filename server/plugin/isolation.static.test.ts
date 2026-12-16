@@ -130,7 +130,7 @@ describe("plugin read-only HTTP surface lock", () => {
     expect(names.size).toBe(8);
   });
 
-  it("keeps the capability registry at exactly the thirty-eight tools (identity + tenant reads + 001D slice + 001E intelligence + 002B catalog reads + 002C catalog drafts)", () => {
+  it("keeps the capability registry at exactly the forty-one tools (identity + tenant reads + 001D slice + 001E intelligence + 002B catalog reads + 002C catalog drafts + 002D workspace binding)", () => {
     expect([...Object.keys(PLUGIN_CAPABILITIES)].sort()).toEqual(
       [
         "catalog.category.list",
@@ -169,6 +169,9 @@ describe("plugin read-only HTTP surface lock", () => {
         "story_data.upsert",
         "story_standards.get",
         "story_standards.set",
+        "workspace.binding.bind",
+        "workspace.binding.get",
+        "workspace.binding.unbind",
         "workspace.get",
         "workspace.list",
       ].sort()
@@ -182,7 +185,7 @@ describe("plugin read-only HTTP surface lock", () => {
     }
   });
 
-  it("keeps the mutation surface at exactly the two 001D manuscript mutations + the six 001E knowledge writes + the five 002C catalog drafts (002B adds reads only)", () => {
+  it("keeps the mutation surface at exactly the two 001D manuscript mutations + the six 001E knowledge writes + the five 002C catalog drafts + the two 002D binding writes (002B adds reads only)", () => {
     const mutations = Object.entries(PLUGIN_CAPABILITIES).filter(([, definition]) => definition.effect === "MUTATION");
     expect(mutations.map(([name]) => name).sort()).toEqual([
       "catalog.episode.batch_create_drafts",
@@ -198,6 +201,8 @@ describe("plugin read-only HTTP surface lock", () => {
       "review_checkpoint.set",
       "story_data.upsert",
       "story_standards.set",
+      "workspace.binding.bind",
+      "workspace.binding.unbind",
     ]);
   });
 
@@ -241,6 +246,28 @@ describe("plugin read-only HTTP surface lock", () => {
       expect(definition.effect, name).toBe("MUTATION");
       expect(definition.requiredScope, name).toBe(expectedScope[name]);
     }
+  });
+
+  it("the 002D binding tools are one read behind novel:read and two writes behind workspace:write - never a catalog scope", () => {
+    const binding = Object.entries(PLUGIN_CAPABILITIES).filter(([name]) => name.startsWith("workspace.binding."));
+    const expected: Record<string, { scope: string; effect: string }> = {
+      "workspace.binding.get": { scope: "novel:read", effect: "READ_ONLY" },
+      "workspace.binding.bind": { scope: "workspace:write", effect: "MUTATION" },
+      "workspace.binding.unbind": { scope: "workspace:write", effect: "MUTATION" },
+    };
+    expect(binding.map(([name]) => name).sort()).toEqual(Object.keys(expected).sort());
+    for (const [name, definition] of binding) {
+      expect(definition.requiredScope, name).toBe(expected[name]!.scope);
+      expect(definition.effect, name).toBe(expected[name]!.effect);
+    }
+  });
+
+  it("the 002D binding writes reach the Workspace module through novelBindingAccess.service only - the binding is written once, there", () => {
+    const source = fs.readFileSync(path.join(PLUGIN_DIR, "mcp", "bindingWrite.ts"), "utf8");
+    const workspaceImports = source.match(/from\s+["'][^"']*workspace[^"']*["']/gi) ?? [];
+    expect(workspaceImports).toEqual(['from "../../workspace/novelBindingAccess.service"']);
+    // The plugin layer writes no binding table of its own.
+    expect(source).not.toMatch(/\b(insert|update|delete)\(workspace(Novels|ReadOnlyBindings|MigrationRegistry)\)/);
   });
 
   it("never exposes any surface beyond the bounded editorial slice", () => {

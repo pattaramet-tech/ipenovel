@@ -778,6 +778,57 @@ export async function findPluginWorkspaceNovel(
   return rows[0] ?? null;
 }
 
+/**
+ * One binding of a visible workspace, whatever its status - the binding
+ * METADATA of the answer of workspace.binding.get. It carries no column of
+ * the novel (IPE-PLUGIN-002D-R1): a binding that is not active is not the
+ * Workspace's to show, so the novel is never read with it.
+ */
+export type PluginWorkspaceBinding = {
+  workspaceNovelId: number;
+  novelId: number;
+  status: "active" | "paused" | "unlinked";
+  /** The binding row's version: every change of its status moves it. */
+  version: number;
+};
+
+/**
+ * IPE-PLUGIN-002D: the binding row of one pair in a workspace the caller can
+ * see - ACTIVE or not, so an agent can tell a novel that was unlinked from
+ * one that was never bound. Only the binding row's own columns are selected;
+ * the novel of an ACTIVE binding is read by findPluginWorkspaceNovel, the
+ * read model novel.get uses (IPE-PLUGIN-002D-R1). The novels join asks only
+ * that the novel exists, as before: a pair whose novel is gone is "none".
+ * Like every visible-workspace read, an invisible workspace and a pair
+ * without a row both answer null.
+ */
+export async function findPluginWorkspaceBinding(
+  workspaceId: number,
+  novelId: number,
+  userId: number
+): Promise<PluginWorkspaceBinding | null> {
+  const db = await requirePluginDb();
+  const rows = await db
+    .select({
+      workspaceNovelId: workspaceNovels.id,
+      novelId: workspaceNovels.novelId,
+      status: workspaceNovels.status,
+      version: workspaceNovels.version,
+    })
+    .from(workspaceNovels)
+    .innerJoin(
+      workspaceWorkspaces,
+      and(
+        eq(workspaceWorkspaces.id, workspaceNovels.workspaceId),
+        pluginWorkspaceVisibleCondition(userId)
+      )
+    )
+    .innerJoin(novels, eq(novels.id, workspaceNovels.novelId))
+    .where(and(eq(workspaceNovels.workspaceId, workspaceId), eq(workspaceNovels.novelId, novelId)))
+    .limit(1);
+  return rows[0] ? { ...rows[0], version: Number(rows[0].version) } : null;
+}
+
 /** Editorial episode pack = new_episode work item with package saleMode. */
 function pluginPackCondition() {
   return and(

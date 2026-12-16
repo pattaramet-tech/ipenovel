@@ -61,6 +61,13 @@ const idempotencyKey = z
       "the same key with different arguments is a conflict. Use a new key for a new write."
   );
 
+/**
+ * The same key rule for every plugin write that records itself in the write
+ * ledger (IPE-PLUGIN-002D: the workspace binding writes) - one definition of
+ * what a key may look like and what it promises.
+ */
+export const PLUGIN_WRITE_IDEMPOTENCY_KEY_SCHEMA = idempotencyKey;
+
 const expectedRevision = z
   .string()
   .regex(/^[0-9a-f]{64}$/)
