@@ -14,7 +14,7 @@ vi.mock("wouter",()=>({Link:({href,children}:any)=>React.createElement("a",{href
 vi.mock("@/lib/trpc",()=>({trpc:{
   useUtils:()=>({client:{authorPayout:{bulkReview:{mutate:approvalState.review},bulkApprove:{mutate:approvalState.approve},exportTransfer:{mutate:approvalState.export},validateExport:{query:approvalState.validate}}},authorPayout:{queue:{invalidate:vi.fn()},center:{invalidate:vi.fn()},preview:{invalidate:vi.fn()},history:{invalidate:vi.fn()}}}),
   authorRegistration:{
-    settlementPeriodPage:{useQuery:(input:any)=>{periodState.page(input);const periodStart=input.periodStart??"2026-11-16";const canClose=!periodState.open&&periodStart!=="2026-12-01";return {data:{periodStart,periodEnd:"2026-12-01",currentPeriod:"2026-12-01",previousPeriod:"2026-11-16",canClose,schedule:{nextPayoutDate:"2026-12-16"},nextCursor:input.afterId?null:22,rows:input.afterId?[]:[{userId:21,name:"Ready Author",penName:null,status:"ready",settlementId:null,grossSatang:"10000",netSatang:"10000",amountSatang:"5000",saleCount:1,reversalCount:0,adjustmentCount:0,unresolvedAttributionCount:0,blockers:[],expectedDigest:periodState.digest},{userId:22,name:"Held Author",penName:null,status:"held",settlementId:null,grossSatang:"0",netSatang:"0",amountSatang:null,saleCount:null,reversalCount:null,adjustmentCount:null,unresolvedAttributionCount:null,blockers:["SETTLEMENT_BATCH_LIMIT"],expectedDigest:null}]},isFetching:false,isError:false,refetch:vi.fn()}}},
+    settlementPeriodPage:{useQuery:(input:any)=>{periodState.page(input);const periodStart=input.periodStart??"2026-11-16";const canClose=!periodState.open&&periodStart!=="2026-12-01";return {data:{periodStart,periodEnd:"2026-12-01",currentPeriod:"2026-12-01",previousPeriod:"2026-11-16",canClose,schedule:{nextPayoutDate:"2026-12-16"},nextCursor:input.afterId?null:22,rows:input.afterId?[]:[{userId:21,name:"Ready Author",penName:null,status:"ready",settlementId:null,grossSatang:"10000",couponSatang:"0",pointsSatang:"500",netSatang:"9500",amountSatang:"5000",saleCount:1,reversalCount:0,adjustmentCount:0,unresolvedAttributionCount:0,blockers:[],expectedDigest:periodState.digest},{userId:22,name:"Held Author",penName:null,status:"held",settlementId:null,grossSatang:"0",netSatang:"0",amountSatang:null,saleCount:null,reversalCount:null,adjustmentCount:null,unresolvedAttributionCount:null,blockers:["SETTLEMENT_BATCH_LIMIT"],expectedDigest:null}]},isFetching:false,isError:false,refetch:vi.fn()}}},
     settlementBulkClose:{useMutation:()=>({mutate:periodState.bulk,isPending:false})}
   },
   authorPayout:{
@@ -108,6 +108,13 @@ describe("payout UI guards",()=>{
     const view=render(createElement(AdminAuthorPayoutPage));
     fireEvent.click(button("จัดการรอบปิดงวด"));
     expect(button("ยืนยันปิดงวดที่เลือก").disabled).toBe(true);
+    for (const label of ["ยอดขายก่อนส่วนลด", "คูปอง", "ส่วนลดจากแต้ม", "ลูกค้าชำระสุทธิ", "ส่วนแบ่งนักเขียนสุทธิ"]) expect(screen.getByRole("columnheader", { name: label })).toBeTruthy();
+    const periodGuide = screen.getByRole("note", { name: "วิธีอ่านยอดปิดงวด" }).textContent;
+    expect(periodGuide).toContain("ลูกค้าชำระ ฿95 นักเขียนได้ ฿50");
+    expect(periodGuide).toContain("ยอดสะสมต่ำกว่า 100 บาทยกไปงวดถัดไป");
+    const readyRow = screen.getByText(/Ready Author/).closest("tr")!;
+    const cells = Array.from(readyRow.querySelectorAll("td")).map(td => td.textContent);
+    expect(cells.slice(2, 7).map(value => value?.replace(/[^\d.]/g, ""))).toEqual(["50.00", "100.00", "0.00", "5.00", "95.00"]);
     expect((screen.getByLabelText("เลือกนักเขียน 22") as HTMLInputElement).disabled).toBe(true);
     fireEvent.click(button("เลือกพร้อมปิดในหน้านี้"));
     const ack=screen.getByRole("checkbox",{name:/ตรวจ Preview ล่าสุด/});
