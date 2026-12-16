@@ -178,6 +178,7 @@ describe("IPE-070 Author Sales by selected date", () => {
     subtotal: string;
     totalAmount: string;
     discountAmount?: string;
+    pointsDiscountAmount?: string;
     createdAt: Date;
     suffix: string;
   }) {
@@ -186,6 +187,7 @@ describe("IPE-070 Author Sales by selected date", () => {
       userId: buyerId,
       subtotal: input.subtotal,
       discountAmount: input.discountAmount ?? "0.00",
+      pointsDiscountAmount: input.pointsDiscountAmount ?? "0.00",
       totalAmount: input.totalAmount,
       status: "approved",
       paymentStatus: "approved",
@@ -302,6 +304,8 @@ describe("IPE-070 Author Sales by selected date", () => {
       ],
       subtotal: "100.00",
       totalAmount: "80.00",
+      discountAmount: "10.00",
+      pointsDiscountAmount: "10.00",
       createdAt: bangkok("2024-01-15T06:00:00.000Z"),
       suffix: "O7",
     });
@@ -335,6 +339,7 @@ describe("IPE-070 Author Sales by selected date", () => {
       displayName: "Shared Pen",
       novelCount: 2,
       revenue: 210,
+      salesBreakdown: { gross: 23000, coupon: 1000, points: 1000, net: 21000 },
       purchases: 4,
       salesChannels: { orderRevenue: 180, walletRevenue: 30, orderPurchases: 3, walletPurchases: 1 },
     });
@@ -343,6 +348,7 @@ describe("IPE-070 Author Sales by selected date", () => {
       displayName: "Shared Pen",
       novelCount: 1,
       revenue: 205,
+      salesBreakdown: { gross: 25500, coupon: null, points: null, net: 20500 },
       purchases: 2,
       salesChannels: { orderRevenue: 205, walletRevenue: 0, orderPurchases: 2, walletPurchases: 0 },
     });
@@ -366,6 +372,7 @@ describe("IPE-070 Author Sales by selected date", () => {
       totalAuthors: 3,
       totalNovels: 4, // legacy novel excluded
       totalRevenue: 430,
+      salesBreakdown: { gross: 50000, coupon: null, points: null, net: 43000 },
       totalPurchases: 7,
       salesChannels: { orderRevenue: 385, walletRevenue: 45, orderPurchases: 5, walletPurchases: 2 },
     });
@@ -429,6 +436,10 @@ describe("IPE-070 Author Sales by selected date", () => {
     expect(detail.author).toEqual({ userId: adminAId, displayName: "Shared Pen" });
     expect(detail.dateRange).toEqual({ startDate: DAY15, endDate: DAY15 });
     expect(detail.totalRevenue).toBe(210);
+    expect(detail.salesBreakdown).toEqual({ gross: 23000, coupon: 1000, points: 1000, net: 21000 });
+    const splitByNovel = new Map(detail.novels.map(novel => [novel.novelId, novel.salesBreakdown]));
+    expect(splitByNovel.get(novelA1Id)).toEqual({ gross: 17000, coupon: 400, points: 400, net: 16200 });
+    expect(splitByNovel.get(novelA2Id)).toEqual({ gross: 6000, coupon: 600, points: 600, net: 4800 });
     expect(detail.totalPurchases).toBe(4);
     expect(detail.salesChannels).toEqual({
       orderRevenue: 180, walletRevenue: 30, orderPurchases: 3, walletPurchases: 1,

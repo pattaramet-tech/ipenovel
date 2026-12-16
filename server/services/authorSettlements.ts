@@ -191,7 +191,7 @@ export async function authorSettlementPeriodPage(actorAdminId:number,input:{peri
       const v=p.closedAdjustment??p.preview;
       rows.push({...author,settlementId:p.closed?.id??null,
         status:p.closed?"closed" as const:p.preview!.blockers.length?"held" as const:"ready" as const,
-        grossSatang:v?.grossSatang??null,netSatang:v?.netSatang??null,amountSatang:v?.effectiveSettledAuthorSatang??null,
+        grossSatang:v?.grossSatang??null,couponSatang:v?.couponSatang??null,pointsSatang:v?.pointsSatang??null,netSatang:v?.netSatang??null,amountSatang:v?.effectiveSettledAuthorSatang??null,
         saleCount:v?.saleCount??null,reversalCount:v?.reversalCount??null,adjustmentCount:v?.adjustmentCount??null,
         unresolvedAttributionCount:v?.unresolvedAttributionCount??null,
         blockers:p.preview?.blockers??[],expectedDigest:p.closed?null:p.preview?.digest??null});
@@ -201,7 +201,7 @@ export async function authorSettlementPeriodPage(actorAdminId:number,input:{peri
         e instanceof TRPCError&&e.code==="CONFLICT"&&e.message==="SETTLEMENT_BATCH_LIMIT"?e.message:null;
       if(!known)throw e;
       // Never turn an unknown/limited amount into zero.
-      rows.push({...author,settlementId:null,status:"held" as const,grossSatang:null,netSatang:null,amountSatang:null,saleCount:null,reversalCount:null,adjustmentCount:null,unresolvedAttributionCount:null,blockers:[known],expectedDigest:null});
+      rows.push({...author,settlementId:null,status:"held" as const,grossSatang:null,couponSatang:null,pointsSatang:null,netSatang:null,amountSatang:null,saleCount:null,reversalCount:null,adjustmentCount:null,unresolvedAttributionCount:null,blockers:[known],expectedDigest:null});
     }
   }
   return {periodStart,periodEnd:end,currentPeriod,previousPeriod,canClose:canClosePeriod(periodStart,now),schedule:payoutSchedule(now),rows,nextCursor:candidates.length>SETTLEMENT_PAGE_SIZE?visible[visible.length-1].userId:null,payoutReady:false as const};

@@ -33,6 +33,28 @@ function money(value: number) {
   });
 }
 
+type SalesBreakdown = { gross: number; coupon: number | null; points: number | null; net: number };
+
+function breakdownMoney(satang: number | null | undefined) {
+  return satang == null ? "—" : money(satang / 100);
+}
+
+function SalesBreakdownTotals({ values }: { values: SalesBreakdown | undefined }) {
+  return <dl className="space-y-1 text-sm">
+    <div className="flex justify-between gap-2"><dt>ยอดขายก่อนส่วนลด</dt><dd>{breakdownMoney(values?.gross)}</dd></div>
+    <div className="flex justify-between gap-2"><dt>คูปอง</dt><dd>{breakdownMoney(values?.coupon)}</dd></div>
+    <div className="flex justify-between gap-2"><dt>ส่วนลดจากแต้ม</dt><dd>{breakdownMoney(values?.points)}</dd></div>
+  </dl>;
+}
+
+function SalesBreakdownCells({ values }: { values: SalesBreakdown | undefined }) {
+  return <>
+    <td className="px-4 py-3 text-right tabular-nums">{breakdownMoney(values?.gross)}</td>
+    <td className="px-4 py-3 text-right tabular-nums">{breakdownMoney(values?.coupon)}</td>
+    <td className="px-4 py-3 text-right tabular-nums">{breakdownMoney(values?.points)}</td>
+  </>;
+}
+
 // Client-side mirror of the server's strict YYYY-MM-DD validation: JS Date
 // silently normalizes impossible dates (2024-02-30 → March), so each part
 // is re-checked against a UTC probe. The server re-validates everything.
@@ -353,11 +375,12 @@ export default function AdminAuthorAnalyticsPage() {
                 <Card>
                   <CardHeader className="pb-2">
                     <CardTitle className="flex items-center gap-2 text-sm font-medium">
-                      <Wallet className="h-4 w-4" /> Total Revenue
+                      <Wallet className="h-4 w-4" /> ลูกค้าชำระสุทธิ
                     </CardTitle>
                   </CardHeader>
                   <CardContent className="text-2xl font-bold">
                     {money(authorsReportQuery.data?.totals.totalRevenue ?? 0)}
+                    <SalesBreakdownTotals values={authorsReportQuery.data?.totals.salesBreakdown} />
                   </CardContent>
                 </Card>
                 <Card>
@@ -431,7 +454,10 @@ export default function AdminAuthorAnalyticsPage() {
                           <th className="px-4 py-3 text-right font-semibold">Novels</th>
                           <th className="px-4 py-3 text-right font-semibold">Order revenue</th>
                           <th className="px-4 py-3 text-right font-semibold">Wallet revenue</th>
-                          <th className="px-4 py-3 text-right font-semibold">Revenue</th>
+                          <th className="px-4 py-3 text-right font-semibold">ยอดขายก่อนส่วนลด</th>
+                          <th className="px-4 py-3 text-right font-semibold">คูปอง</th>
+                          <th className="px-4 py-3 text-right font-semibold">ส่วนลดจากแต้ม</th>
+                          <th className="px-4 py-3 text-right font-semibold">ลูกค้าชำระสุทธิ</th>
                           <th className="px-4 py-3 text-right font-semibold">Purchases</th>
                         </tr>
                       </thead>
@@ -445,13 +471,14 @@ export default function AdminAuthorAnalyticsPage() {
                             <td className="px-4 py-3 text-right">{author.novelCount}</td>
                             <td className="px-4 py-3 text-right">{money(author.salesChannels.orderRevenue)}</td>
                             <td className="px-4 py-3 text-right">{money(author.salesChannels.walletRevenue)}</td>
+                            <SalesBreakdownCells values={author.salesBreakdown} />
                             <td className="px-4 py-3 text-right font-medium">{money(author.revenue)}</td>
                             <td className="px-4 py-3 text-right">{author.purchases}</td>
                           </tr>
                         ))}
                         {(authorsReportQuery.data?.authors ?? []).length === 0 && (
                           <tr>
-                            <td colSpan={6} className="px-4 py-10 text-center text-muted-foreground">
+                            <td colSpan={9} className="px-4 py-10 text-center text-muted-foreground">
                               ไม่มีนิยายที่ผูกกับ Author ใดในระบบ
                             </td>
                           </tr>
@@ -516,11 +543,12 @@ export default function AdminAuthorAnalyticsPage() {
                 <Card>
                   <CardHeader className="pb-2">
                     <CardTitle className="flex items-center gap-2 text-sm font-medium">
-                      <Wallet className="h-4 w-4" /> Revenue
+                      <Wallet className="h-4 w-4" /> ลูกค้าชำระสุทธิ
                     </CardTitle>
                   </CardHeader>
                   <CardContent className="text-2xl font-bold">
                     {money(authorDetailQuery.data?.totalRevenue ?? 0)}
+                    <SalesBreakdownTotals values={authorDetailQuery.data?.salesBreakdown} />
                   </CardContent>
                 </Card>
                 <Card>
@@ -581,7 +609,10 @@ export default function AdminAuthorAnalyticsPage() {
                       <thead className="border-b bg-muted/50">
                         <tr>
                           <th className="px-4 py-3 text-left font-semibold">Novel</th>
-                          <th className="px-4 py-3 text-right font-semibold">Revenue</th>
+                          <th className="px-4 py-3 text-right font-semibold">ยอดขายก่อนส่วนลด</th>
+                          <th className="px-4 py-3 text-right font-semibold">คูปอง</th>
+                          <th className="px-4 py-3 text-right font-semibold">ส่วนลดจากแต้ม</th>
+                          <th className="px-4 py-3 text-right font-semibold">ลูกค้าชำระสุทธิ</th>
                           <th className="px-4 py-3 text-right font-semibold">Purchases</th>
                           <th className="px-4 py-3 text-right font-semibold">Current Wishlists</th>
                         </tr>
@@ -595,6 +626,7 @@ export default function AdminAuthorAnalyticsPage() {
                                 {novel.publicationStatus} · {novel.storyStatus}
                               </p>
                             </td>
+                            <SalesBreakdownCells values={novel.salesBreakdown} />
                             <td className="px-4 py-3 text-right font-medium">{money(novel.revenue)}</td>
                             <td className="px-4 py-3 text-right">{novel.purchases}</td>
                             <td className="px-4 py-3 text-right">{novel.currentWishlistCount}</td>
@@ -602,7 +634,7 @@ export default function AdminAuthorAnalyticsPage() {
                         ))}
                         {(authorDetailQuery.data?.novels ?? []).length === 0 && (
                           <tr>
-                            <td colSpan={4} className="px-4 py-10 text-center text-muted-foreground">
+                            <td colSpan={7} className="px-4 py-10 text-center text-muted-foreground">
                               Author นี้ไม่มีนิยายผูกกับบัญชี
                             </td>
                           </tr>
@@ -656,10 +688,10 @@ export default function AdminAuthorAnalyticsPage() {
               <Card>
                 <CardHeader className="pb-2">
                   <CardTitle className="flex items-center gap-2 text-sm font-medium">
-                    <Wallet className="h-4 w-4" /> Revenue
+                    <Wallet className="h-4 w-4" /> ลูกค้าชำระสุทธิ
                   </CardTitle>
                 </CardHeader>
-                <CardContent className="text-2xl font-bold">{money(data?.totalRevenue ?? 0)}</CardContent>
+                <CardContent className="text-2xl font-bold">{money(data?.totalRevenue ?? 0)}<SalesBreakdownTotals values={data?.salesBreakdown} /></CardContent>
               </Card>
               <Card>
                 <CardHeader className="pb-2">
@@ -707,7 +739,10 @@ export default function AdminAuthorAnalyticsPage() {
                     <thead className="border-b bg-muted/50">
                       <tr>
                         <th className="px-4 py-3 text-left font-semibold">Novel</th>
-                        <th className="px-4 py-3 text-right font-semibold">Revenue</th>
+                        <th className="px-4 py-3 text-right font-semibold">ยอดขายก่อนส่วนลด</th>
+                          <th className="px-4 py-3 text-right font-semibold">คูปอง</th>
+                          <th className="px-4 py-3 text-right font-semibold">ส่วนลดจากแต้ม</th>
+                          <th className="px-4 py-3 text-right font-semibold">ลูกค้าชำระสุทธิ</th>
                         <th className="px-4 py-3 text-right font-semibold">Purchases</th>
                         <th className="px-4 py-3 text-right font-semibold">Current Wishlists</th>
                       </tr>
@@ -721,14 +756,15 @@ export default function AdminAuthorAnalyticsPage() {
                               {novel.publicationStatus} · {novel.storyStatus}
                             </p>
                           </td>
-                          <td className="px-4 py-3 text-right font-medium">{money(novel.revenue)}</td>
+                          <SalesBreakdownCells values={novel.salesBreakdown} />
+                            <td className="px-4 py-3 text-right font-medium">{money(novel.revenue)}</td>
                           <td className="px-4 py-3 text-right">{novel.purchases}</td>
                           <td className="px-4 py-3 text-right">{novel.currentWishlistCount}</td>
                         </tr>
                       ))}
                       {(data?.novels ?? []).length === 0 && (
                         <tr>
-                          <td colSpan={4} className="px-4 py-10 text-center text-muted-foreground">
+                          <td colSpan={7} className="px-4 py-10 text-center text-muted-foreground">
                             You do not have any novels assigned to this Author account yet.
                           </td>
                         </tr>
@@ -743,6 +779,7 @@ export default function AdminAuthorAnalyticsPage() {
 
         <p className="text-xs text-muted-foreground">
           Revenue and purchases follow the selected period. Current Wishlists is a current-state count and is not period-filtered.
+          <br />ยอดชำระสุทธิรวมการใช้ Wallet ซื้อเนื้อหา ไม่ใช่ยอดเงินสดรับหรือยอดพร้อมโอน คูปองและแต้มในออเดอร์กระจายตามสัดส่วนของนิยาย หากหลักฐานเดิมแยกประเภทไม่ได้จะแสดง — รายงานนี้อิงวันที่ขายและเจ้าของนิยายปัจจุบัน จึงอาจต่างจากใบปิดงวดที่รวมรายการตกค้างและกลับยอด
           {" "}Custom range ใช้วันปฏิทินไทย (Asia/Bangkok) รวมวันเริ่มต้นและวันสิ้นสุด — เลือกวันเดียวได้ด้วยวันเริ่มเท่ากับวันสิ้นสุด
         </p>
       </div>

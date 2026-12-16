@@ -40,7 +40,7 @@ export default function AdminPayoutPeriods({accountId}:{accountId:number}){
   const fresh=items.length>0&&items.length===Object.keys(selected).length&&items.length<=SETTLEMENT_BULK_LIMIT;
   return <section className="space-y-3 min-w-0" aria-label="จัดการรอบปิดงวด">
     <h2 className="font-semibold">จัดการรอบปิดงวดนักเขียน</h2>
-    <p className="text-xs text-muted-foreground">รอบวันที่ 1–15 และวันที่ 16–สิ้นเดือน (เวลาไทย) · ปิดงวดเพื่อบันทึกใบสรุปรายได้ ไม่ใช่การจ่ายเงิน ยอดต่ำกว่า 100 บาทและยอดติดลบใช้กติกา Payout เดิม</p>
+    <p className="text-xs text-muted-foreground">รอบวันที่ 1–15 และวันที่ 16–สิ้นเดือน (เวลาไทย) · ปิดงวดเพื่อบันทึกใบสรุปรายได้ ไม่ใช่การจ่ายเงิน คูปองและแต้มเป็นภาระเว็บไซต์ ไม่หักฐานส่วนแบ่งนักเขียน · ดูสถานะเข้าเกณฑ์จ่ายและยอดสะสมต่ำกว่า 100 บาทในศูนย์จัดการยอดจ่าย</p>
     <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={busy||!d} onClick={()=>d&&changePeriod(d.currentPeriod)}>รอบปัจจุบัน</Button><Button variant="outline" disabled={busy||!d} onClick={()=>d&&changePeriod(d.previousPeriod)}>รอบล่าสุดที่สิ้นสุด</Button></div>
     <div className="grid gap-2 sm:grid-cols-3 items-end">
       <label className="text-sm min-w-0">เดือน<input aria-label="เดือน" className="block w-full rounded border bg-background p-2" type="month" min={SETTLEMENT_PERIOD_MIN} max={SETTLEMENT_PERIOD_MAX} value={currentMonth} disabled={busy} onChange={e=>{reset();setHalf(currentHalf);setMonth(e.target.value)}}/></label>
@@ -53,13 +53,16 @@ export default function AdminPayoutPeriods({accountId}:{accountId:number}){
       <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={busy} onClick={()=>{reset();void q.refetch()}}>โหลด Preview ล่าสุด</Button><Button variant="outline" disabled={busy||!d.canClose||!ready.length} onClick={()=>{setSelected(Object.fromEntries(ready.map(r=>[r.userId,r.expectedDigest!])));setAck(false);setResult(null)}}>เลือกพร้อมปิดในหน้านี้</Button><Button variant="outline" disabled={busy||!Object.keys(selected).length} onClick={reset}>ล้างที่เลือก</Button></div>
       {d.rows.length===0&&<p>ไม่มีนักเขียนหรือประวัติรายได้ในหน้านี้</p>}
       <div className="overflow-x-auto rounded-lg border" role="region" aria-label="ตารางปิดงวดนักเขียน" tabIndex={0}>
-       <table className="w-full min-w-[800px] text-sm">
-        <thead className="bg-muted/50 text-left"><tr><th className="p-3">เลือก / นักเขียน</th><th className="p-3">สถานะ</th><th className="p-3 text-right">ส่วนแบ่งสุทธิ</th><th className="p-3 text-right">ยอดขาย / สุทธิซื้อ</th><th className="p-3">รายละเอียด</th></tr></thead>
+       <table className="w-full min-w-[1050px] text-sm">
+        <thead className="bg-muted/50 text-left"><tr><th className="p-3">เลือก / นักเขียน</th><th className="p-3">สถานะ</th><th className="p-3 text-right">ส่วนแบ่งนักเขียนสุทธิ</th><th className="p-3 text-right">ยอดขายก่อนส่วนลด</th><th className="p-3 text-right">คูปอง</th><th className="p-3 text-right">ส่วนลดจากแต้ม</th><th className="p-3 text-right">ลูกค้าชำระสุทธิ</th><th className="p-3">รายละเอียด</th></tr></thead>
         <tbody className="divide-y">{d.rows.map(r=><tr key={r.userId} className="align-top hover:bg-muted/30">
          <td className="p-3"><label className="flex items-center gap-2 font-medium"><input aria-label={"เลือกนักเขียน "+r.userId} type="checkbox" disabled={busy||!d.canClose||r.status!=="ready"||!r.expectedDigest} checked={!!r.expectedDigest&&selected[r.userId]===r.expectedDigest} onChange={e=>{setAck(false);setResult(null);setSelected(prev=>{const n={...prev};if(e.target.checked&&r.expectedDigest)n[r.userId]=r.expectedDigest;else delete n[r.userId];return n})}}/><span className="break-words">#{r.userId} {r.penName??r.name??"ไม่มีชื่อ"}</span></label></td>
          <td className="p-3">{r.status==="closed"?"ปิดงวดแล้ว #"+r.settlementId:r.status==="ready"?"พร้อมปิดงวด":"พักตรวจสอบ"}</td>
          <td className="p-3 text-right font-semibold tabular-nums whitespace-nowrap">{money(r.amountSatang)}</td>
-         <td className="p-3 text-right tabular-nums whitespace-nowrap">{money(r.grossSatang)} / {money(r.netSatang)}</td>
+         <td className="p-3 text-right tabular-nums whitespace-nowrap">{money(r.grossSatang)}</td>
+         <td className="p-3 text-right tabular-nums whitespace-nowrap">{money(r.couponSatang??null)}</td>
+         <td className="p-3 text-right tabular-nums whitespace-nowrap">{money(r.pointsSatang??null)}</td>
+         <td className="p-3 text-right tabular-nums whitespace-nowrap">{money(r.netSatang)}</td>
          <td className="p-3 text-xs">ขาย {r.saleCount??"—"} · กลับยอด {r.reversalCount??"—"} · ปรับยอด {r.adjustmentCount??"—"}
          {r.unresolvedAttributionCount!==null&&r.unresolvedAttributionCount>0&&<p>รายการยังไม่ระบุผู้รับ: {r.unresolvedAttributionCount}</p>}
          {r.blockers.map(b=><p key={b} className="text-destructive">{labels[b]??b}</p>)}</td>

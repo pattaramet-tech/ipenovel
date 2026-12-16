@@ -1,0 +1,5 @@
+# Author sales breakdown
+
+- **Admin payout → period closure:** Gross, coupon, points and net use the same ledger preview or immutable closed receipt. Author share reflects applicable reversals/adjustments; gross and customer net are at sale time, before refunds. Check eligibility, carry-forward and transfer records separately in the payout center.
+- **Author Analytics:** Amounts follow the existing date filters, current catalog ownership and per-novel rounding. Order discounts are allocated proportionally. If historical header data cannot support a breakdown, both discount columns show unknown. Net includes eligible Wallet spending, not top-ups or a bank-cash-only measure. Analytics are not a payout basis.
+- **Example:** 100 baht sale, 5 baht in points, 50% share: buyer pays 95 baht, author earns 50 baht, and the website retains 45 baht before other costs. A 50 baht unpaid balance carries forward under the existing 100 baht minimum. No schema, ledger, settlement writer or payout guard changes.

@@ -1,3 +1,4 @@
+import { addAuthorSalesBreakdowns, emptyAuthorSalesBreakdown, orderSalesBreakdown, walletSalesBreakdown, type AuthorSalesBreakdown } from "./authorSalesBreakdown";
 import { createHash } from "node:crypto";
 import { SPLIT_MAPPING_DERIVATION } from "../shared/packageSplitMapping";
 import { readOwnedChapterWalletReceipts, readOwnedOrderReceipts } from "./services/purchaseHistory";
@@ -4931,6 +4932,17 @@ export function resolveAuthorSalesRange(
   return resolveDashboardRange(period, month);
 }
 
+// For supported order headers, round at the cumulative after-coupon
+// boundary so gross - coupon - points always reconciles to legacy net.
+// An inconsistent historic header makes the split unknown, not zero.
+function authorOrderBreakdownProjection() {
+  return {
+    grossBeforeDiscount: sql<string>`CAST(COALESCE(SUM(${orderItems.finalPrice}), 0) AS DECIMAL(12,2))`,
+    afterCoupon: sql<string>`CAST(COALESCE(SUM(${orderItems.finalPrice} * CASE WHEN ${orders.subtotal} > 0 THEN (${orders.subtotal} - ${orders.discountAmount}) / ${orders.subtotal} ELSE 0 END), 0) AS DECIMAL(12,2))`,
+    unknownDiscounts: sql<number>`COALESCE(SUM(CASE WHEN ${orders.discountAmount} < 0 OR ${orders.pointsDiscountAmount} < 0 OR ${orders.subtotal} - ${orders.discountAmount} - ${orders.pointsDiscountAmount} <> ${orders.totalAmount} OR (${orders.subtotal} <= 0 AND ${orderItems.finalPrice} <> 0) THEN 1 ELSE 0 END), 0)`,
+  };
+}
+
 /**
  * The author-sales metrics only (no period/month echo) so both the preset
  * path (getAuthorAnalytics) and the explicit-date path
@@ -4943,6 +4955,7 @@ async function buildAuthorAnalytics(authorUserId: number, range: AuthorSalesDate
     return {
       totalNovels: 0,
       totalRevenue: 0,
+      salesBreakdown: emptyAuthorSalesBreakdown,
       totalPurchases: 0,
       currentWishlistCount: 0,
       salesChannels: {
@@ -4960,6 +4973,7 @@ async function buildAuthorAnalytics(authorUserId: number, range: AuthorSalesDate
         storyStatus: string;
         createdAt: Date;
         revenue: number;
+        salesBreakdown: AuthorSalesBreakdown;
         purchases: number;
         currentWishlistCount: number;
         salesChannels: {
@@ -4990,6 +5004,7 @@ async function buildAuthorAnalytics(authorUserId: number, range: AuthorSalesDate
     return {
       totalNovels: 0,
       totalRevenue: 0,
+      salesBreakdown: emptyAuthorSalesBreakdown,
       totalPurchases: 0,
       currentWishlistCount: 0,
       salesChannels: {
@@ -5015,6 +5030,7 @@ async function buildAuthorAnalytics(authorUserId: number, range: AuthorSalesDate
         // order's paid total proportionally across its lines so per-author
         // revenue reconciles with orders.totalAmount (P2, exact-head review
         // a42c647). Zero-subtotal (fully free) orders contribute 0.
+        ...authorOrderBreakdownProjection(),
         revenue: sql<string>`CAST(COALESCE(SUM(${orderItems.finalPrice} * CASE WHEN COALESCE(${orders.subtotal}, 0) > 0 THEN ${orders.totalAmount} / ${orders.subtotal} ELSE 0 END), 0) AS DECIMAL(12,2))`,
         purchases: count(),
       })
@@ -5046,6 +5062,7 @@ async function buildAuthorAnalytics(authorUserId: number, range: AuthorSalesDate
   ]);
 
   const orderByNovel = new Map(orderRows.map((row) => [row.novelId, {
+    breakdown: orderSalesBreakdown(row),
     revenue: Number(row.revenue) || 0,
     purchases: Number(row.purchases) || 0,
   }]));
@@ -5060,9 +5077,10 @@ async function buildAuthorAnalytics(authorUserId: number, range: AuthorSalesDate
   let orderPurchases = 0;
   let walletPurchases = 0;
   let currentWishlistCount = 0;
+  let salesBreakdown = emptyAuthorSalesBreakdown;
 
   const novelMetrics = ownedNovels.map((novel) => {
-    const order = orderByNovel.get(novel.novelId) ?? { revenue: 0, purchases: 0 };
+    const order = orderByNovel.get(novel.novelId) ?? { revenue: 0, purchases: 0, breakdown: emptyAuthorSalesBreakdown };
     const wallet = walletByNovel.get(novel.novelId) ?? { revenue: 0, purchases: 0 };
     const wishlistCount = wishlistByNovel.get(novel.novelId) ?? 0;
     orderRevenue += order.revenue;
@@ -5070,9 +5088,12 @@ async function buildAuthorAnalytics(authorUserId: number, range: AuthorSalesDate
     orderPurchases += order.purchases;
     walletPurchases += wallet.purchases;
     currentWishlistCount += wishlistCount;
+    const breakdown = addAuthorSalesBreakdowns(order.breakdown, walletSalesBreakdown(wallet.revenue));
+    salesBreakdown = addAuthorSalesBreakdowns(salesBreakdown, breakdown);
     return {
       ...novel,
       revenue: order.revenue + wallet.revenue,
+      salesBreakdown: breakdown,
       purchases: order.purchases + wallet.purchases,
       currentWishlistCount: wishlistCount,
       salesChannels: {
@@ -5087,6 +5108,7 @@ async function buildAuthorAnalytics(authorUserId: number, range: AuthorSalesDate
   return {
     totalNovels: ownedNovels.length,
     totalRevenue: orderRevenue + walletRevenue,
+    salesBreakdown,
     totalPurchases: orderPurchases + walletPurchases,
     currentWishlistCount,
     salesChannels: { orderRevenue, walletRevenue, orderPurchases, walletPurchases },
@@ -5151,6 +5173,7 @@ export async function getAuthorSalesByAuthor(range: AuthorSalesDateRange | null)
         totalAuthors: 0,
         totalNovels: 0,
         totalRevenue: 0,
+        salesBreakdown: emptyAuthorSalesBreakdown,
         totalPurchases: 0,
         salesChannels: {
           orderRevenue: 0,
@@ -5164,6 +5187,7 @@ export async function getAuthorSalesByAuthor(range: AuthorSalesDateRange | null)
         displayName: string;
         novelCount: number;
         revenue: number;
+        salesBreakdown: AuthorSalesBreakdown;
         purchases: number;
         salesChannels: {
           orderRevenue: number;
@@ -5189,6 +5213,7 @@ export async function getAuthorSalesByAuthor(range: AuthorSalesDateRange | null)
         // Same order-level discount allocation AND same per-novel
         // DECIMAL(12,2) rounding as getAuthorAnalytics — this cast must
         // happen per novel, before any author-level sum (IPE-070R2).
+        ...authorOrderBreakdownProjection(),
         revenue: sql<string>`CAST(COALESCE(SUM(${orderItems.finalPrice} * CASE WHEN COALESCE(${orders.subtotal}, 0) > 0 THEN ${orders.totalAmount} / ${orders.subtotal} ELSE 0 END), 0) AS DECIMAL(12,2))`,
         purchases: count(),
       })
@@ -5245,6 +5270,7 @@ export async function getAuthorSalesByAuthor(range: AuthorSalesDateRange | null)
   // accumulates its owned novels in.
   type NovelContrib = {
     createdAt: Date;
+    breakdown: AuthorSalesBreakdown;
     orderRevenue: number;
     walletRevenue: number;
     orderPurchases: number;
@@ -5252,7 +5278,7 @@ export async function getAuthorSalesByAuthor(range: AuthorSalesDateRange | null)
   };
   const novelsByAuthor = new Map<number, Map<number, NovelContrib>>();
   const collect = (
-    rows: Array<{ authorUserId: number | null; novelId: number; createdAt: Date; revenue: string; purchases: number }>,
+    rows: Array<{ authorUserId: number | null; novelId: number; createdAt: Date; revenue: string; purchases: number; breakdown: AuthorSalesBreakdown }>,
     channel: "order" | "wallet"
   ) => {
     for (const row of rows) {
@@ -5264,9 +5290,10 @@ export async function getAuthorSalesByAuthor(range: AuthorSalesDateRange | null)
       }
       let contrib = byNovel.get(row.novelId);
       if (!contrib) {
-        contrib = { createdAt: row.createdAt, orderRevenue: 0, walletRevenue: 0, orderPurchases: 0, walletPurchases: 0 };
+        contrib = { createdAt: row.createdAt, breakdown: emptyAuthorSalesBreakdown, orderRevenue: 0, walletRevenue: 0, orderPurchases: 0, walletPurchases: 0 };
         byNovel.set(row.novelId, contrib);
       }
+      contrib.breakdown = addAuthorSalesBreakdowns(contrib.breakdown, row.breakdown);
       const revenue = Number(row.revenue) || 0;
       const purchases = Number(row.purchases) || 0;
       if (channel === "order") {
@@ -5278,8 +5305,8 @@ export async function getAuthorSalesByAuthor(range: AuthorSalesDateRange | null)
       }
     }
   };
-  collect(orderRows as any, "order");
-  collect(walletRows as any, "wallet");
+  collect(orderRows.map(row => ({ ...row, breakdown: orderSalesBreakdown(row) })), "order");
+  collect(walletRows.map(row => ({ ...row, breakdown: walletSalesBreakdown(Number(row.revenue) || 0) })), "wallet");
 
   const normalizeName = (value: string | null | undefined) => {
     const trimmed = String(value ?? "").trim();
@@ -5291,6 +5318,7 @@ export async function getAuthorSalesByAuthor(range: AuthorSalesDateRange | null)
   let totalOrderPurchases = 0;
   let totalWalletPurchases = 0;
   let totalNovels = 0;
+  let totalBreakdown = emptyAuthorSalesBreakdown;
 
   const authors = ownerIds
     .map((authorUserId) => {
@@ -5305,7 +5333,9 @@ export async function getAuthorSalesByAuthor(range: AuthorSalesDateRange | null)
       let walletRevenue = 0;
       let orderPurchases = 0;
       let walletPurchases = 0;
+      let salesBreakdown = emptyAuthorSalesBreakdown;
       for (const [, contrib] of novelContribs) {
+        salesBreakdown = addAuthorSalesBreakdowns(salesBreakdown, contrib.breakdown);
         orderRevenue += contrib.orderRevenue;
         walletRevenue += contrib.walletRevenue;
         orderPurchases += contrib.orderPurchases;
@@ -5317,6 +5347,7 @@ export async function getAuthorSalesByAuthor(range: AuthorSalesDateRange | null)
       totalOrderPurchases += orderPurchases;
       totalWalletPurchases += walletPurchases;
       totalNovels += novelCount;
+      totalBreakdown = addAuthorSalesBreakdowns(totalBreakdown, salesBreakdown);
       // Same effective-name fallback as resolveEffectiveAuthorName: pen
       // name wins, account name is the fallback. A missing/unusable name
       // degrades to a label only — grouping stays by authorUserId.
@@ -5328,6 +5359,7 @@ export async function getAuthorSalesByAuthor(range: AuthorSalesDateRange | null)
         displayName,
         novelCount,
         revenue: orderRevenue + walletRevenue,
+        salesBreakdown,
         purchases: orderPurchases + walletPurchases,
         salesChannels: {
           orderRevenue,
@@ -5349,6 +5381,7 @@ export async function getAuthorSalesByAuthor(range: AuthorSalesDateRange | null)
       totalAuthors: authors.length,
       totalNovels,
       totalRevenue: totalOrderRevenue + totalWalletRevenue,
+      salesBreakdown: totalBreakdown,
       totalPurchases: totalOrderPurchases + totalWalletPurchases,
       salesChannels: {
         orderRevenue: totalOrderRevenue,
