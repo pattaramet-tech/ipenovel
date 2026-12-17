@@ -557,6 +557,10 @@ describe("build pipeline wiring", () => {
     expect(workflow).toMatch(
       /GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER ON `?ipenovel_preview_pr135`?\.\* TO 'ipe_preview_pr135'@'%';/
     );
+    expect(workflow).toContain("RESTRICTED_PREVIEW_TEST_DATABASE_URL:");
+    expect(workflow).toContain("export PREVIEW_TEST_DATABASE_URL=");
+    expect(workflow).toContain("GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER, TRIGGER ON ipenovel_preview_pr135.* TO 'ipe_trigger_ci'@'%';");
+    expect(workflow).not.toMatch(/GRANT[^;]*\bSUPER\b|SET\s+GLOBAL\s+log_bin_trust_function_creators/i);
     // Unknown target through the REAL pipeline: Vite must never start, and the contracted artifact built just before must survive untouched.
     expect(workflow).toMatch(/IPE_BUILD_TARGET=not-a-known-target pnpm build/);
     expect(workflow).toContain("Vite must not start for an unknown IPE_BUILD_TARGET");
