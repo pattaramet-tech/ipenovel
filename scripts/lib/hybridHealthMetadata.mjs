@@ -10,6 +10,19 @@ const triggers = [
   ["hh_metadata_au", "AFTER UPDATE", `BEGIN DELETE FROM hybridHealthMetadata WHERE id=OLD.id AND OLD.id<>NEW.id; ${upsertNew}; END`],
   ["hh_metadata_ai", "AFTER INSERT", upsertNew],
 ];
+// IPE-PLUGIN-002E-R5: triggers on `episodes` that belong to committed
+// migrations, not to the shadow model. Each is accepted only as this exact
+// definition - name, table, timing, event and statement, compared like the
+// triggers above - so an unknown or altered trigger on the source table is
+// still refused. 0085_plugin_draft_rollback_guard keeps the proof of a first
+// publication across an application rollback; it writes no metadata.
+// hybridHealthMetadataOperator.test.ts pins the statement to the migration file.
+const sourceTriggerDefinitions = [
+  ["ipe_episode_first_published_bu", "BEFORE UPDATE", "SET NEW.firstPublishedAt = CASE WHEN OLD.draftProvenance = 'tracked' OR NEW.draftProvenance = 'tracked' THEN COALESCE(OLD.firstPublishedAt, NEW.firstPublishedAt, CASE WHEN OLD.isPublished = 1 OR NEW.isPublished = 1 OR OLD.publishedAt IS NOT NULL OR NEW.publishedAt IS NOT NULL THEN CURRENT_TIMESTAMP ELSE NULL END) ELSE NEW.firstPublishedAt END"],
+];
+// An accepted name is watched on every table, as the three above always
+// were: the name on another table is a mismatch, never a stranger to ignore.
+const watchedNames = [...triggers, ...sourceTriggerDefinitions].map(t => `'${t[0]}'`).join(",");
 
 // Preserve quoted literal contents and token boundaries during comparison.
 export function normalizeTriggerSql(value) {
@@ -68,20 +81,25 @@ export async function inspectHybridHealthSchema(connection, requireInstalled = f
     }
     const [constraints]=await connection.query("SELECT TABLE_NAME AS tbl,CONSTRAINT_NAME AS name,CONSTRAINT_TYPE AS kind FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('hybridHealthMetadata','hybridHealthMetadataState')");
     if(constraints.some(c=>c.kind!=="PRIMARY KEY"||c.name!=="PRIMARY"))throw new Error("Unexpected shadow constraint");
-    const [actualTriggers]=await connection.query("SELECT TRIGGER_NAME AS name,ACTION_TIMING AS timing,EVENT_MANIPULATION AS event,EVENT_OBJECT_TABLE AS tbl,ACTION_STATEMENT AS statement FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND (EVENT_OBJECT_TABLE IN ('episodes','hybridHealthMetadata','hybridHealthMetadataState') OR TRIGGER_NAME IN ('hh_metadata_ai','hh_metadata_au','hh_metadata_ad'))");
+    const [actualTriggers]=await connection.query(`SELECT TRIGGER_NAME AS name,ACTION_TIMING AS timing,EVENT_MANIPULATION AS event,EVENT_OBJECT_TABLE AS tbl,ACTION_STATEMENT AS statement FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND (EVENT_OBJECT_TABLE IN ('episodes','hybridHealthMetadata','hybridHealthMetadataState') OR TRIGGER_NAME IN (${watchedNames}))`);
+    const accepted=[...triggers,...sourceTriggerDefinitions];
     for(const row of actualTriggers) {
-      const expected=triggers.find(t=>t[0]===row.name);
+      const expected=accepted.find(t=>t[0]===row.name);
       if(!expected||row.tbl!=="episodes"||row.timing+" "+row.event!==expected[1]||normalizeTriggerSql(row.statement)!==normalizeTriggerSql(expected[2])) throw new Error("Unexpected or mismatched metadata/source trigger");
     }
+    // Only the shadow model's own three triggers make an installation; an
+    // accepted migration trigger never counts in their place.
+    const metadataTriggers=actualTriggers.filter(row=>triggers.some(t=>t[0]===row.name));
+    const acceptedSourceTriggers=actualTriggers.filter(row=>sourceTriggerDefinitions.some(t=>t[0]===row.name)).map(row=>row.name);
     let state=null;
     if(engines.has("hybridHealthMetadataState")){
       const [rows]=await connection.query("SELECT id,lastEpisodeId,complete,version FROM hybridHealthMetadataState LIMIT 2");
       if(rows.length>1||rows.some(r=>Number(r.id)!==1||Number(r.version)!==1||!Number.isSafeInteger(Number(r.lastEpisodeId))||Number(r.lastEpisodeId)<0||![0,1].includes(Number(r.complete)))) throw new Error("Invalid metadata state");
       state=rows[0]??null;
-      if(state&&actualTriggers.length!==3) throw new Error("Initialized metadata trigger missing");
+      if(state&&metadataTriggers.length!==3) throw new Error("Initialized metadata trigger missing");
     }
-    if(requireInstalled&&(!state||actualTriggers.length!==3||!engines.has("hybridHealthMetadata"))) throw new Error("Metadata installation incomplete");
-    return {installed:!!state,complete:Number(state?.complete)===1,cursor:Number(state?.lastEpisodeId??0),triggerCount:actualTriggers.length};
+    if(requireInstalled&&(!state||metadataTriggers.length!==3||!engines.has("hybridHealthMetadata"))) throw new Error("Metadata installation incomplete");
+    return {installed:!!state,complete:Number(state?.complete)===1,cursor:Number(state?.lastEpisodeId??0),triggerCount:metadataTriggers.length,sourceTriggers:acceptedSourceTriggers};
 }
 
 // Version 1 is immutable. Never replace live triggers or reset a checkpoint.
