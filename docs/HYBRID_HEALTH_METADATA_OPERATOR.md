@@ -15,6 +15,8 @@ Before execution obtain these from the authorized staging/production inventory a
 
 The operator validates URL identity with the existing repo guard before connecting, then verifies live identity on the dedicated connection before SQL beyond identity probes. It refuses unsupported engines (MySQL 8.0, MySQL 8.4 and MariaDB 11.4 are supported families; exact-engine CI must pass before live installation), incompatible columns/engine, indexes, unexpected shadow constraints, cascading episode writes, mismatched/missing initialized triggers and malformed checkpoints. Actual grants and durable trigger definer must be reviewed separately. No customer row content is printed.
 
+Triggers on `episodes` or on a metadata table are refused unless they are one of the three shadow-model triggers or an accepted migration trigger. IPE-PLUGIN-002E-R5 accepts exactly one migration trigger, `ipe_episode_first_published_bu` (migration `0085_plugin_draft_rollback_guard`, BEFORE UPDATE ON `episodes`), and only with the migration's exact statement. It never counts toward the three triggers an installation needs; preflight lists it by name under `sourceTriggers`. Any other trigger, or the same name with another table, timing, event or statement, is refused as an unexpected or mismatched metadata/source trigger.
+
 ## Commands (do not execute on live infrastructure without approval)
 
 From the approved operator checkout, with the above independently approved environment loaded securely:
