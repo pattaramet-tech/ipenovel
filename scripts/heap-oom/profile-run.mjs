@@ -15,6 +15,19 @@
 //                    read-only at /repo) and --memory-mb. Linux
 //                    node_modules come from the ipe-heap-oom-appdata volume,
 //                    mounted over /repo/node_modules.
+//   --image <ref>    the Node image that container runs (docker engine only).
+//                    Default node:24-bookworm-slim. For runtime parity with
+//                    production pass its Node version, e.g.
+//                    --image node:22.11.0-bookworm-slim, and the heap limit
+//                    it has (--heap-mb is --max-old-space-size in MiB;
+//                    4096 gives the 4,144 MiB V8 heap limit of Node 22.11.0 -
+//                    the limit depends on the memory the runtime sees, so it
+//                    is pinned, never left to the default). The report records
+//                    process.version and v8 heap_size_limit of every run.
+//   --mix/--workers/--rounds   a concurrent workload instead of one call:
+//                    --mix '<json list of {procedure, session, input}>'
+//                    --workers N (at once; default one per entry)
+//                    --rounds R (each entry R times).
 //
 // Usage:
 //   node scripts/heap-oom/profile-run.mjs --label before-getAllEpisodes-1g \
@@ -40,9 +53,13 @@ const engine = arg("engine", "host");
 const sourceDir = arg("source", "");
 const memoryMb = Number(arg("memory-mb", "0"));
 const sampleMs = arg("sample-ms", "100");
+const image = arg("image", "node:24-bookworm-slim");
+const mix = arg("mix", "");
+const workers = Number(arg("workers", "0"));
+const rounds = Number(arg("rounds", "1"));
 
-if (!procedure) {
-  console.error("usage: profile-run.mjs --procedure <path> [--heap-mb N] [--session role:id] [--input json] --evidence-dir <dir> --label <name> [--engine docker --source <repo> --memory-mb N]");
+if (!procedure && !mix) {
+  console.error("usage: profile-run.mjs --procedure <path> [--heap-mb N] [--session role:id] [--input json] --evidence-dir <dir> --label <name> [--engine docker --source <repo> --memory-mb N] [--image <node image>] [--mix <json> --workers N --rounds R]");
   process.exit(2);
 }
 const databaseUrl = process.env.DATABASE_URL ?? "";
@@ -73,6 +90,7 @@ if (outName) childArgs.push("--out", engine === "docker" ? `/evidence/${outName}
 // --repeat N: N more timed calls in the same warm process (see profile-procedure.ts).
 const repeat = Number(arg("repeat", "0"));
 if (Number.isInteger(repeat) && repeat > 0) childArgs.push("--repeat", String(repeat));
+if (mix) childArgs.push("--mix", mix, "--rounds", String(rounds), ...(workers > 0 ? ["--workers", String(workers)] : []));
 
 const nodeArgs = [`--max-old-space-size=${heapMb}`, "--expose-gc", "--import", "tsx", "scripts/heap-oom/profile-procedure.ts", ...childArgs];
 const command =
@@ -87,7 +105,7 @@ const command =
         "-v", `${sourceDir.replace(/\\/g, "/")}:/repo:ro`,
         "-v", `${evidenceDir.replace(/\\/g, "/")}:/evidence`,
         "-w", "/repo",
-        "node:24-bookworm-slim", "node", ...nodeArgs,
+        image, "node", ...nodeArgs,
       ]
     : nodeArgs;
 
@@ -122,6 +140,7 @@ const cgroupOom = /OOMKilled|exit code: 137|exit status 137|OutOfMemoryError/i.t
 const summary = {
   label,
   engine,
+  image: engine === "docker" ? image : null,
   containerMemoryLimitMb: engine === "docker" ? memoryMb : null,
   procedure,
   session,
@@ -132,6 +151,9 @@ const summary = {
   wallMs,
   oom: child.status !== 0 && oomText,
   cgroupOomKilled: child.status !== 0 && !oomText && cgroupOom,
+  nodeVersion: reported?.node ?? null,
+  v8HeapLimitMiB: reported?.heapLimitBytes ? Math.round(reported.heapLimitBytes / 1048576) : null,
+  mix: reported?.mix ?? null,
   childReport: reported,
   sampleCount: samples.length,
   peaks: {
@@ -156,6 +178,8 @@ console.log(JSON.stringify({
   oom: summary.oom,
   cgroupOomKilled: summary.cgroupOomKilled,
   wallMs,
+  node: summary.nodeVersion,
+  v8HeapLimitMiB: summary.v8HeapLimitMiB,
   durationMs: reported?.durationMs ?? null,
   status: reported?.status ?? null,
   serializedBytes: reported?.serializedBytes ?? null,

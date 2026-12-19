@@ -28,6 +28,15 @@
 //     --dist <host dir with index.js/migrate.mjs/[public]> --evidence-dir <dir> \
 //     [--drizzle <migration folder>] \
 //     [--heap-mb 1024] [--memory-mb 1536] [--minutes 65] [--fast] \
+//     [--image node:24-bookworm-slim]   the Node image the server runs on. For
+//                       runtime parity with production pass its Node version
+//                       (node:22.11.0-bookworm-slim) and its V8 heap limit:
+//                       --heap-mb is --max-old-space-size in MiB, and 4096
+//                       gives the 4,144 MiB heap limit production has on Node
+//                       22.11.0 (the default depends on the memory the runtime
+//                       sees, so it is never left to it). Every sample records
+//                       the Node version and V8 heap_size_limit the SERVER
+//                       reported - the parity claim rests on those.
 //     [--crash-demo]   (an admin's operator sequence, replayed until the server
 //                       has restarted three times: dashboard, /admin/import-episodes,
 //                       the largest novel)
@@ -49,6 +58,7 @@ const distDir = resolve(arg("dist", ""));
 const evidenceDir = resolve(arg("evidence-dir", "soak-evidence"));
 const heapMb = Number(arg("heap-mb", 1024));
 const memoryMb = Number(arg("memory-mb", 1536));
+const image = arg("image", "node:24-bookworm-slim");
 const minutes = Number(arg("minutes", 65));
 const fast = argv.includes("--fast");
 const crashDemo = argv.includes("--crash-demo");
@@ -132,7 +142,7 @@ const run = docker([
   "-e", "WORKSPACE_PUBLISH_EXTERNAL_PROVIDER_ENABLED=true",
   "-e", "OCR_ENABLED=false",
   "-v", "ipe-heap-oom-appdata:/app", "-w", "/app",
-  "node:24-bookworm-slim",
+  image,
   "node", `--inspect=0.0.0.0:9229`, `--max-old-space-size=${heapMb}`, "dist/index.js",
 ]);
 if (run.status !== 0) {
@@ -381,7 +391,7 @@ function cdp(method, params = {}) {
 async function sampleMemory(tag) {
   if (!inspectorUp) return null;
   const r = await cdp("Runtime.evaluate", {
-    expression: `(() => { const m = process.memoryUsage(); const h = process.getBuiltinModule("v8").getHeapStatistics(); return JSON.stringify({ heapUsed: m.heapUsed, heapTotal: m.heapTotal, external: m.external, arrayBuffers: m.arrayBuffers, rss: m.rss, heapLimit: h.heap_size_limit, malloced: h.malloced_memory }); })()`,
+    expression: `(() => { const m = process.memoryUsage(); const h = process.getBuiltinModule("v8").getHeapStatistics(); return JSON.stringify({ heapUsed: m.heapUsed, heapTotal: m.heapTotal, external: m.external, arrayBuffers: m.arrayBuffers, rss: m.rss, heapLimit: h.heap_size_limit, malloced: h.malloced_memory, node: process.version, v8: process.versions.v8 }); })()`,
     returnByValue: true,
   });
   const value = r?.result?.result?.value;
@@ -599,6 +609,11 @@ const summary = {
   fast,
   heapLimitMb: heapMb,
   containerMemoryMb: memoryMb,
+  // As reported by the server process itself, not as asked of the flags.
+  image,
+  runtime: samples[0]
+    ? { node: samples[0].node, v8: samples[0].v8, heapLimitMiB: Math.round(samples[0].heapLimit / 1048576), flag: `--max-old-space-size=${heapMb}` }
+    : null,
   startedAt: startedAt.toISOString(),
   endedAt: new Date().toISOString(),
   wallMinutes: (Date.now() - startedAt.getTime()) / 60_000,

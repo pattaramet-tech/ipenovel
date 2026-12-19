@@ -11,6 +11,10 @@
 //               episode rows no longer carry `content`; after deleting that
 //               one key from the BEFORE document the two must be identical
 //               (admin payment review lists, admin order detail)
+//
+// --mode identical (IPE-APP-HEAP-01-R1) drops the no-content class: every
+// file must be byte-for-byte equal. For comparing two runs of the same code
+// under different runtimes, e.g. --before after --after node22.
 // Exit 1 on any mismatch.
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, statSync } from "node:fs";
@@ -24,7 +28,8 @@ function arg(name, fallback) {
 const evidenceDir = resolve(arg("evidence-dir", "C:/ai-workspace/ipe-heap-01-evidence"));
 const beforeRoot = join(evidenceDir, "profiles", arg("before", "before"), "resp");
 const afterRoot = join(evidenceDir, "profiles", arg("after", "after"), "resp");
-const NO_CONTENT = (file) => file.startsWith("admin/payments/") || file.startsWith("admin/orders/");
+const IDENTICAL_ONLY = arg("mode", "differential") === "identical";
+const NO_CONTENT = (file) => !IDENTICAL_ONLY && (file.startsWith("admin/payments/") || file.startsWith("admin/orders/"));
 
 function walk(dir, out = []) {
   for (const name of readdirSync(dir)) {
