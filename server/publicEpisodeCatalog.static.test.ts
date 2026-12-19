@@ -13,7 +13,9 @@ describe("public episode catalog contract", () => {
     expect(start).toBeGreaterThan(-1);
     expect(episodesProcedure).toContain('const isAdmin = ctx.user?.role === "admin"');
     expect(episodesProcedure).toContain("const userId = ctx.user?.id");
-    expect(episodesProcedure).toContain("ep.isPublished === true");
+    // Only published rows reach the enrichment (IPE-APP-HEAP-01: the rows are
+    // streamed one at a time and reduced to content-free entries first).
+    expect(episodesProcedure).toContain("projected.filter((entry) => entry.episode.isPublished === true)");
   });
 
   it("does not require user-specific purchase or progress lookups for anonymous visitors", () => {
@@ -26,9 +28,12 @@ describe("public episode catalog contract", () => {
   });
 
   it("continues stripping content and gates raw fileUrl on canRead", () => {
-    expect(episodesProcedure).toContain(
-      "const { content, fileUrl, ...safeEpisode } = ep"
-    );
+    // IPE-APP-HEAP-01: `content` is dropped where the streamed row is reduced
+    // - it never leaves the stream - and the legacy file reference is stripped
+    // from the response object exactly as before.
+    expect(episodesProcedure).toContain("episode: omitEpisodeContent(ep)");
+    expect(episodesProcedure).not.toMatch(/\.\.\.ep\b|\.\.\.entry\.episode\b/);
+    expect(episodesProcedure).toContain("const { fileUrl, ...safeEpisode } = ep;");
     expect(episodesProcedure).toContain("fileUrl: canRead");
   });
 });

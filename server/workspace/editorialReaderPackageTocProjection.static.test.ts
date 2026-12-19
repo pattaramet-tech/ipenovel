@@ -4,8 +4,12 @@ import { readFileSync } from "node:fs";
 describe("IPE-056-S Reader Episode Pack TOC projection + entitlement UI", () => {
   it("returns safe package TOC metadata without returning package prose", () => {
     const router = readFileSync("server/routers.ts", "utf8");
-    expect(router).toContain("const { content, fileUrl, ...safeEpisode } = ep");
-    expect(router).toContain("projectPackageToc(content)");
+    // IPE-APP-HEAP-01: each streamed row's text is dropped before the row
+    // leaves the stream (omitEpisodeContent), and the legacy file reference is
+    // stripped from the response object.
+    expect(router).toContain("episode: omitEpisodeContent(ep)");
+    expect(router).toContain("const { fileUrl, ...safeEpisode } = ep;");
+    expect(router).toContain("projectPackageToc(ep.content)");
     expect(router).toContain("packageChapterCount: packageToc.length");
   });
 

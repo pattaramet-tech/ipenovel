@@ -1272,7 +1272,13 @@ export default function AdminEpisodeImportPage() {
   const [importing, setImporting] = useState(false);
   const [fileType, setFileType] = useState<"csv" | "xlsx">("csv");
 
-  const { data: episodes } = trpc.admin.getAllEpisodes.useQuery();
+  // IPE-APP-HEAP-01: only the selected novel's episodes. Unscoped, this query
+  // returned every episode of every novel; it stays disabled until a novel
+  // is picked (the list is only used to match rows against that novel).
+  const { data: episodes } = trpc.admin.getAllEpisodes.useQuery(
+    { novelId },
+    { enabled: novelId !== undefined }
+  );
 
   const createMutation = trpc.admin.episodes.create.useMutation();
   const updateMutation = trpc.admin.episodes.update.useMutation();
