@@ -166,6 +166,8 @@ import { novelExportRouter } from "./routers/novelExportRouter";
 import { r2Put, R2StorageError } from "./services/r2Storage";
 import { optimizeImageToWebp, ImageOptimizeError, SPORTS_MATCH_IMAGE_PRESET } from "./services/imageOptimizer";
 import * as readerService from "./services/readerService";
+import * as novelEpisodeCatalogService from "./services/novelEpisodeCatalogService";
+import { omitEpisodeContent } from "./services/episodeColumns";
 import { projectPackageToc } from "./services/packageTocProjectionService";
 import * as packageZipImportService from "./services/packageZipImportService";
 import {
@@ -896,10 +898,28 @@ export const appRouter = router({
     }),
 
     episodes: publicProcedure.input(z.object({ novelId: z.number() })).query(async ({ input, ctx }) => {
-      const allEpisodes = await db.getEpisodesByNovelId(input.novelId);
+      // IPE-APP-HEAP-01: the TOC is built by streaming the novel's episodes one
+      // row at a time. The list never returned `content`, but it used to buffer
+      // every chapter's text in the heap to derive hasContent / packageToc and
+      // then discard it - hundreds of MB for one page view of a large novel.
+      // Each row is reduced below (the same hasContent / saleMode / TOC
+      // functions as before) before the next one is delivered.
+      const projected = await novelEpisodeCatalogService.streamNovelEpisodeRows(input.novelId, (ep) => {
+        const saleMode = readerService.resolveSaleMode(ep);
+        return {
+          // The last place the text exists: `content` is dropped here and never leaves the stream.
+          episode: omitEpisodeContent(ep),
+          ...readerService.computeContentFlags(ep),
+          saleMode,
+          // Package TOC is safe storefront metadata: headings only, never prose.
+          // It lets NovelDetail project one commercial package into its readable
+          // chapter rows without exposing the locked package content.
+          packageToc: saleMode === "package" ? projectPackageToc(ep.content) : [],
+        };
+      });
       // Novel TOC is a public storefront surface. Never expose staged/draft rows
       // here; admin preview of unpublished content belongs in admin/workspace UI.
-      const episodes = allEpisodes.filter((ep: any) => ep.isPublished === true);
+      const episodes = projected.filter((entry) => entry.episode.isPublished === true);
       const asOf = new Date();
       const isAdmin = ctx.user?.role === "admin";
       const userId = ctx.user?.id;
@@ -908,7 +928,7 @@ export const appRouter = router({
       let progressMap = new Map<number, any>();
       if (userId) {
         try {
-          progressMap = await db.getReadingProgressBatch(userId, episodes.map((ep: any) => ep.id));
+          progressMap = await db.getReadingProgressBatch(userId, episodes.map((entry) => entry.episode.id));
         } catch (error) {
           // Public TOC visibility must not depend on optional per-user progress.
           console.error("[novels.episodes] Reading-progress enrichment failed", { novelId: input.novelId });
@@ -929,7 +949,7 @@ export const appRouter = router({
           console.error("[novels.episodes] Package coverage enrichment failed", { novelId: input.novelId });
         }
         try {
-          paidEpisodeIds = await getPaidEpisodeIds(userId, episodes.map((ep: any) => ep.id));
+          paidEpisodeIds = await getPaidEpisodeIds(userId, episodes.map((entry) => entry.episode.id));
         } catch (error) {
           console.error("[novels.episodes] Paid-purchase enrichment failed", { novelId: input.novelId });
         }
@@ -940,7 +960,8 @@ export const appRouter = router({
       // legacy purchases) - never from admin role or canReadEpisode(), otherwise
       // admin logins make every episode/file appear "purchased" in the UI.
       const enriched = await Promise.all(
-        episodes.map(async (ep: any) => {
+        episodes.map(async (entry) => {
+          const ep = entry.episode;
           const isFree = ep.isFree === true;
           let hasPurchased = false;
           if (userId) {
@@ -966,18 +987,15 @@ export const appRouter = router({
           // regardless of purchase status, the frontend can no longer use
           // their presence to classify sale type - it must use the explicit
           // saleMode/saleType metadata below instead.
-          const { content, fileUrl, ...safeEpisode } = ep;
+          const { fileUrl, ...safeEpisode } = ep;
 
-          const { hasContent, hasLegacyFile } = readerService.computeContentFlags(ep);
+          const { hasContent, hasLegacyFile } = entry;
           // saleMode is the source of truth (with legacy fallback for rows
           // missing it); saleType mirrors it 1:1 and is kept as a separate
           // field name for the frontend's sale-type tab classification.
-          const saleMode = readerService.resolveSaleMode(ep);
+          const saleMode = entry.saleMode;
           const saleType = saleMode;
-          // Package TOC is safe storefront metadata: headings only, never prose.
-          // It lets NovelDetail project one commercial package into its readable
-          // chapter rows without exposing the locked package content.
-          const packageToc = saleMode === "package" ? projectPackageToc(content) : [];
+          const packageToc = entry.packageToc;
 
           return {
             ...safeEpisode,
@@ -1039,7 +1057,9 @@ export const appRouter = router({
       // Enrich items with episode details
       const enriched = await Promise.all(
         items.map(async (item: any) => {
-          const episode = await db.getEpisodeById(item.episodeId);
+          // Metadata only: the cart never shows chapter text or file refs, and
+          // package rows carry megabytes of it.
+          const episode = await db.getEpisodeMetadataById(item.episodeId);
           const novel = await db.getNovelById(item.novelId);
           return {
             ...item,
@@ -1056,7 +1076,8 @@ export const appRouter = router({
     add: protectedProcedure
       .input(z.object({ episodeId: z.number() }))
       .mutation(async ({ input, ctx }) => {
-        const episode = await db.getEpisodeById(input.episodeId);
+        // Publication/sale metadata only - the cart never needs the text.
+        const episode = await db.getEpisodeMetadataById(input.episodeId);
         if (!episode || episode.isPublished !== true) throw new TRPCError({ code: "NOT_FOUND" });
 
         // Free episodes cannot be added to cart
@@ -2244,15 +2265,18 @@ export const appRouter = router({
       // to a reachable procedure in this PR.
     }),
 
-    // Deprecated: fetches every episode row (all novels) including the full
-    // mediumtext `content` column - heavy, unpaginated. Kept only for
-    // AdminEpisodeImportPage.tsx and AdminNovelManagePage.tsx, which already
-    // scope it to one novelId client-side. New code should use the paginated
-    // admin.episodes.list (list view) / admin.episodes.detail (single row).
-    getAllEpisodes: authorCatalogProcedure.query(async ({ ctx }) => {
-      if (ctx.user.role === "author") return db.getEpisodesForAuthor(ctx.user.id);
-      return db.getAllEpisodes();
-    }),
+    // Identity/sale rows only (never `content`). IPE-APP-HEAP-01: this used
+    // to return every episode row of the caller's scope with the full
+    // mediumtext `content` - the whole table for an admin (~7 GB in
+    // production), which exhausted the V8 heap on every mount of
+    // /admin/import-episodes. The page scopes to one novelId; an admin may
+    // still omit it and get the whole catalog's identity rows. For full rows
+    // use admin.episodes.list (paginated) / admin.episodes.detail (single).
+    getAllEpisodes: authorCatalogProcedure
+      .input(z.object({ novelId: z.number().int().positive().optional() }).optional())
+      .query(async ({ input, ctx }) => {
+        return db.listEpisodeIdentityRows({ novelId: input?.novelId, ownerUserId: catalogOwnerId(ctx.user) });
+      }),
 
     novels: router({
       uploadCover: authorCatalogProcedure
@@ -4838,7 +4862,19 @@ export const appRouter = router({
         if (purchases.length === 0 && gifts.length === 0) return [];
 
         const episodeIds = Array.from(new Set([...purchases.map(p => p.episodeId), ...gifts.map(g => g.episodeId)]));
-        const episodeData = await db.select().from(episodes).where(and(
+        // Exactly the fields the response uses. A reader with a large library
+        // used to pull every owned chapter's full text into the heap.
+        const episodeData = await db.select({
+          id: episodes.id,
+          novelId: episodes.novelId,
+          episodeNumber: episodes.episodeNumber,
+          title: episodes.title,
+          description: episodes.description,
+          wordCount: episodes.wordCount,
+          isPublished: episodes.isPublished,
+          price: episodes.price,
+          isFree: episodes.isFree,
+        }).from(episodes).where(and(
           inArray(episodes.id, episodeIds),
           input.novelId ? eq(episodes.novelId, input.novelId) : undefined
         ));

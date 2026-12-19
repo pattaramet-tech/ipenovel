@@ -35,7 +35,7 @@ describe("Novel CRUD Operations", () => {
  */
 describe("Episode CRUD Operations", () => {
   it("should list all episodes", async () => {
-    const episodes = await db.getAllEpisodes();
+    const episodes = await db.listEpisodeIdentityRows({ ownerUserId: 1 });
     expect(Array.isArray(episodes)).toBe(true);
   });
 

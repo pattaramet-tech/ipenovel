@@ -12,7 +12,8 @@ describe("IPE-056-K discoverability + public reader TOC regression", () => {
   it("allows anonymous users to fetch only published episode TOC metadata", () => {
     const router = read("server/routers.ts");
     expect(router).toContain("episodes: publicProcedure.input");
-    expect(router).toContain("allEpisodes.filter((ep: any) => ep.isPublished === true)");
+    // IPE-APP-HEAP-01: rows are streamed one at a time; the published-only filter is unchanged.
+    expect(router).toContain("projected.filter((entry) => entry.episode.isPublished === true)");
   });
   it("keeps the published TOC visible when optional user enrichment fails", () => {
     const router = read("server/routers.ts");

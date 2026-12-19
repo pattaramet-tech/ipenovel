@@ -6,26 +6,29 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { trpc } from "@/lib/trpc";
 import { toast } from "sonner";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Upload, Loader2, AlertCircle, Download, Search, X } from "lucide-react";
 import * as XLSX from "xlsx";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { AdminPackageChapterSplitPanel } from "@/components/AdminPackageChapterSplitPanel";
+import {
+  createFileSelection,
+  describeExistingEpisodes,
+  planSpreadsheetImport,
+  resolveExistingEpisodes,
+  type FileSelection,
+  type ParsedEpisode,
+  type SpreadsheetImportMode,
+} from "./adminEpisodeImport";
 
-interface ParsedEpisode {
-  episodeNumber: string;
-  episodeTitle: string;
-  price?: string;
-  isFree?: boolean;
-  isPublished?: boolean;
-  content?: string;
-  contentFormat?: "plain_text" | "markdown" | "html";
-  description?: string;
-  fileUrl?: string;
-  sortOrder?: number;
-  // "chapter" = single episode, direct wallet purchase. "package" =
-  // multi-chapter bundle, cart/checkout, web-read only (no download).
-  saleMode: "chapter" | "package";
+/**
+ * One file counter per import section, the same object on every render
+ * (IPE-APP-HEAP-01-R2). See createFileSelection.
+ */
+function useFileSelection(): FileSelection {
+  const selection = useRef<FileSelection | null>(null);
+  if (selection.current === null) selection.current = createFileSelection();
+  return selection.current;
 }
 
 interface ValidationError {
@@ -439,6 +442,30 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
+/**
+ * After any import on this page, everything that shows the novel's episodes is
+ * out of date - the spreadsheet tab's duplicate list first of all: it decides
+ * whether a file row is new, so a list from before an import would send that
+ * import's rows to create again (IPE-APP-HEAP-01-R1). Without a novelId (a
+ * multi-novel ZIP) every table of contents is refreshed.
+ */
+async function invalidateEpisodeQueries(utils: ReturnType<typeof trpc.useUtils>, novelId?: number) {
+  try {
+    await Promise.all([
+      utils.admin.getAllEpisodes.invalidate(),
+      utils.admin.novels.list.invalidate(),
+      utils.admin.novels.managementPage.invalidate(),
+      utils.admin.episodes.list.invalidate(),
+      utils.novels.episodes.invalidate(novelId === undefined ? undefined : { novelId }),
+    ]);
+  } catch (error) {
+    // The import itself is done and was reported. If the refetch fails, the
+    // spreadsheet list is left in its error state, which keeps its Import
+    // closed until a retry succeeds - it can never fall back to an empty list.
+    console.error("Import finished, but refreshing the episode lists failed:", error);
+  }
+}
+
 // Import a large "package" (multi-chapter, web-read-only) episode set from a
 // ZIP: manifest.xlsx/manifest.csv for metadata + separate .txt files for
 // content, so a 50-100 chapter package never has to fit in a single xlsx
@@ -453,8 +480,10 @@ function PackageZipImportSection({ novelId }: { novelId: number | undefined }) {
   const [result, setResult] = useState<any>(null);
   const [isValidating, setIsValidating] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
+  const files = useFileSelection();
 
   const importMutation = trpc.admin.episodes.importPackageZip.useMutation();
+  const utils = trpc.useUtils();
 
   const handleZipUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -463,6 +492,9 @@ function PackageZipImportSection({ novelId }: { novelId: number | undefined }) {
       toast.error("กรุณาอัปโหลดไฟล์ .zip เท่านั้น");
       return;
     }
+    // From here on the screen shows this ZIP: a job still running for the
+    // previous one must not write here when it finishes.
+    files.select();
     setZipFile(file);
     setPreview(null);
     setResult(null);
@@ -478,11 +510,15 @@ function PackageZipImportSection({ novelId }: { novelId: number | undefined }) {
       return;
     }
 
+    const selection = files.current();
     setIsValidating(true);
     setResult(null);
     try {
       const zipBase64 = await readFileAsBase64(zipFile);
       const response = await importMutation.mutateAsync({ novelId, zipBase64, mode, dryRun: true, packageWithChapters });
+      // Another ZIP was picked while this one was read and checked: this
+      // preview is not what the screen shows now.
+      if (!files.isCurrent(selection)) return;
       setPreview(response);
       if (response.errorCount > 0) {
         toast.error(`พบ ${response.errorCount} แถวที่มีปัญหา`);
@@ -499,13 +535,20 @@ function PackageZipImportSection({ novelId }: { novelId: number | undefined }) {
   const handleConfirmImport = async () => {
     if (!novelId || !zipFile) return;
 
+    const selection = files.current();
     setIsImporting(true);
     try {
       const zipBase64 = await readFileAsBase64(zipFile);
       const response = await importMutation.mutateAsync({ novelId, zipBase64, mode, dryRun: false, packageWithChapters });
-      setResult(response);
-      setPreview(null);
+      // The import happened and is reported either way. The result card and
+      // the cleared preview belong to this screen only while it still shows
+      // this ZIP.
+      if (files.isCurrent(selection)) {
+        setResult(response);
+        setPreview(null);
+      }
       toast.success(`Import complete: ${response.successCount} สำเร็จ, ${response.errorCount} error`);
+      await invalidateEpisodeQueries(utils, novelId);
     } catch (error: any) {
       toast.error(error?.message || "Import ล้มเหลว");
     } finally {
@@ -892,8 +935,10 @@ function MultiNovelPackageZipImportSection() {
   const [isValidating, setIsValidating] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const [overrideMap, setOverrideMap] = useState<Record<string, number>>({});
+  const files = useFileSelection();
 
   const importMutation = trpc.admin.episodes.importMultiNovelPackageZip.useMutation();
+  const utils = trpc.useUtils();
 
   const handleZipUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -902,6 +947,9 @@ function MultiNovelPackageZipImportSection() {
       toast.error("กรุณาอัปโหลดไฟล์ .zip เท่านั้น");
       return;
     }
+    // From here on the screen shows this ZIP: a job still running for the
+    // previous one must not write here when it finishes.
+    files.select();
     setZipFile(file);
     setPreview(null);
     setResult(null);
@@ -914,6 +962,7 @@ function MultiNovelPackageZipImportSection() {
       return;
     }
 
+    const selection = files.current();
     setIsValidating(true);
     setResult(null);
     try {
@@ -924,6 +973,9 @@ function MultiNovelPackageZipImportSection() {
         dryRun: true,
         novelIdOverrideMap: Object.keys(currentOverrideMap).length > 0 ? currentOverrideMap : undefined,
       });
+      // Another ZIP was picked while this one was read and checked: this
+      // preview is not what the screen shows now.
+      if (!files.isCurrent(selection)) return;
       setPreview(response);
       if (response.errorCount > 0) {
         toast.error(`พบ ${response.errorCount} แถวที่มีปัญหา จาก ${response.novelCount} นิยาย`);
@@ -948,6 +1000,7 @@ function MultiNovelPackageZipImportSection() {
   const handleConfirmImport = async () => {
     if (!zipFile) return;
 
+    const selection = files.current();
     setIsImporting(true);
     try {
       const zipBase64 = await readFileAsBase64(zipFile);
@@ -957,11 +1010,17 @@ function MultiNovelPackageZipImportSection() {
         dryRun: false,
         novelIdOverrideMap: Object.keys(overrideMap).length > 0 ? overrideMap : undefined,
       });
-      setResult(response);
-      setPreview(null);
+      // The import happened and is reported either way. The result card and
+      // the cleared preview belong to this screen only while it still shows
+      // this ZIP.
+      if (files.isCurrent(selection)) {
+        setResult(response);
+        setPreview(null);
+      }
       toast.success(
         `Import complete: ${response.successCount} สำเร็จ จาก ${response.novelCount} นิยาย, ${response.errorCount} error`
       );
+      await invalidateEpisodeQueries(utils);
     } catch (error: any) {
       toast.error(error?.message || "Import ล้มเหลว");
     } finally {
@@ -1265,14 +1324,27 @@ export default function AdminEpisodeImportPage() {
   const [validationErrors, setValidationErrors] = useState<ValidationError[]>(
     []
   );
-  const [importMode, setImportMode] = useState<
-    "create_only" | "update_existing" | "skip_duplicates"
-  >("skip_duplicates");
+  const [importMode, setImportMode] = useState<SpreadsheetImportMode>("skip_duplicates");
   const [allowBlankOverwrite, setAllowBlankOverwrite] = useState(false);
   const [importing, setImporting] = useState(false);
   const [fileType, setFileType] = useState<"csv" | "xlsx">("csv");
+  const files = useFileSelection();
 
-  const { data: episodes } = trpc.admin.getAllEpisodes.useQuery();
+  // IPE-APP-HEAP-01: only the selected novel's episodes. Unscoped, this query
+  // returned every episode of every novel; it stays disabled until a novel
+  // is picked (the list is only used to match rows against that novel).
+  const episodesQuery = trpc.admin.getAllEpisodes.useQuery(
+    { novelId },
+    { enabled: novelId !== undefined }
+  );
+  // IPE-APP-HEAP-01-R1: that list is what decides whether a row is a
+  // duplicate, so "not loaded yet", "failed to load" and "this novel has no
+  // episodes" must stay three different things. The page used to read a
+  // missing list as an empty one, which sent every existing row of the file
+  // to create again; it also kept a list from before the last import.
+  const existing = resolveExistingEpisodes(novelId, episodesQuery);
+  const canMatchDuplicates = existing.status === "ready";
+  const utils = trpc.useUtils();
 
   const createMutation = trpc.admin.episodes.create.useMutation();
   const updateMutation = trpc.admin.episodes.update.useMutation();
@@ -1340,6 +1412,10 @@ export default function AdminEpisodeImportPage() {
       rawData = parseXLSXData(data as ArrayBuffer);
     }
 
+    // From here on the screen shows this file: an import still running for the
+    // previous one must not clear it when it finishes (IPE-APP-HEAP-01-R2).
+    files.select();
+
     if (rawData.length === 0) {
       setValidationErrors([]);
       setParsedEpisodes([]);
@@ -1347,22 +1423,8 @@ export default function AdminEpisodeImportPage() {
     }
 
     const { episodes: parsed, errors } = convertToParsedEpisodes(rawData);
-
-    // Validate against existing episodes in selected novel
-    if (novelId) {
-      const existingEpisodes = (episodes || []).filter(
-        (e: any) => e.novelId === novelId
-      );
-      for (const ep of parsed) {
-        const existing = existingEpisodes.find(
-          (e: any) => e.episodeNumber === ep.episodeNumber
-        );
-        if (existing && importMode === "skip_duplicates") {
-          // Mark as informational, not error
-        }
-      }
-    }
-
+    // Duplicates are resolved against the selected novel's episode list when
+    // the import runs (handleImport), never against a list that is not loaded.
     setParsedEpisodes(parsed);
     setValidationErrors(errors);
 
@@ -1373,100 +1435,86 @@ export default function AdminEpisodeImportPage() {
     }
   };
 
+  /**
+   * One spreadsheet import, start to finish (IPE-APP-HEAP-01-R2):
+   *
+   *   1. send the rows;
+   *   2. clear THIS file's preview - now, while it can still be told apart from
+   *      a file picked in the meantime;
+   *   3. report, then refresh the episode lists, with Import closed until the
+   *      refresh has finished.
+   *
+   * Nothing is written to the screen after step 3's await: by then the screen
+   * may show the next file.
+   */
   const handleImport = async () => {
     if (!novelId) {
       toast.error("Please select a novel");
       return;
     }
 
-    if (parsedEpisodes.length === 0) {
+    // One place decides: the plan is refused unless the selected novel's
+    // episode list is loaded, so no mode can run against a missing list.
+    const plan = planSpreadsheetImport({
+      novelId,
+      existing,
+      parsed: parsedEpisodes,
+      mode: importMode,
+      allowBlankOverwrite,
+    });
+    if (!plan.ok) {
+      toast.error("รายการตอนของนิยายนี้ยังไม่พร้อม จึงยัง Import ไม่ได้ (ป้องกันการสร้างตอนซ้ำ)");
+      return;
+    }
+    if (plan.steps.length === 0) {
       toast.error("No episodes to import");
       return;
     }
 
+    const selection = files.current();
     setImporting(true);
     let successCount = 0;
     let skippedCount = 0;
     let errorCount = 0;
 
-    const existingEpisodes = (episodes || []).filter((e: any) =>
-      e.novelId === novelId
-    );
-
-    for (const ep of parsedEpisodes) {
-      try {
-        const existing = existingEpisodes.find(
-          (e: any) => e.episodeNumber === ep.episodeNumber
-        );
-
-        if (existing) {
-          if (
-            importMode === "skip_duplicates" ||
-            importMode === "create_only"
-          ) {
+    try {
+      for (const step of plan.steps) {
+        try {
+          if (step.action === "skip") {
             skippedCount++;
-            continue;
-          } else if (importMode === "update_existing") {
-            // Build update data, respecting allowBlankOverwrite
-            const updateData: any = {
-              episodeId: existing.id,
-              title: ep.episodeTitle,
-              price: ep.price,
-              isFree: ep.isFree,
-              isPublished: ep.isPublished,
-              sortOrder: ep.sortOrder,
-              saleMode: ep.saleMode,
-            };
-
-            // Only update content if provided or allowBlankOverwrite is true
-            if (ep.content || allowBlankOverwrite) {
-              updateData.content = ep.content;
-              updateData.contentFormat = ep.contentFormat;
-            }
-
-            // Only update description/fileUrl if provided or allowBlankOverwrite is true
-            if (ep.description || allowBlankOverwrite) {
-              updateData.description = ep.description;
-            }
-            if (ep.fileUrl || allowBlankOverwrite) {
-              updateData.fileUrl = ep.fileUrl;
-            }
-
-            await updateMutation.mutateAsync(updateData);
+          } else if (step.action === "update") {
+            await updateMutation.mutateAsync(step.data);
             successCount++;
-            continue;
+          } else {
+            await createMutation.mutateAsync(step.data);
+            successCount++;
           }
+        } catch (error) {
+          console.error("Import error:", error);
+          errorCount++;
         }
-
-        // Create new
-        await createMutation.mutateAsync({
-          novelId,
-          episodeNumber: ep.episodeNumber,
-          title: ep.episodeTitle,
-          price: ep.price || "0",
-          isFree: ep.isFree,
-          content: ep.content,
-          contentFormat: ep.contentFormat,
-          description: ep.description,
-          fileUrl: ep.fileUrl,
-          isPublished: ep.isPublished,
-          sortOrder: ep.sortOrder,
-          saleMode: ep.saleMode,
-        });
-        successCount++;
-      } catch (error) {
-        console.error("Import error:", error);
-        errorCount++;
       }
+
+      // The import is done, so its preview goes now, before anything is awaited
+      // - but only while the screen still shows this file. A file picked while
+      // the rows were being sent has replaced it, and has not been imported.
+      if (files.isCurrent(selection)) {
+        setParsedEpisodes([]);
+        setValidationErrors([]);
+      }
+
+      toast.success(
+        `Import complete: ${successCount} created/updated, ${skippedCount} skipped, ${errorCount} errors`
+      );
+
+      // The list the rows were matched against is now out of date: a second
+      // import would not see what this one wrote. Import stays closed until the
+      // refresh has finished, so the same rows cannot be sent again meanwhile,
+      // and nothing is written to the screen after it.
+      await invalidateEpisodeQueries(utils, novelId);
+    } finally {
+      setImporting(false);
     }
-
-    setImporting(false);
-    toast.success(
-      `Import complete: ${successCount} created/updated, ${skippedCount} skipped, ${errorCount} errors`
-    );
-
-    setParsedEpisodes([]);
-    setValidationErrors([]);
   };
 
   return (
@@ -1844,9 +1892,23 @@ export default function AdminEpisodeImportPage() {
             </div>
 
             {/* Import Button */}
+            <p className="text-xs text-muted-foreground" role="status">
+              {describeExistingEpisodes(existing)}
+            </p>
+            {existing.status === "error" && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="mt-2"
+                onClick={() => episodesQuery.refetch()}
+              >
+                โหลดรายการตอนอีกครั้ง
+              </Button>
+            )}
             <Button
               onClick={handleImport}
-              disabled={importing || !novelId || parsedEpisodes.length === 0}
+              disabled={importing || !canMatchDuplicates || parsedEpisodes.length === 0}
               className="w-full mt-6"
             >
               {importing ? (

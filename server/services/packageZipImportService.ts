@@ -671,7 +671,7 @@ export async function importPackageRows(
   mode: "create_only" | "upsert",
   actorUserId?: number
 ): Promise<PackageImportSummary> {
-  const existingEpisodes = await db.getEpisodesByNovelId(novelId);
+  const existingEpisodes = await db.getEpisodeMetadataByNovelId(novelId);
   const errors: PackageImportRowError[] = [];
   const results: PackageImportRowResult[] = [];
   let successCount = 0;
@@ -849,7 +849,7 @@ export async function buildImportPreview(
   parsed: PackageImportParseResult,
   mode: "create_only" | "upsert"
 ): Promise<PackageImportPreview> {
-  const existingEpisodes = await db.getEpisodesByNovelId(novelId);
+  const existingEpisodes = await db.getEpisodeMetadataByNovelId(novelId);
   const previewRows: PackageImportPreviewRow[] = [];
 
   for (const row of parsed.rows) {
@@ -1484,7 +1484,7 @@ export async function buildMultiNovelImportPreview(
 
     const novelId = row.matchedNovelId;
     if (!existingEpisodesCache.has(novelId)) {
-      existingEpisodesCache.set(novelId, await db.getEpisodesByNovelId(novelId));
+      existingEpisodesCache.set(novelId, await db.getEpisodeMetadataByNovelId(novelId));
       seenRangesByNovel.set(novelId, new Set());
     }
     const existingEpisodes = existingEpisodesCache.get(novelId)!;

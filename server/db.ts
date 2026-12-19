@@ -13,6 +13,7 @@ import {
 import { eq, and, or, desc, asc, inArray, isNull, isNotNull, gte, lte, count, sql, gt, lt, ne, like } from "drizzle-orm";
 import { alias } from "drizzle-orm/mysql-core";
 import { getTableColumns } from "drizzle-orm";
+import { EPISODE_METADATA_COLUMNS, type EpisodeMetadataRow } from "./services/episodeColumns";
 import { drizzle } from "drizzle-orm/mysql2";
 import {
   InsertUser,
@@ -778,10 +779,82 @@ export async function getNovelBySlug(slug: string, publicOnly: boolean = true) {
   return result.length > 0 ? result[0] : undefined;
 }
 
+/**
+ * Every episode of a novel WITH its `content` (mediumtext, up to 16 MB a row).
+ * mysql2 buffers a whole result set in the Node heap before the promise
+ * settles, so one call can materialise hundreds of MB of chapter text and
+ * abort the process on a V8 heap limit (IPE-APP-HEAP-01). Callers that only
+ * need identity/price/publication/file metadata must use
+ * getEpisodeMetadataByNovelId() instead; this stays for the export path,
+ * which really needs every chapter's text and caps itself.
+ */
 export async function getEpisodesByNovelId(novelId: number) {
   const db = await getDb();
   if (!db) return [];
   return db.select().from(episodes).where(eq(episodes.novelId, novelId)).orderBy(asc(episodes.episodeNumber));
+}
+
+/** One episode's row without `content` - identity, sale, publication and file metadata only. */
+export async function getEpisodeMetadataById(episodeId: number, tx?: any): Promise<EpisodeMetadataRow | undefined> {
+  const db = tx || await getDb();
+  if (!db) return undefined;
+  const result = await db.select(EPISODE_METADATA_COLUMNS).from(episodes).where(eq(episodes.id, episodeId)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+/**
+ * Every episode of a novel WITHOUT `content`, same episodeNumber order as
+ * getEpisodesByNovelId(). For callers that match rows by episodeNumber and
+ * read id/fileUrl/price (package ZIP import); nothing here needs the text.
+ */
+export async function getEpisodeMetadataByNovelId(novelId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  return db.select(EPISODE_METADATA_COLUMNS).from(episodes).where(eq(episodes.novelId, novelId)).orderBy(asc(episodes.episodeNumber));
+}
+
+export interface EpisodeIdentityListParams {
+  /** One novel only; omitted = every novel the owner scope allows. */
+  novelId?: number;
+  /** Author scope: only episodes of novels this user owns. Omitted = no owner restriction (admin). */
+  ownerUserId?: number;
+}
+
+/**
+ * Identity/sale rows only (never `content`) for the CSV/XLSX import page,
+ * which matches incoming rows against episodeNumber and then reads id and the
+ * sale/publication fields. Replaces getAllEpisodes()/getEpisodesForAuthor(),
+ * which selected the whole table (and ~7 GB of chapter text in production).
+ */
+export async function listEpisodeIdentityRows(params: EpisodeIdentityListParams = {}) {
+  const db = await getDb();
+  if (!db) return [];
+  const conditions = [
+    params.novelId !== undefined ? eq(episodes.novelId, params.novelId) : undefined,
+    params.ownerUserId !== undefined
+      ? inArray(
+          episodes.novelId,
+          db.select({ id: novels.id }).from(novels).where(eq(novels.authorUserId, params.ownerUserId))
+        )
+      : undefined,
+  ];
+  return db
+    .select({
+      id: episodes.id,
+      novelId: episodes.novelId,
+      episodeNumber: episodes.episodeNumber,
+      title: episodes.title,
+      saleMode: episodes.saleMode,
+      isPublished: episodes.isPublished,
+      isFree: episodes.isFree,
+      price: episodes.price,
+    })
+    .from(episodes)
+    // and() skips undefined conditions, so an admin without a novelId still
+    // gets the whole catalog - identity rows only, so the read grows with
+    // the episode count, not with the chapter text.
+    .where(and(...conditions))
+    .orderBy(desc(episodes.createdAt), desc(episodes.id));
 }
 
 /**
@@ -1213,27 +1286,6 @@ export async function deleteNovelGuardedWithDb(
 }
 
 // ============ EPISODE CRUD ============
-
-export async function getAllEpisodes() {
-  const db = await getDb();
-  if (!db) return [];
-  return db.select().from(episodes).orderBy(desc(episodes.createdAt));
-}
-
-export async function getEpisodesForAuthor(authorUserId: number) {
-  const db = await getDb();
-  if (!db) return [];
-  const owned = await db
-    .select({ id: novels.id })
-    .from(novels)
-    .where(eq(novels.authorUserId, authorUserId));
-  if (owned.length === 0) return [];
-  return db
-    .select()
-    .from(episodes)
-    .where(inArray(episodes.novelId, owned.map((novel) => novel.id)))
-    .orderBy(desc(episodes.createdAt));
-}
 
 export interface AdminEpisodesListParams {
   page?: number;
@@ -2192,7 +2244,11 @@ export async function getOrderItems(orderId: number, tx?: any) {
   // Enrich with episode and novel data
   const enriched = await Promise.all(
     items.map(async (item: any) => {
-      const episodeData = await db.select().from(episodes).where(eq(episodes.id, item.episodeId)).limit(1);
+      // Identity/sale metadata only: every consumer (completion grants,
+      // receipts, admin payment review) reads novelId/price/title, never the
+      // chapter text, and the review lists embed these rows 50 orders at a
+      // time.
+      const episodeData = await db.select(EPISODE_METADATA_COLUMNS).from(episodes).where(eq(episodes.id, item.episodeId)).limit(1);
       const novelData = episodeData.length > 0 ? await db.select().from(novels).where(eq(novels.id, episodeData[0].novelId)).limit(1) : [];
       return {
         ...item,

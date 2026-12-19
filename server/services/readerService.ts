@@ -92,7 +92,10 @@ export function resolveSaleMode(episode: { saleMode?: string | null; fileUrl?: s
 }
 
 /** Order/cart labels are not reader entitlements. Never expose content or file references. */
-export function toCommerceEpisodeMetadata(episode: typeof episodes.$inferSelect) {
+export function toCommerceEpisodeMetadata(
+  // Only these fields are copied, so a caller holding a content-free row can pass it.
+  episode: Pick<typeof episodes.$inferSelect, "id" | "novelId" | "episodeNumber" | "title" | "price" | "isFree" | "saleMode" | "isPublished">
+) {
   return { id: episode.id, novelId: episode.novelId, episodeNumber: episode.episodeNumber, title: episode.title, price: episode.price, isFree: episode.isFree, saleMode: episode.saleMode, isPublished: episode.isPublished };
 }
 

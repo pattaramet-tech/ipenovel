@@ -136,8 +136,12 @@ async function lockEpisodeByCanonicalIdentity(
     );
   }
 
+  // Locks exactly the rows the base statement locked (every Episode of the
+  // novel, FOR UPDATE), but reads only identity columns back. Selecting the
+  // full rows pulled all of the novel's chapter text into the heap just to
+  // compare episodeNumber strings (IPE-APP-HEAP-01).
   const candidateRows = await tx
-    .select()
+    .select({ id: episodes.id, episodeNumber: episodes.episodeNumber })
     .from(episodes)
     .where(eq(episodes.novelId, novelId))
     .orderBy(asc(episodes.id))
@@ -153,7 +157,17 @@ async function lockEpisodeByCanonicalIdentity(
       `Multiple Episodes already match canonical identity ${canonicalIdentity}; reconcile duplicates before staging.`
     );
   }
-  return canonicalMatches[0] ?? null;
+  if (canonicalMatches.length === 0) return null;
+  // The caller needs the matched row in full (its text feeds the state
+  // hash). It is already locked by this transaction; re-reading it by id is
+  // one bounded row instead of the whole novel.
+  const [matchedEpisode] = await tx
+    .select()
+    .from(episodes)
+    .where(eq(episodes.id, canonicalMatches[0].id))
+    .limit(1)
+    .for("update");
+  return matchedEpisode ?? null;
 }
 
 /**
