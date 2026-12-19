@@ -171,3 +171,31 @@ export function describeExistingEpisodes(existing: ExistingEpisodes): string {
       return `ตรวจซ้ำกับรายการตอนที่มีอยู่ ${existing.episodes.length} ตอนของนิยายนี้`;
   }
 }
+
+/**
+ * Which file the screen shows (IPE-APP-HEAP-01-R2).
+ *
+ * The file inputs of the import page are never closed, so another file can be
+ * picked while an import, a validation or the refresh after an import is still
+ * running. A handler that awaits something and then writes to the screen must
+ * be able to tell whether the screen still shows the file it was started for:
+ * the job that finishes late must not clear or overwrite the preview of the
+ * file picked in the meantime.
+ *
+ * `select()` is called when the screen starts showing a file and returns its
+ * number. A handler keeps the number of the file it acts on - `current()` when
+ * it starts - and asks `isCurrent()` after each await, before it writes.
+ */
+export function createFileSelection() {
+  let current = 0;
+  return {
+    select: () => {
+      current += 1;
+      return current;
+    },
+    current: () => current,
+    isCurrent: (selection: number) => selection === current,
+  };
+}
+
+export type FileSelection = ReturnType<typeof createFileSelection>;

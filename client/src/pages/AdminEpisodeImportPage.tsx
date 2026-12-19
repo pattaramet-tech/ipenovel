@@ -6,18 +6,30 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { trpc } from "@/lib/trpc";
 import { toast } from "sonner";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Upload, Loader2, AlertCircle, Download, Search, X } from "lucide-react";
 import * as XLSX from "xlsx";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { AdminPackageChapterSplitPanel } from "@/components/AdminPackageChapterSplitPanel";
 import {
+  createFileSelection,
   describeExistingEpisodes,
   planSpreadsheetImport,
   resolveExistingEpisodes,
+  type FileSelection,
   type ParsedEpisode,
   type SpreadsheetImportMode,
 } from "./adminEpisodeImport";
+
+/**
+ * One file counter per import section, the same object on every render
+ * (IPE-APP-HEAP-01-R2). See createFileSelection.
+ */
+function useFileSelection(): FileSelection {
+  const selection = useRef<FileSelection | null>(null);
+  if (selection.current === null) selection.current = createFileSelection();
+  return selection.current;
+}
 
 interface ValidationError {
   row: number;
@@ -468,6 +480,7 @@ function PackageZipImportSection({ novelId }: { novelId: number | undefined }) {
   const [result, setResult] = useState<any>(null);
   const [isValidating, setIsValidating] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
+  const files = useFileSelection();
 
   const importMutation = trpc.admin.episodes.importPackageZip.useMutation();
   const utils = trpc.useUtils();
@@ -479,6 +492,9 @@ function PackageZipImportSection({ novelId }: { novelId: number | undefined }) {
       toast.error("กรุณาอัปโหลดไฟล์ .zip เท่านั้น");
       return;
     }
+    // From here on the screen shows this ZIP: a job still running for the
+    // previous one must not write here when it finishes.
+    files.select();
     setZipFile(file);
     setPreview(null);
     setResult(null);
@@ -494,11 +510,15 @@ function PackageZipImportSection({ novelId }: { novelId: number | undefined }) {
       return;
     }
 
+    const selection = files.current();
     setIsValidating(true);
     setResult(null);
     try {
       const zipBase64 = await readFileAsBase64(zipFile);
       const response = await importMutation.mutateAsync({ novelId, zipBase64, mode, dryRun: true, packageWithChapters });
+      // Another ZIP was picked while this one was read and checked: this
+      // preview is not what the screen shows now.
+      if (!files.isCurrent(selection)) return;
       setPreview(response);
       if (response.errorCount > 0) {
         toast.error(`พบ ${response.errorCount} แถวที่มีปัญหา`);
@@ -515,12 +535,18 @@ function PackageZipImportSection({ novelId }: { novelId: number | undefined }) {
   const handleConfirmImport = async () => {
     if (!novelId || !zipFile) return;
 
+    const selection = files.current();
     setIsImporting(true);
     try {
       const zipBase64 = await readFileAsBase64(zipFile);
       const response = await importMutation.mutateAsync({ novelId, zipBase64, mode, dryRun: false, packageWithChapters });
-      setResult(response);
-      setPreview(null);
+      // The import happened and is reported either way. The result card and
+      // the cleared preview belong to this screen only while it still shows
+      // this ZIP.
+      if (files.isCurrent(selection)) {
+        setResult(response);
+        setPreview(null);
+      }
       toast.success(`Import complete: ${response.successCount} สำเร็จ, ${response.errorCount} error`);
       await invalidateEpisodeQueries(utils, novelId);
     } catch (error: any) {
@@ -909,6 +935,7 @@ function MultiNovelPackageZipImportSection() {
   const [isValidating, setIsValidating] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const [overrideMap, setOverrideMap] = useState<Record<string, number>>({});
+  const files = useFileSelection();
 
   const importMutation = trpc.admin.episodes.importMultiNovelPackageZip.useMutation();
   const utils = trpc.useUtils();
@@ -920,6 +947,9 @@ function MultiNovelPackageZipImportSection() {
       toast.error("กรุณาอัปโหลดไฟล์ .zip เท่านั้น");
       return;
     }
+    // From here on the screen shows this ZIP: a job still running for the
+    // previous one must not write here when it finishes.
+    files.select();
     setZipFile(file);
     setPreview(null);
     setResult(null);
@@ -932,6 +962,7 @@ function MultiNovelPackageZipImportSection() {
       return;
     }
 
+    const selection = files.current();
     setIsValidating(true);
     setResult(null);
     try {
@@ -942,6 +973,9 @@ function MultiNovelPackageZipImportSection() {
         dryRun: true,
         novelIdOverrideMap: Object.keys(currentOverrideMap).length > 0 ? currentOverrideMap : undefined,
       });
+      // Another ZIP was picked while this one was read and checked: this
+      // preview is not what the screen shows now.
+      if (!files.isCurrent(selection)) return;
       setPreview(response);
       if (response.errorCount > 0) {
         toast.error(`พบ ${response.errorCount} แถวที่มีปัญหา จาก ${response.novelCount} นิยาย`);
@@ -966,6 +1000,7 @@ function MultiNovelPackageZipImportSection() {
   const handleConfirmImport = async () => {
     if (!zipFile) return;
 
+    const selection = files.current();
     setIsImporting(true);
     try {
       const zipBase64 = await readFileAsBase64(zipFile);
@@ -975,8 +1010,13 @@ function MultiNovelPackageZipImportSection() {
         dryRun: false,
         novelIdOverrideMap: Object.keys(overrideMap).length > 0 ? overrideMap : undefined,
       });
-      setResult(response);
-      setPreview(null);
+      // The import happened and is reported either way. The result card and
+      // the cleared preview belong to this screen only while it still shows
+      // this ZIP.
+      if (files.isCurrent(selection)) {
+        setResult(response);
+        setPreview(null);
+      }
       toast.success(
         `Import complete: ${response.successCount} สำเร็จ จาก ${response.novelCount} นิยาย, ${response.errorCount} error`
       );
@@ -1288,6 +1328,7 @@ export default function AdminEpisodeImportPage() {
   const [allowBlankOverwrite, setAllowBlankOverwrite] = useState(false);
   const [importing, setImporting] = useState(false);
   const [fileType, setFileType] = useState<"csv" | "xlsx">("csv");
+  const files = useFileSelection();
 
   // IPE-APP-HEAP-01: only the selected novel's episodes. Unscoped, this query
   // returned every episode of every novel; it stays disabled until a novel
@@ -1371,6 +1412,10 @@ export default function AdminEpisodeImportPage() {
       rawData = parseXLSXData(data as ArrayBuffer);
     }
 
+    // From here on the screen shows this file: an import still running for the
+    // previous one must not clear it when it finishes (IPE-APP-HEAP-01-R2).
+    files.select();
+
     if (rawData.length === 0) {
       setValidationErrors([]);
       setParsedEpisodes([]);
@@ -1390,6 +1435,18 @@ export default function AdminEpisodeImportPage() {
     }
   };
 
+  /**
+   * One spreadsheet import, start to finish (IPE-APP-HEAP-01-R2):
+   *
+   *   1. send the rows;
+   *   2. clear THIS file's preview - now, while it can still be told apart from
+   *      a file picked in the meantime;
+   *   3. report, then refresh the episode lists, with Import closed until the
+   *      refresh has finished.
+   *
+   * Nothing is written to the screen after step 3's await: by then the screen
+   * may show the next file.
+   */
   const handleImport = async () => {
     if (!novelId) {
       toast.error("Please select a novel");
@@ -1414,6 +1471,7 @@ export default function AdminEpisodeImportPage() {
       return;
     }
 
+    const selection = files.current();
     setImporting(true);
     let successCount = 0;
     let skippedCount = 0;
@@ -1436,20 +1494,27 @@ export default function AdminEpisodeImportPage() {
           errorCount++;
         }
       }
+
+      // The import is done, so its preview goes now, before anything is awaited
+      // - but only while the screen still shows this file. A file picked while
+      // the rows were being sent has replaced it, and has not been imported.
+      if (files.isCurrent(selection)) {
+        setParsedEpisodes([]);
+        setValidationErrors([]);
+      }
+
+      toast.success(
+        `Import complete: ${successCount} created/updated, ${skippedCount} skipped, ${errorCount} errors`
+      );
+
+      // The list the rows were matched against is now out of date: a second
+      // import would not see what this one wrote. Import stays closed until the
+      // refresh has finished, so the same rows cannot be sent again meanwhile,
+      // and nothing is written to the screen after it.
+      await invalidateEpisodeQueries(utils, novelId);
     } finally {
       setImporting(false);
     }
-
-    toast.success(
-      `Import complete: ${successCount} created/updated, ${skippedCount} skipped, ${errorCount} errors`
-    );
-
-    // The list the rows were matched against is now out of date: a second
-    // import would not see what this one wrote.
-    await invalidateEpisodeQueries(utils, novelId);
-
-    setParsedEpisodes([]);
-    setValidationErrors([]);
   };
 
   return (

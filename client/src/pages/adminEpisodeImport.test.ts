@@ -7,7 +7,7 @@
 // loaded list - and the behaviour of the three import modes, which did not change.
 import { describe, expect, it } from "vitest";
 import type { EpisodeIdentityRow, ParsedEpisode } from "./adminEpisodeImport";
-import { describeExistingEpisodes, planSpreadsheetImport, resolveExistingEpisodes } from "./adminEpisodeImport";
+import { createFileSelection, describeExistingEpisodes, planSpreadsheetImport, resolveExistingEpisodes } from "./adminEpisodeImport";
 
 function row(overrides: Partial<EpisodeIdentityRow> = {}): EpisodeIdentityRow {
   return {
@@ -256,5 +256,33 @@ describe("IPE-APP-HEAP-01-R1 Update existing episodes", () => {
       allowBlankOverwrite: false,
     });
     expect(result.ok && result.steps[0].action).toBe("create");
+  });
+});
+
+// IPE-APP-HEAP-01-R2: a job that finishes late must be able to tell whether
+// the screen still shows the file it was started for.
+describe("IPE-APP-HEAP-01-R2 which file the screen shows", () => {
+  it("numbers the files in the order the screen starts showing them; only the last one is current", () => {
+    const files = createFileSelection();
+    const first = files.current();
+    expect(files.isCurrent(first)).toBe(true);
+
+    const second = files.select();
+    expect(second).toBe(first + 1);
+    expect(files.current()).toBe(second);
+    expect(files.isCurrent(first)).toBe(false);
+    expect(files.isCurrent(second)).toBe(true);
+  });
+
+  it("two sections count separately: a file picked on one does not retire the other's job", () => {
+    const spreadsheet = createFileSelection();
+    const zip = createFileSelection();
+    const zipJob = zip.current();
+
+    spreadsheet.select();
+    spreadsheet.select();
+
+    expect(zip.isCurrent(zipJob)).toBe(true);
+    expect(spreadsheet.isCurrent(0)).toBe(false);
   });
 });
