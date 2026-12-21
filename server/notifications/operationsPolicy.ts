@@ -6,6 +6,7 @@ export interface NotificationSwitches {
   deliveryEnabled: boolean;
   inboxEnabled: boolean;
   catalogFanoutEnabled: boolean;
+  wishlistEnabled?: boolean;
   checkinRemindersEnabled: boolean;
 }
 export const NOTIFICATION_SWITCH_ENV_KEYS = Object.freeze({
@@ -13,6 +14,7 @@ export const NOTIFICATION_SWITCH_ENV_KEYS = Object.freeze({
   deliveryEnabled:"NOTIFICATIONS_DELIVERY_ENABLED",
   inboxEnabled:"NOTIFICATIONS_INBOX_ENABLED",
   catalogFanoutEnabled:"NOTIFICATIONS_CATALOG_FANOUT_ENABLED",
+  wishlistEnabled:"NOTIFICATIONS_WISHLIST_ENABLED",
   checkinRemindersEnabled:"NOTIFICATIONS_CHECKIN_REMINDERS_ENABLED",
 } satisfies Record<keyof NotificationSwitches,string>);
 
@@ -26,6 +28,9 @@ export function resolveNotificationSwitches(env:Readonly<Record<string,string|un
     deliveryEnabled: explicitEnabled(env.NOTIFICATIONS_DELIVERY_ENABLED),
     inboxEnabled: explicitEnabled(env.NOTIFICATIONS_INBOX_ENABLED),
     catalogFanoutEnabled: explicitEnabled(env.NOTIFICATIONS_CATALOG_FANOUT_ENABLED),
+    ...(env.NOTIFICATIONS_WISHLIST_ENABLED === undefined ? {} : {
+      wishlistEnabled: explicitEnabled(env.NOTIFICATIONS_WISHLIST_ENABLED),
+    }),
     checkinRemindersEnabled: explicitEnabled(env.NOTIFICATIONS_CHECKIN_REMINDERS_ENABLED),
   };
 }
@@ -35,7 +40,8 @@ export function mayCaptureNotification(
   switches:NotificationSwitches,
 ):boolean {
   if(!switches.producerEnabled)return false;
-  if(kind==="novel_published"||kind==="wishlist_episodes_published") {
+  if(kind==="wishlist_episodes_published") return switches.wishlistEnabled ?? switches.catalogFanoutEnabled;
+  if(kind==="novel_published") {
     return switches.catalogFanoutEnabled;
   }
   if(kind==="daily_checkin_reminder") return switches.checkinRemindersEnabled;

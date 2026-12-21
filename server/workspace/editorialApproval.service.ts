@@ -1,3 +1,4 @@
+import { witnessWorkspaceDraft } from "../notifications/wishlistPublication";
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, sql } from "drizzle-orm";
 import {
@@ -1532,6 +1533,7 @@ export async function stageEditorialEpisodeDraft(input: {
           }
           throw error;
         }
+        await witnessWorkspaceDraft(tx, episodeId);
       } else {
         if (existingEpisode.isPublished) {
           // Preserve the live Episode row and stable id until Controlled Publish.

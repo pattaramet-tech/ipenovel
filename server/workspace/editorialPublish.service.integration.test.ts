@@ -1,3 +1,6 @@
+import "../notifications/firstEventE2EEnv";
+import { clearWishlistFixture } from "../test-helpers/wishlistFixture";
+import { notificationDigestBatches as batches, notificationDigestMemberships as members, notificationEvents as events } from "../notifications/tables";
 import { and, eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -350,6 +353,7 @@ describe.sequential("IPE-055-G Controlled Publish integration", () => {
       });
       const runId = preparedV2.publishRun!.id;
       expect(runId).not.toBe(staleRunId);
+      expect(await db.select().from(batches).where(eq(batches.novelId, novel.id))).toHaveLength(0);
 
       const enqueued = await requestEditorialPublish({
         actorUserId: owner.id,
@@ -383,6 +387,12 @@ describe.sequential("IPE-055-G Controlled Publish integration", () => {
       const [episode] = await db.select().from(episodes)
         .where(eq(episodes.id, stagedEpisodeId!));
       expect(episode.isPublished).toBe(true);
+      const [batch] = await db.select().from(batches).where(eq(batches.novelId, novel.id));
+      expect(batch).toMatchObject({ state: "finalized", batchKey: "wr" + runId + "n" + novel.id });
+      const claims = await db.select().from(members).where(eq(members.batchId, batch.id));
+      expect(claims).toMatchObject([{ state: "emitted", episodeId: BigInt(episode.id) }]);
+      expect(await db.select().from(events).where(eq(events.eventKey, claims[0].firstEventKey!)))
+        .toMatchObject([{ kind: "wishlist_episodes_published" }]);
       expect(episode.publishedAt).toBeTruthy();
       const [publishItem] = await db.select().from(workspacePublishItems)
         .where(eq(workspacePublishItems.runId, runId));
@@ -416,6 +426,7 @@ describe.sequential("IPE-055-G Controlled Publish integration", () => {
         .where(eq(workspaceWorkspaces.id, workspace.workspaceId));
       await db.delete(workspaceGoogleConnections)
         .where(eq(workspaceGoogleConnections.userId, owner.id));
+      await clearWishlistFixture(db, novel.id);
       if (stagedEpisodeId) {
         await db.delete(episodes).where(eq(episodes.id, stagedEpisodeId));
       }
@@ -639,6 +650,8 @@ describe.sequential("IPE-055-G Controlled Publish integration", () => {
       expect(finalEpisodes).toHaveLength(1);
       expect(finalEpisodes[0]?.episodeNumber).toBe("036 - 038");
       expect(finalEpisodes[0]?.isPublished).toBe(true);
+      const digests = await db.select().from(batches).where(eq(batches.novelId, novel.id));
+      expect(digests).toMatchObject([{ state: "finalized", batchKey: "wr" + runId + "n" + novel.id }]);
       const publishedBoard = await getEditorialBoard({
         actorUserId: owner.id,
         workspaceId: workspace.workspaceId,
@@ -675,6 +688,7 @@ describe.sequential("IPE-055-G Controlled Publish integration", () => {
       await db
         .delete(workspaceGoogleConnections)
         .where(eq(workspaceGoogleConnections.userId, owner.id));
+      await clearWishlistFixture(db, novel.id);
       await db.delete(episodes).where(eq(episodes.novelId, novel.id));
       await db.delete(novels).where(eq(novels.id, novel.id));
       await db.delete(users).where(eq(users.id, owner.id));

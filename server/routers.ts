@@ -138,7 +138,8 @@ import {
   readCursorSigningKeyFromEnv,
   requireNotificationsEnabled,
 } from "./notifications/appWiring";
-import { recordEpisodeCreationNotificationIfEnabled } from "./notifications/episodePublicationProducer";
+import { isReaderOffer, lockedDrafts } from "./notifications/wishlistPublication";
+import { recordEpisodeFirstPublicationIfEnabled, recordEpisodeCreationNotificationIfEnabled } from "./notifications/episodePublicationProducer";
 import { recordOrderCompletionIfEnabled } from "./notifications/orderCompletionProducer";
 import {recordOrderEarnings} from "./services/authorEarningsLedger";
 import {retryEarningsDeadlock} from "./services/earningsDeadlockRetry";
@@ -2585,24 +2586,15 @@ export const appRouter = router({
               const created = await db.createEpisode(input.writerEditor
                 ? { ...episodeData, publishedAt: input.isPublished ? new Date() : undefined }
                 : episodeData, tx);
-              // IPE-NOTIFICATIONS P2-A: a brand-new episode created
-              // published under a CURRENTLY published novel claims its
-              // first-publication marker and writes event/outbox/digest in
-              // THIS transaction (marker-atomic, gated; disabled = zero
-              // notification SQL). The adapter mirrors db.createEpisode's
-              // effective publication rule (isPublished !== false - an
-              // omitted flag is born published), ignores any client-supplied
-              // backdated publishedAt, and never queries the wishlist
-              // audience. Updates/republishes are deliberately not wired (no
-              // durable provenance); audience selection stays in the
-              // delivery worker.
-              await recordEpisodeCreationNotificationIfEnabled(tx, {
-                createdEpisodeId: (created as { id?: unknown } | null | undefined)?.id,
-                novelId: input.novelId,
-                requestedIsPublished: input.isPublished,
-                flags: notificationFlags,
-                env: process.env,
-              });
+              if (isReaderOffer(input.saleMode, input.price)) {
+                await recordEpisodeCreationNotificationIfEnabled(tx, {
+                  createdEpisodeId: (created as { id?: unknown } | null | undefined)?.id,
+                  novelId: input.novelId,
+                  requestedIsPublished: input.isPublished,
+                  flags: notificationFlags,
+                  env: process.env,
+                });
+              }
               if (!input.writerEditor) return created;
               const row = await db.getEpisodeById(created.id, tx);
               return { ...created, editorRevision: episodeEditorRevision(row) };
@@ -2652,7 +2644,14 @@ export const appRouter = router({
                   throw new TRPCError({ code: "CONFLICT", message: "เลขตอนนี้มีอยู่แล้ว กรุณาใช้เลขอื่น" });
                 }
               }
+              const draft = data.isPublished === true ? (await lockedDrafts(tx, [episodeId])).get(episodeId) : undefined;
               if (Object.keys(data).length) await db.updateEpisode(episodeId, data, tx);
+              if (draft && isReaderOffer(data.saleMode ?? draft.saleMode, data.price ?? draft.price)) {
+                await recordEpisodeFirstPublicationIfEnabled(tx, {
+                  episodeId, novelId: draft.novelId, isPublished: true,
+                  flags: notificationFlags, env: process.env,
+                });
+              }
               if (expectedEditorRevision === undefined) return { success: true as const };
               const row = await db.getEpisodeById(episodeId, tx);
               return { success: true as const, editorRevision: episodeEditorRevision(row) };

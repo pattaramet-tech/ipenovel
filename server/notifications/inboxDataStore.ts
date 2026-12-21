@@ -1,3 +1,4 @@
+import { readWishlistUpdates, wishlistSummary } from "./wishlistSummary";
 import { and, count, desc, eq, isNull, lt, lte } from "drizzle-orm";
 import { notificationBulkOperations as ops, notificationEvents as events,
   notificationPreferences as prefs, notificationRecipients as recipients,
@@ -90,7 +91,7 @@ export function createInboxDataStore(database:any):NotificationApiStore {
       if(query.unreadOnly)filters.push(isNull(recipients.readAt));
       if(query.beforeSequence!==null)filters.push(lt(recipients.receivedSequence,query.beforeSequence));
       const rows=await database.select({
-        id:recipients.id,category:recipients.category,kind:events.kind,
+        id:recipients.id,eventId:events.id,category:recipients.category,kind:events.kind,
         sourceType:events.sourceType,sourceId:events.sourceId,
         readAt:recipients.readAt,createdAt:recipients.createdAt,
         receivedSequence:recipients.receivedSequence,
@@ -98,7 +99,8 @@ export function createInboxDataStore(database:any):NotificationApiStore {
         .where(and(...filters)).orderBy(desc(recipients.receivedSequence)).limit(query.limit);
       // Bounded lookups, scoped to the CURRENT owner, never raw event payloads.
       const actions = rows.map((item: any) => receiptActionForSource(item.kind, item.sourceType, item.sourceId));
-      const [chapters, orderReceipts] = await Promise.all([
+      const [updates, chapters, orderReceipts] = await Promise.all([
+        readWishlistUpdates(database, rows),
         readOwnedChapterReceipts(database, query.actorUserId, actions.filter((a: any) => a?.kind === "chapter").map((a: any) => a.id)),
         readOwnedOrderReceipts(database, query.actorUserId, actions.filter((a: any) => a?.kind === "order").map((a: any) => a.id)),
       ]);
@@ -109,9 +111,11 @@ export function createInboxDataStore(database:any):NotificationApiStore {
         const action = actions[index];
         const chapter = action?.kind === "chapter" ? chapters.get(action.id) : undefined;
         const order = action?.kind === "order" ? orderReceipts.get(action.id) : undefined;
-        const summary = chapter ? chapterReceiptSummary(chapter) : order
+        const update = updates.get(item.eventId);
+        const summary = update ? wishlistSummary(update.title, update.labels) : chapter ? chapterReceiptSummary(chapter) : order
           ? orderReceiptSummary(order) : present.summary;
         return {id:String(item.id),...present,summary,
+          ...(update ? { novelId: update.novelId } : {}),
           ...(action && (chapter || order) ? {purchaseAction: action} : {}),
           readAt:item.readAt,createdAt:item.createdAt,receivedSequence:BigInt(item.receivedSequence)} as InboxView;
       });

@@ -1,3 +1,4 @@
+import { lockedDrafts, publishImportDigest } from "../notifications/wishlistPublication";
 import { createHash } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
@@ -100,6 +101,7 @@ export async function applyBulkEpisodePublish(actorId: number, ids: number[], pl
     }
     const publishable = plan.items.filter(i => i.reason === null).map(i => i.id);
     if (publishable.length) {
+      const drafts = await lockedDrafts(tx, action.kind === "publish" ? publishable : []);
       const publishedAt = new Date();
       const values = action.kind === "publish" ? { isPublished: true, publishedAt, firstPublishedAt: sql`coalesce(${episodes.firstPublishedAt}, NOW())` }
         : action.kind === "draft" ? { isPublished: false } : { price: action.price };
@@ -109,6 +111,15 @@ export async function applyBulkEpisodePublish(actorId: number, ids: number[], pl
       ));
       if (result.affectedRows !== publishable.length) {
         throw new TRPCError({ code: "CONFLICT", message: "ดำเนินการไม่ครบ ระบบยกเลิกรายการทั้งหมดแล้ว" });
+      }
+      const byNovel = new Map<number, number[]>();
+      drafts.forEach(({ novelId }, id) => {
+        const list = byNovel.get(novelId) ?? [];
+        list.push(id);
+        byNovel.set(novelId, list);
+      });
+      for (const [novelId, ids] of Array.from(byNovel)) {
+        await publishImportDigest(tx, novelId, ids, publishedAt);
       }
     }
     return { published: publishable.length, items: plan.items };

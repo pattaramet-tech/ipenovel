@@ -1,3 +1,4 @@
+import { collectWorkspacePublication } from "../notifications/wishlistPublication";
 import { and, asc, eq, sql } from "drizzle-orm";
 import {
   episodes,
@@ -577,6 +578,9 @@ export function createIpeNovelWorkspacePublishProvider(): WorkspacePublishProvid
           .set({ publicationStatus: "published" })
           .where(eq(novels.id, request.targetId));
 
+        if (!replacementStage) {
+          await collectWorkspacePublication(tx, request.publishRunId, episode, publishedNow);
+        }
         const [requester] = await tx
           .select({ requestedByUserId: workspacePublishRuns.requestedByUserId })
           .from(workspacePublishRuns)

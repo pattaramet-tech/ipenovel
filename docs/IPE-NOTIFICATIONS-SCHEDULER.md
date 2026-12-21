@@ -69,6 +69,29 @@ the other channel's database.
   (`NOTIFICATIONS_CATALOG_FANOUT_ENABLED`,
   `NOTIFICATIONS_CHECKIN_REMINDERS_ENABLED`).
 
+## Wishlist publication behavior (IPE-NOTIFICATION-02)
+
+For Wishlist alone, keep catalog fanout disabled and set the Wishlist override
+to `true` on both producer and delivery processes. Master, delivery, UI and
+activation gates still apply. An explicit `false` pauses both Wishlist capture
+and delivery. Existing pending deliveries can resume when re-enabled.
+There is no scan of historical publications or replay of disabled imports.
+
+A single creation or proven draft publication is one action. A selected group
+of drafts or a Multi-Novel ZIP produces one event per novel in the successful
+transaction. Workspace records draft evidence only on insert and commits each
+new membership with its provider receipt. The successful run finalization
+releases one digest using the earliest publication as the follower cutoff.
+Incomplete runs do not send a partial digest. Replacements, previously public
+rows and buyer-only packages priced at 9999 or more are excluded.
+
+To qualify locally, use a disposable `ipenovel_test` database prepared via
+`pnpm test:db:prepare`. Run `pnpm test:integration server/notifications/
+server/workspace/editorialPublish.service.integration.test.ts
+server/services/multiPackageReview.integration.test.ts`. Verify the inbox
+opens the public novel, excludes late follows and opt-outs and stays unchanged
+after retries. No new scheduled task or schema migration is needed.
+
 ## Coolify Scheduled Task Configuration (Production & Staging)
 
 Create ONE Coolify **Scheduled Task** inside the target application resource
@@ -102,7 +125,8 @@ openssl rand -hex 32   # 64 hex chars = 32 random bytes (generate separately for
 | `NOTIFICATIONS_ACTIVATION_AT` | Runtime | UTC ISO-8601 cutover timestamp (`YYYY-MM-DDTHH:MM:SS.000Z`) | UTC ISO-8601 cutover timestamp (`YYYY-MM-DDTHH:MM:SS.000Z`) | Pin to activation instant to block historical backfill |
 | `NOTIFICATIONS_ENABLED` | Runtime | `true` | `true` | Master API + producer gate (exact `"true"`) |
 | `NOTIFICATIONS_DELIVERY_ENABLED` | Runtime | `true` | `true` | Scheduler delivery gate (exact `"true"`); set `false` for instant kill-switch |
-| `NOTIFICATIONS_CATALOG_FANOUT_ENABLED` | Runtime | `false` → `true` after finance verified | `false` initially (`true` in Phase 2) | Gates `novel_published` & `wishlist_episodes_published` |
+| `NOTIFICATIONS_CATALOG_FANOUT_ENABLED` | Runtime | `false` | `false` | Controls new-novel broadcasts and the legacy Wishlist default |
+| `NOTIFICATIONS_WISHLIST_ENABLED` | Runtime | unset | unset | Optional Wishlist-only override shared by the web app and scheduler. Only exact `true` enables it when set. |
 | `NOTIFICATIONS_CHECKIN_REMINDERS_ENABLED` | Runtime | `false` | `false` | **Keep `false`**: delivery-time revalidation exists, but no reminder producer is wired yet |
 | `VITE_NOTIFICATIONS_UI_ENABLED` | **Build-time** | `true` (requires rebuild) | `true` (requires rebuild) | Baked into client bundle by `vite build`; coordinate build with runtime activation |
 

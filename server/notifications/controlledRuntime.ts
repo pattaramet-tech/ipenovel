@@ -86,6 +86,7 @@ export function createControlledNotificationRuntime(
       createQualifiedSqlAudienceReader(database),
       {
         catalogFanoutEnabled: flags.catalogFanoutEnabled,
+        wishlistEnabled: flags.wishlistEnabled,
         checkinRemindersEnabled: flags.checkinRemindersEnabled,
       },
     );

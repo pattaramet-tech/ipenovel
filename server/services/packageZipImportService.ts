@@ -1,3 +1,4 @@
+import { captureWishlist, isReaderOffer, lockedDrafts, publishImportDigest } from "../notifications/wishlistPublication";
 import { reviewPackages, type PackReview } from "./multiPackageReview";
 import AdmZip from "adm-zip";
 import * as XLSX from "xlsx";
@@ -1705,6 +1706,10 @@ export async function importMultiNovelPackageRows(
       const invalid = plan.find(item => item.error);
       if (invalid) throw new Error(`แถว ${invalid.row.row} • ${invalid.error}`);
       const written: MultiNovelImportSummary["results"] = [];
+      const drafts = await lockedDrafts(tx, plan.flatMap(({ target, row }) =>
+        target && row.isPublished && !target.isPublished ? [target.id] : []));
+      const published: number[] = [];
+      const startedAt = new Date();
       for (const { row, target, title } of plan) {
         const data = {
           title, price: row.price, isFree: row.isFree, isPublished: row.isPublished,
@@ -1715,18 +1720,22 @@ export async function importMultiNovelPackageRows(
         const episodeNumber = target && normalizeEpisodeRange(target.episodeNumber) === normalizeEpisodeRange(row.episodeNumber)
           ? target.episodeNumber : row.episodeNumber;
         let episodeId: number;
+        const eligible = captureWishlist && row.isPublished && isReaderOffer("package", row.price);
+        const first = eligible && (!target || drafts.has(target.id));
         if (target) {
           await db.updateEpisode(target.id, { ...data, episodeNumber }, tx);
           episodeId = target.id;
         } else {
           episodeId = (await db.createEpisode({ ...data, novelId, episodeNumber }, tx)).id;
         }
+        if (first) published.push(episodeId);
         written.push({
           row: row.row, novelId, episodeNumber, episodeId, preservedFileUrl: Boolean(target?.hasFile),
           action: target ? "updated" : "created",
           message: `${target ? "อัปเดต" : "สร้าง"} #${episodeId} • ${episodeNumber} • ${title}`,
         });
       }
+      await publishImportDigest(tx, novelId, published, startedAt);
       return written;
     };
     try {

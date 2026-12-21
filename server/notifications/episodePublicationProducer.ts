@@ -4,20 +4,16 @@ import { isDuplicateKeyError } from "../helpers/databaseErrorClassifier";
 import { notificationEvents, notificationPublicationMarkers } from "./tables";
 import { insertQualifiedNotification } from "./eventIngress";
 import { createTransactionalEventOutboxAdapter } from "./eventOutboxStore";
-import type { NotificationRuntimeFlags } from "./runtimeGate";
+import { wishlistEnabled, type NotificationRuntimeFlags } from "./runtimeGate";
 import { resolveNotificationsActivationAt } from "./novelPublicationProducer";
 
 /**
- * P2-A `wishlist_episodes_published` producer (admin/author catalog episode
- * CREATION only).
+ * Single-episode producer for create-published and the first publication
+ * of a tracked draft under the catalog write lock.
  *
- * Scope discipline: this producer fires for a BRAND-NEW episode created with
- * `isPublished=true` whose parent novel is CURRENTLY "published", verified
- * from authoritative rows inside the caller's transaction. Episode updates,
- * republishing, Workspace/ZIP publishing and financial flows deliberately do
- * NOT call it (an absent marker proves nothing about first-ever publication
- * for pre-existing episodes - see novelPublicationProducer.ts's provenance
- * policy).
+ * The caller verifies newness. This function checks the parent publication
+ * and claims a marker in the same transaction. A missing marker alone is
+ * never evidence that a historical episode has not been published.
  *
  * Recipient selection is NOT the producer's concern: it writes event,
  * outbox, digest membership and the durable first-publication marker only;
@@ -54,7 +50,7 @@ export async function recordEpisodeFirstPublicationIfEnabled(
     throw new Error("Invalid episode publication identity");
   }
   // Gate FIRST, before ANY notification-only configuration or table access.
-  if (!flags.notificationsEnabled || !flags.catalogFanoutEnabled) {
+  if (!wishlistEnabled(flags)) {
     return { status: "disabled" };
   }
   if (isPublished !== true) {

@@ -61,6 +61,7 @@ export interface NotificationTransportClient {
           createdAt: Date | string;
           readAt: Date | string | null;
           purchaseAction?: PurchaseAction;
+          novelId?: number;
         }>;
         nextCursor: string | null;
       }>;
@@ -427,7 +428,9 @@ export function NotificationBellSession({ scope, client: clientOverride }: Notif
       }}
       onOpenItem={async id => {
         if (!isScopeStillCurrent(queryClient, scope, activeRef)) return;
-        const href = purchaseActionHref(items.find(item => item.id === id)?.purchaseAction);
+        const item = items.find(row => row.id === id);
+        const href = item?.category === "novel" && item.novelId && Number.isSafeInteger(item.novelId) && item.novelId > 0
+          ? "/novels/" + item.novelId : purchaseActionHref(item?.purchaseAction);
         await markRead.mutateAsync({ id });
         // A delayed response from a prior account must never navigate the new session.
         if (href && isScopeStillCurrent(queryClient, scope, activeRef)) {

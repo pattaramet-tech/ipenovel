@@ -1,3 +1,4 @@
+import { finalizeWorkspaceDigest } from "../notifications/wishlistPublication";
 import { and, asc, eq, or, sql } from "drizzle-orm";
 import {
   workspaceDocumentBindings,
@@ -620,6 +621,9 @@ export async function finalizePublishExecution(input: {
     if (affectedRows(runUpdate) !== 1) throw new WorkspacePublishExecutionError("PUBLISH_RUN_CONFLICT", "Publish run changed during finalization.");
 
     if (status === "published") {
+      if (context.destination.targetType === "novel") {
+        await finalizeWorkspaceDigest(tx, input.runId, context.destination.targetId);
+      }
       const fingerprintUpdate = await tx.update(workspaceDocumentFingerprints).set({
         lastPublishedSha256: source.snapshot.normalizedSha256.toLowerCase(),
         version: sql`${workspaceDocumentFingerprints.version} + 1`,

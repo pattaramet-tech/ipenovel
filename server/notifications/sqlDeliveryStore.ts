@@ -29,6 +29,7 @@ export type QualifiedAudienceReader = (
 
 export interface SqlDeliveryFeatureGates {
   catalogFanoutEnabled: boolean;
+  wishlistEnabled?: boolean;
   checkinRemindersEnabled: boolean;
 }
 
@@ -154,8 +155,8 @@ export function createSqlNotificationDeliveryStore(
   }
   const enabledKinds = NOTIFICATION_KINDS.filter(kind =>
     kind === "daily_checkin_reminder" ? gates.checkinRemindersEnabled :
-    (kind === "novel_published" || kind === "wishlist_episodes_published")
-      ? gates.catalogFanoutEnabled : true);
+    kind === "wishlist_episodes_published" ? (gates.wishlistEnabled ?? gates.catalogFanoutEnabled) :
+    kind === "novel_published" ? gates.catalogFanoutEnabled : true);
   const enabledSet = new Set<string>(enabledKinds);
   const checkedEnabledKind = (kind: string): NotificationKind => {
     const valid = checkedKind(kind);
