@@ -1,3 +1,4 @@
+import { navigateSaleTabs } from "@/lib/navigateSaleTabs";
 import { useParams, useLocation } from "wouter";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { useLanguage } from "@/contexts/LanguageContext";
@@ -29,15 +30,11 @@ export default function NovelDetailPage() {
   const { user } = useAuth();
   const { t, language } = useLanguage();
   const [selectedEpisodes, setSelectedEpisodes] = useState<number[]>([]);
-  const [searchTerm, setSearchTerm] = useState("");
-  // Default sort is always numeric episode order (ascending) - never title
-  // A-Z/Z-A, which previously made #10 sort before #1/#2.
-  const [sortBy, setSortBy] = useState<"episodeAsc" | "episodeDesc" | "newest" | "oldest">("episodeAsc");
-  // Per-chapter direct-purchase ("ขายรายบท") is no longer a primary storefront
-  // surface - cart/checkout via packages is the main sale flow now. Existing
-  // saleMode="chapter" data/purchases are untouched; free or already-owned
-  // chapters still surface under "ทั้งหมด" (see visibleReaderEpisodes below).
-  const [saleType, setSaleType] = useState<"all" | "package">("all");
+  type SaleTab = "package" | "chapter";
+  type SortOrder = "episodeAsc" | "episodeDesc" | "newest" | "oldest";
+  type Filter = { searchTerm: string; sortBy: SortOrder };
+  const [saleType, setSaleType] = useState<SaleTab>("package");
+  const [tabFilters, setTabFilters] = useState<Partial<Record<SaleTab, Filter>>>({});
   const [purchasingEpisodeId, setPurchasingEpisodeId] = useState<number | null>(null);
   const [coverLoadFailed, setCoverLoadFailed] = useState(false);
   // Table-of-contents accordion state, keyed by "<chapter|file>:<group.key>" so
@@ -302,6 +299,24 @@ export default function NovelDetailPage() {
   };
 
   // IMPORTANT: useMemo MUST be called before any early returns to avoid React Hook Order Violation
+  // Resolve the active tab before filtering. A search never hides the other tab.
+  const hasPackageRows = Array.isArray(episodes) && episodes.some(ep => ep?.saleMode === "package");
+  const hasReaderRows = Array.isArray(episodes) && episodes.some(ep => ep?.saleMode === "chapter");
+  const activeSaleType: SaleTab = hasPackageRows && hasReaderRows
+    ? saleType : hasReaderRows ? "chapter" : "package";
+  // Each tab carries its own search/sort; the defaults apply until it has any.
+  const tabFilter: Partial<Filter> = tabFilters[activeSaleType] ?? {};
+  const searchTerm: string = tabFilter.searchTerm ?? "";
+  const sortBy: SortOrder = tabFilter.sortBy ?? "episodeAsc";
+  const setFilter = (change: Partial<Filter>) => setTabFilters(current => ({
+    ...current, [activeSaleType]: { searchTerm, sortBy, ...change },
+  }));
+  useEffect(() => {
+    setSaleType("package");
+    setTabFilters({});
+    setExpandedGroups({});
+  }, [validNovelId]);
+
   // Filter and sort episodes
   const filteredAndSortedEpisodes = useMemo(() => {
     if (!episodes || !Array.isArray(episodes)) return { freeEpisodes: [], paidEpisodes: [], packageEpisodes: [], readerEpisodes: [] };
@@ -310,6 +325,7 @@ export default function NovelDetailPage() {
     const searchLower = searchTerm.toLowerCase();
     const filtered = episodes.filter((ep: any) => {
       if (!ep) return false;
+      if (ep.saleMode !== activeSaleType) return true;
       const titleMatch = ep.title?.toLowerCase().includes(searchLower) || false;
       const numberMatch = ep.episodeNumber?.toString().includes(searchTerm) || false;
       return titleMatch || numberMatch;
@@ -360,13 +376,9 @@ export default function NovelDetailPage() {
     const readerEpisodes = sorted.filter((ep: any) => ep && ep.saleMode === "chapter");
 
     return { freeEpisodes, paidEpisodes, packageEpisodes, readerEpisodes };
-  }, [episodes, searchTerm, sortBy]);
+  }, [episodes, searchTerm, sortBy, activeSaleType]);
   const { packageEpisodes } = filteredAndSortedEpisodes;
 
-  // Table-of-contents groups (บทที่ 1-100, 101-200, ...) for each sale type.
-  // Grouping always orders episodes numerically within a group regardless of
-  // the active sortBy, since a table of contents should read top-to-bottom by
-  // chapter number - groupEpisodesByHundreds sorts each bucket internally.
   // Chapter rows are sold individually again (package -> chapter split): every
   // published chapter row is listed, with its own price/buy button. Chapters
   // already unlocked through an owned package are shown as readable and never
@@ -381,8 +393,17 @@ export default function NovelDetailPage() {
     [visibleReaderEpisodes]
   );
   const readerEpisodeGroups = useMemo(
-    () => groupEpisodesByHundreds(visibleReaderEpisodes),
-    [visibleReaderEpisodes]
+    () => {
+      // Date ordering spans numeric buckets, so it uses the sorted list directly.
+      if (sortBy === "newest" || sortBy === "oldest") return [];
+      const groups = groupEpisodesByHundreds(visibleReaderEpisodes);
+      if (sortBy === "episodeDesc") {
+        groups.reverse();
+        for (const group of groups) group.episodes.reverse();
+      }
+      return groups;
+    },
+    [visibleReaderEpisodes, sortBy]
   );
 
   // Storefront counts are commercial rows, matching the package list shown
@@ -956,31 +977,55 @@ export default function NovelDetailPage() {
           <div>
             <h2 className="text-2xl font-bold mb-4 px-1">{t("status.episodes")}</h2>
 
-            {/* Sale Type Tabs */}
-            <div className="flex gap-2 mb-6 border-b overflow-x-auto">
-              <button
-                onClick={() => setSaleType("all")}
-                className={`px-4 py-3 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
-                  saleType === "all"
-                    ? "border-blue-600 text-blue-600"
-                    : "border-transparent text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                ทั้งหมด <span className="ml-1 text-xs font-normal text-muted-foreground">({totalReadableChapterCount})</span>
-              </button>
-              {packageEpisodes.length > 0 && (
-                <button
-                  onClick={() => setSaleType("package")}
-                  className={`px-4 py-3 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
-                    saleType === "package"
-                      ? "border-blue-600 text-blue-600"
-                      : "border-transparent text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  ขายแพ็ก <span className="ml-1 text-xs font-normal text-muted-foreground">({packageEpisodes.length})</span>
-                </button>
-              )}
-            </div>
+            {/* Sale Type Tabs - IPE-EXPORT-02: แพ็ก first and by default, then
+                รายบท. A tab is offered while the novel has rows of that kind
+                (decided before the search filter, so a search only empties a
+                tab, never removes it); a chapter-only novel falls back to
+                รายบท. Search and sort belong to each tab alone: the open tab's
+                count follows its own search while the other keeps its full
+                count, like the stats above. */}
+            {(hasPackageRows || hasReaderRows) && (
+              <div className="flex gap-2 mb-6 border-b overflow-x-auto" role="tablist" onKeyDown={navigateSaleTabs} aria-label="ประเภทการขาย">
+                {hasPackageRows && (
+                  <button
+                    type="button"
+                    role="tab"
+                    id="novel-detail-tab-package"
+                    tabIndex={activeSaleType === "package" ? 0 : -1}
+                    aria-selected={activeSaleType === "package"}
+                    aria-controls="novel-detail-tab-panel"
+                    data-testid="novel-detail-tab-package"
+                    onClick={() => setSaleType("package")}
+                    className={`px-4 py-3 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
+                      activeSaleType === "package"
+                        ? "border-blue-600 text-blue-600"
+                        : "border-transparent text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    แพ็ก <span className="ml-1 text-xs font-normal text-muted-foreground">({packageEpisodes.length})</span>
+                  </button>
+                )}
+                {hasReaderRows && (
+                  <button
+                    type="button"
+                    role="tab"
+                    id="novel-detail-tab-chapter"
+                    tabIndex={activeSaleType === "chapter" ? 0 : -1}
+                    aria-selected={activeSaleType === "chapter"}
+                    aria-controls="novel-detail-tab-panel"
+                    data-testid="novel-detail-tab-chapter"
+                    onClick={() => setSaleType("chapter")}
+                    className={`px-4 py-3 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
+                      activeSaleType === "chapter"
+                        ? "border-blue-600 text-blue-600"
+                        : "border-transparent text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    รายบท <span className="ml-1 text-xs font-normal text-muted-foreground">({visibleReaderEpisodes.length})</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Search and Sort Controls */}
             <div className="flex flex-col sm:flex-row gap-3">
@@ -989,13 +1034,13 @@ export default function NovelDetailPage() {
                 <Input
                   placeholder={t("novel.searchPlaceholder")}
                   value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
+                  onChange={(e) => setFilter({ searchTerm: e.target.value })}
                   className="pl-10 h-10"
                 />
               </div>
               <select
                 value={sortBy}
-                onChange={(e) => setSortBy(e.target.value as any)}
+                onChange={(e) => setFilter({ sortBy: e.target.value as SortOrder })}
                 className="px-4 py-2 border border-input rounded-md bg-background text-foreground text-sm font-medium h-10 cursor-pointer"
               >
                 <option value="episodeAsc">เลขตอนน้อยไปมาก</option>
@@ -1006,8 +1051,16 @@ export default function NovelDetailPage() {
             </div>
           </div>
 
-          {/* Episodes List - grouped as a table of contents (บทที่ 1-100, 101-200, ...) */}
-          <div className="space-y-6">
+          {/* Episodes List - IPE-EXPORT-02: the ACTIVE tab's rows only, never a
+              mixed list. แพ็ก is a flat commercial list; รายบท is a table of
+              contents grouped บทที่ 1-100, 101-200, ... of every published
+              chapter row. Search and sort apply to whichever tab is open. */}
+          <div
+            className="space-y-6"
+            role="tabpanel"
+            id="novel-detail-tab-panel"
+            aria-labelledby={hasPackageRows || hasReaderRows ? `novel-detail-tab-${activeSaleType}` : undefined}
+          >
             {episodesError ? (
               <Card className="border-red-200 bg-red-50 p-8 text-center">
                 <p className="font-medium text-red-700">โหลดรายการตอนที่เผยแพร่ไม่สำเร็จ</p>
@@ -1015,41 +1068,33 @@ export default function NovelDetailPage() {
               </Card>
             ) : episodesLoading ? (
               <Card className="p-8 text-center"><p className="text-muted-foreground">กำลังโหลดรายการตอน…</p></Card>
-            ) : saleType === "all" && totalReadableChapterCount === 0 ? (
-              <Card className="p-8 text-center">
-                <p className="text-muted-foreground">ไม่มีตอนที่ตรงกับการค้นหา</p>
-              </Card>
-            ) : saleType === "all" ? (
-              <>
-                {/* Free/already-owned single chapters - per-chapter sale is no
-                    longer the primary storefront, but existing free/owned
-                    content must stay visible and readable here. */}
-                {visibleReaderEpisodes.length > 0 && (
-                  <div>
-                    <h3 className="text-lg font-semibold mb-3 text-blue-600">รายบท ({visibleReaderEpisodes.length})</h3>
-                    {renderEpisodeGroupAccordion(readerEpisodeGroups, "chapter", renderChapterEpisodeCard)}
-                  </div>
-                )}
-                {/* Public commerce is one row per Episode Pack. packageToc stays
-                    backend/reader metadata and is never expanded into storefront rows. */}
-                {packageEpisodes.length > 0 && (
-                  <div>
-                    <h3 className="text-lg font-semibold mb-3 text-amber-600">ขายแพ็ก ({packageEpisodes.length})</h3>
-                    <div className="space-y-3">{packageEpisodes.map(renderPackageEpisodeCard)}</div>
-                  </div>
-                )}
-              </>
-            ) : saleType === "package" ? (
-              // Package tab: packageEpisodes only, cart/checkout flow, web-read only,
-              // flat list (no range grouping - see comment above).
+            ) : activeSaleType === "package" ? (
+              // แพ็ก tab: package rows only, cart/checkout flow, web-read only,
+              // flat list (no range grouping). packageToc stays backend/reader
+              // metadata and is never expanded into storefront rows.
+              // Public commerce is one row per Episode Pack.
               packageEpisodes.length > 0 ? (
                 <div className="space-y-3">{packageEpisodes.map(renderPackageEpisodeCard)}</div>
               ) : (
+                // The tab only exists while the novel HAS packages, so an empty
+                // list here means the search matched none of them.
                 <Card className="p-8 text-center">
-                  <p className="text-muted-foreground">ยังไม่มีแพ็กให้ซื้อ</p>
+                  <p className="text-muted-foreground">ไม่มีตอนที่ตรงกับการค้นหา</p>
                 </Card>
               )
-            ) : null}
+            ) : visibleReaderEpisodes.length > 0 ? (
+              // รายบท tab: chapter rows only. Per-chapter sale is no longer the
+              // primary storefront, but free and already-owned chapters (and
+              // chapters unlocked through an owned package) stay listed and
+              // readable here - each with its own price/buy button.
+              sortBy === "newest" || sortBy === "oldest"
+                ? visibleReaderEpisodes.map(renderChapterEpisodeCard)
+                : renderEpisodeGroupAccordion(readerEpisodeGroups, "chapter", renderChapterEpisodeCard)
+            ) : (
+              <Card className="p-8 text-center">
+                <p className="text-muted-foreground">ไม่มีตอนที่ตรงกับการค้นหา</p>
+              </Card>
+            )}
           </div>
         </div>
       </div>

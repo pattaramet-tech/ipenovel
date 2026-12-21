@@ -95,20 +95,32 @@ describe("WorkspaceNovelExportDialog UI contract", () => {
   });
 
   it("prunes stale selected episodes against the recovery picker (IPE-064R4B R28)", () => {
-    // The returned sourceEpisodes set is the authoritative picker — a
+    // The returned published-episode set is the authoritative picker — a
     // selected episode that becomes unpublished / contentless is absent from
     // it, and the stale ID must be pruned automatically instead of staying
-    // selected invisibly (checkboxes render only from sourceEpisodes).
+    // selected invisibly (checkboxes render only from that set).
+    // IPE-EXPORT-02: the picker is the content-free catalog, and EACH Thai
+    // tab is pruned against its own list.
     expect(dialog).toContain('from "./workspaceNovelExportSelection"');
     expect(dialog).toContain("pruneEpisodeSelection");
-    expect(dialog).toContain("const pickerEpisodes = thaiPreview.data?.sourceEpisodes;");
+    expect(dialog).toContain("const pickerEpisodes = thaiCatalog.data?.sourceEpisodes;");
     // Never prune while the response is absent (loading / error) — the
     // selection must not be blanket-cleared by a missing response.
     expect(dialog).toContain("if (!pickerEpisodes) return;");
     // Prune goes through the functional updater with the reference-stable
-    // helper, so it cannot loop or refetch on its own.
-    expect(dialog).toContain("setSelectedEpisodeIds(current => pruneEpisodeSelection(current, pickerIds))");
+    // helpers, so it cannot loop or refetch on its own.
+    expect(dialog).toContain(
+      "setThaiSelection((current) => pruneThaiTabSelection(current, partitionThaiCatalog(pickerEpisodes)))"
+    );
     expect(dialog).toContain("}, [pickerEpisodes]);");
+    // The preview's own picker stays the freshest word on the tab it was
+    // about: it self-describes its novel and sale mode, and only that tab is
+    // healed.
+    expect(dialog).toContain(
+      "if (!previewPicker || previewPicker.saleMode === null || previewPicker.novelId !== novelId) return;"
+    );
+    expect(dialog).toContain("const pruned = pruneEpisodeSelection(current[tab], pickerIds);");
+    expect(dialog).toContain("return pruned === current[tab] ? current : { ...current, [tab]: pruned };");
   });
 
   it("isolates the Thai over-limit to Thai mode and resets cross-novel subsets (IPE-064R4B R30)", () => {
@@ -124,9 +136,17 @@ describe("WorkspaceNovelExportDialog UI contract", () => {
     // subset selection atomically inside the novel-select handler (the R28
     // pruning cannot recover a preview that fails with
     // EXPORT_UNKNOWN_EPISODE before a successful response).
-    expect(dialog).toContain("const nextNovelId = Number(event.target.value) || null;");
-    expect(dialog).toContain("if (nextNovelId !== novelId) setSelectedEpisodeIds([]);");
-    expect(dialog).toContain("setSelectedNovelId(nextNovelId);");
+    // IPE-EXPORT-02: BOTH tabs' selections and the tab choice are cleared,
+    // and nothing selection-shaped survives the switch outside that block.
+    const nextNovelId = dialog.indexOf("const nextNovelId = Number(event.target.value) || null;");
+    const novelApplied = dialog.indexOf("setSelectedNovelId(nextNovelId);");
+    expect(nextNovelId).toBeGreaterThan(-1);
+    expect(novelApplied).toBeGreaterThan(nextNovelId);
+    const novelSwitch = dialog.slice(nextNovelId, novelApplied);
+    expect(novelSwitch).toContain("if (nextNovelId !== novelId) {");
+    expect(novelSwitch).toContain("setThaiSelection(emptyThaiTabSelection());");
+    expect(novelSwitch).toContain("setThaiTabOverride(null);");
+    expect(dialog).not.toContain("setSelectedEpisodeIds(");
 
     // Search text stays display-only — the search input's onChange must
     // never touch the subset selection.
@@ -134,6 +154,88 @@ describe("WorkspaceNovelExportDialog UI contract", () => {
 
     // R28 picker pruning remains intact.
     expect(dialog).toContain("pruneEpisodeSelection");
+  });
+
+  // ==========================================================================
+  // IPE-EXPORT-02 — Thai tabs แพ็ก / รายบท.
+  // ==========================================================================
+  it("renders Thai tabs แพ็ก then รายบท with published counts, defaulting to แพ็ก when available (IPE-EXPORT-02)", () => {
+    expect(dialog).toContain('data-testid="export-thai-tabs"');
+    expect(dialog).toContain('role="tablist"');
+    expect(dialog).toContain("{THAI_SALE_TABS.map((tab) => {");
+    expect(dialog).toContain("data-testid={`export-thai-tab-${tab}`}");
+    expect(dialog).toContain("aria-selected={selected}");
+    expect(dialog).toContain("{THAI_SALE_TAB_LABEL[tab]}");
+    // Counts come from the server catalog, and no count is shown before it loaded.
+    expect(dialog).toContain("const count = thaiCatalog.data ? catalogTabs[tab].length : null;");
+    // Default แพ็ก when available, else รายบท; no tab before the catalog loaded.
+    expect(dialog).toContain("const activeTab = resolveActiveThaiTab(");
+    // The tabs are Thai-mode only — Backup / Re-import exports everything.
+    expect(dialog).toMatch(/\{mode === "thainovel" && \(\r?\n\s*<div className="space-y-1" data-testid="export-thai-tabs">/);
+  });
+
+  it("classifies the tabs with the server catalog, never by guessing from a raw column (IPE-EXPORT-02)", () => {
+    expect(dialog).toContain("admin.novelExport.thaiNovelCatalog.useQuery");
+    // Keyed by novel only — never by scope or selection, so the picker can
+    // not vanish while the operator unchecks the last episode.
+    expect(dialog).toMatch(/\{ novelId: novelId \?\? 0 \},\r?\n\s*\{ enabled: open && Boolean\(novelId\), retry: false \}/);
+    expect(dialog).toContain("const catalogTabs = useMemo(() => partitionThaiCatalog(pickerEpisodes), [pickerEpisodes]);");
+  });
+
+  it("scopes every Thai request to ONE tab and never mixes selections across tabs (IPE-EXPORT-02)", () => {
+    // The request is built from the active tab and THAT tab's selection only.
+    expect(dialog).toContain("if (!activeTab || catalogTabs[activeTab].length === 0) return null;");
+    expect(dialog).toContain("const subset = scopedSubsetIds(scope, thaiSelection[activeTab]);");
+    expect(dialog).toContain("return { novelId: novelId ?? 0, saleMode: activeTab, ...subset, ...thaiOptions };");
+    // saleMode is a Thai-upload concept only: its only two uses are the
+    // never-enabled Thai key and the Thai request - never the Backup request.
+    expect(dialog.match(/saleMode:.*/g)).toEqual([
+      'saleMode: "package" as const };',
+      "saleMode: activeTab, ...subset, ...thaiOptions };",
+    ]);
+    expect(dialog).toContain("return subset === null ? null : { novelId, ...subset };");
+    // The subset picker lists the active tab only (Thai) or everything (Backup),
+    // and each row toggles its own tab's selection.
+    expect(dialog).toContain("return activeTab ? catalogTabs[activeTab].map((episode) => ({ tab: activeTab, episode })) : [];");
+    expect(dialog).toContain("return (pickerEpisodes ?? []).map((episode) => ({ tab: episode.saleMode, episode }));");
+    expect(dialog).toContain("toggleThaiTabEpisode(current, tab, episode.episodeId)");
+    expect(dialog).toContain("checked={thaiSelection[tab].includes(episode.episodeId)}");
+  });
+
+  it("never broadens an empty subset selection into a whole-tab request (IPE-EXPORT-02)", () => {
+    // null = nothing may be requested; the query then runs disabled against a
+    // key that can never hold data.
+    expect(dialog).toContain("if (subset === null) return null;");
+    expect(dialog).toContain("thaiRequest ?? DISABLED_THAI_PREVIEW_INPUT");
+    expect(dialog).toContain("backupRequest ?? DISABLED_BACKUP_PREVIEW_INPUT");
+    expect(dialog).toContain("const DISABLED_THAI_PREVIEW_INPUT = { novelId: 0, saleMode: \"package\" as const };");
+    expect(dialog).toContain("const DISABLED_BACKUP_PREVIEW_INPUT = { novelId: 0 };");
+    expect(dialog).toContain("{ enabled: open && thaiRequest !== null && mode === \"thainovel\", retry: false }");
+    expect(dialog).toContain("enabled: open && backupRequest !== null && mode === \"backup\",");
+    // Download is gated on a submittable request, and so is the mutate call.
+    expect(dialog).toContain("const submittable = mode === \"thainovel\" ? thaiRequest !== null : backupRequest !== null;");
+    expect(dialog).toContain("!submittable ||");
+    expect(dialog).toContain("if (thaiRequest) thaiDownload.mutate(thaiRequest, { onSuccess });");
+    expect(dialog).toContain("} else if (backupRequest) {");
+    // The empty-subset state says so instead of showing a whole-tab preview.
+    expect(dialog).toContain('data-testid="export-empty-subset-hint"');
+    expect(dialog).toContain("{!previewLoading && !previewError && !submittable && scope === \"subset\" && (");
+    expect(dialog).toContain("{!previewLoading && !previewError && submittable && entryCount === 0 && (");
+  });
+
+  it("never shows another tab's rows, errors or limit flags (IPE-EXPORT-02)", () => {
+    // A download error is attributed to the request that raised it.
+    expect(dialog).toContain("sameExportRequest(thaiDownload.variables, thaiRequest)");
+    expect(dialog).toContain("sameExportRequest(backupDownload.variables, backupRequest)");
+    // The catalog is read for the active tab only; "whole" means the whole TAB.
+    expect(dialog).toContain('const wholeScopeLabel = mode === "thainovel" ? "ทั้งหมดในหมวดนี้" : "ทั้งเรื่อง";');
+  });
+
+  it("keeps Backup / Re-import whole and subset over every published episode (IPE-EXPORT-02)", () => {
+    expect(dialog).toContain("const subset = scopedSubsetIds(scope, backupSelectionIds(thaiSelection));");
+    expect(dialog).toContain("admin.novelExport.preview.useQuery");
+    expect(dialog).toContain("admin.novelExport.downloadZip.useMutation");
+    expect(dialog).toContain("backupDownload.mutate(backupRequest, { onSuccess });");
   });
 });
 

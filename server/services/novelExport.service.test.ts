@@ -388,3 +388,53 @@ describe("Thai preview - picker preservation on subset validation failures", () 
     } as Partial<NovelExportError>);
   });
 });
+
+// IPE-EXPORT-02: the single-sale-mode rule belongs to the Thai-Novel upload
+// only. Backup / Re-import is a full-fidelity admin backup and must keep
+// exporting packs and standalone chapters together, in both scopes.
+describe("IPE-EXPORT-02 Backup / Re-import stays full-fidelity across both sale modes", () => {
+  const pack = () =>
+    makeEpisode({ id: 10, episodeNumber: "001-050", saleMode: "package", content: "แพ็กตอน 1 - 50 001\n\nบทที่ 1 A\n\nเนื้อหา" });
+  const chapter = (id: number, n: string) =>
+    makeEpisode({ id, episodeNumber: n, saleMode: "chapter", content: `บทที่ ${n} ฉบับรายบท\n\nเนื้อหา` });
+
+  beforeEach(() => {
+    mockNovel(1);
+    mockedDb.getEpisodesByNovelId.mockResolvedValue([pack(), chapter(11, "1"), chapter(12, "2")] as any);
+  });
+
+  it("exports packs and standalone chapters together - no sale-mode filtering, no mixed-mode error", async () => {
+    const { pkg, saleMode, publishedEpisodeSummaries } = await buildNovelExportPackage({ novelId: 1 });
+    expect(pkg.items.map((item) => item.episodeId)).toEqual([10, 11, 12]);
+    expect(pkg.items.map((item) => item.saleMode)).toEqual(["package", "chapter", "chapter"]);
+    expect(publishedEpisodeSummaries.map((episode) => episode.episodeId)).toEqual([10, 11, 12]);
+    // No Thai tab was involved: the mode is simply not a Backup concept.
+    expect(saleMode).toBeUndefined();
+
+    const result = await buildNovelZipExport({ novelId: 1 });
+    expect(result.itemCount).toBe(3);
+    expect(result.manifestCsv).toContain("package");
+    expect(result.manifestCsv).toContain("chapter");
+    expect(result.entryFilenames).toEqual([
+      "contents/001-050.txt",
+      "contents/001.txt",
+      "contents/002.txt",
+      "manifest.csv",
+    ]);
+  });
+
+  it("keeps its legacy request shape: an omitted OR empty episodeIds means the whole novel", async () => {
+    const viaEmpty = await buildNovelZipExport({ novelId: 1, episodeIds: [] });
+    expect(viaEmpty.itemCount).toBe(3);
+
+    const preview = await buildNovelExportPreview({ novelId: 1, episodeIds: [] });
+    expect(preview.mode).toBe("whole_novel");
+    expect(preview.exportItemCount).toBe(3);
+  });
+
+  it("an explicit Backup subset may mix both sale modes", async () => {
+    const { pkg } = await buildNovelExportPackage({ novelId: 1, episodeIds: [11, 10] });
+    expect(pkg.items.map((item) => item.episodeId)).toEqual([11, 10]);
+    expect((await buildNovelZipExport({ novelId: 1, episodeIds: [11, 10] })).itemCount).toBe(2);
+  });
+});
