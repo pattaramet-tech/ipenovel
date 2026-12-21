@@ -1,3 +1,4 @@
+import { reviewPackages, type PackReview } from "./multiPackageReview";
 import AdmZip from "adm-zip";
 import * as XLSX from "xlsx";
 import * as db from "../db";
@@ -1392,6 +1393,9 @@ export function resolveNovelMatchForRows(
 
 export interface MultiNovelImportPreviewRow {
   row: number;
+  candidates?: number[];
+  archivedMatches?: number;
+  losesChapters?: boolean;
   novelIdRaw?: number;
   novelTitle?: string;
   novelMatchTitle?: string;
@@ -1429,23 +1433,18 @@ export interface MultiNovelImportPreview {
   manifestFileName: string;
   mode: "create_only" | "upsert";
   rows: MultiNovelImportPreviewRow[];
+  packages: Record<number, Awaited<ReturnType<typeof reviewPackages>>["packs"]>;
+  versions: Record<number, string>;
   summary: MultiNovelImportPreviewSummary;
 }
 
-/**
- * Read-only dry-run diff for a multi-novel ZIP: resolves each row's novel
- * match, then - for rows that matched - classifies against that specific
- * novel's existing episodes with the same classifyImportRow() the
- * single-novel preview uses, so this can never drift from what a real import
- * would do. Duplicate-range detection is scoped per resolved novelId (two
- * different novels reusing "001-050" is fine; the same novel seeing
- * "001-050" twice in this ZIP is not). Never writes to the database.
- */
+// Compare the complete set for each resolved novel, once per novel.
 export async function buildMultiNovelImportPreview(
   parsed: MultiNovelPackageImportParseResult,
   mode: "create_only" | "upsert",
   novelIdOverrideMap?: Record<string, number>,
-  ownerUserId?: number
+  ownerUserId?: number,
+  review?: PackReview
 ): Promise<MultiNovelImportPreview> {
   const adminNovelsRaw = await db.getAllNovelsForAdmin(undefined, undefined, ownerUserId);
   const adminNovels: AdminNovelForMatching[] = (adminNovelsRaw as any[]).map((n) => ({ id: n.id, title: n.title }));
@@ -1453,7 +1452,24 @@ export async function buildMultiNovelImportPreview(
   const resolvedRows = resolveNovelMatchForRows(parsed.rows, adminNovels, novelIdOverrideMap);
 
   const previewRows: MultiNovelImportPreviewRow[] = [];
-  const existingEpisodesCache = new Map<number, any[]>();
+  const packages: MultiNovelImportPreview["packages"] = {};
+  const versions: Record<number, string> = {};
+  const groups = new Map<number, MultiNovelPackageImportRow[]>();
+  for (const row of resolvedRows) {
+    if (row.novelMatchStatus !== "matched" || row.matchedNovelId == null) continue;
+    const id = row.matchedNovelId;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id)!.push(row);
+  }
+  const decisions = new Map<number, Awaited<ReturnType<typeof reviewPackages>>["plan"][number]>();
+  const database = await db.getDb();
+  if (!database && groups.size) throw new Error("Database not available");
+  for (const [id, group] of Array.from(groups)) {
+    const result = await reviewPackages(database!, id, group, mode, review?.edits);
+    packages[id] = result.packs;
+    versions[id] = result.version;
+    for (const item of result.plan) decisions.set(item.row.row, item);
+  }
   const seenRangesByNovel = new Map<number, Set<string>>();
 
   for (const row of resolvedRows) {
@@ -1483,11 +1499,7 @@ export async function buildMultiNovelImportPreview(
     }
 
     const novelId = row.matchedNovelId;
-    if (!existingEpisodesCache.has(novelId)) {
-      existingEpisodesCache.set(novelId, await db.getEpisodeMetadataByNovelId(novelId));
-      seenRangesByNovel.set(novelId, new Set());
-    }
-    const existingEpisodes = existingEpisodesCache.get(novelId)!;
+    if (!seenRangesByNovel.has(novelId)) seenRangesByNovel.set(novelId, new Set());
     const seenRanges = seenRangesByNovel.get(novelId)!;
 
     const normalizedRange = normalizeEpisodeRange(row.episodeNumber);
@@ -1516,21 +1528,15 @@ export async function buildMultiNovelImportPreview(
     }
     if (normalizedRange) seenRanges.add(normalizedRange);
 
-    const classification = classifyImportRow(existingEpisodes, row);
-    const currentFileUrlExists = Boolean(
-      classification.matchedEpisode?.fileUrl && String(classification.matchedEpisode.fileUrl).trim().length > 0
-    );
-
-    let action: ImportRowAction = classification.action;
-    let message = classification.message;
-    let preserveFileUrl = false;
-
-    if (classification.action === "update_existing" && mode === "create_only") {
-      action = "error_existing_conflict";
-      message = `episodeNumber "${row.episodeNumber}" มีอยู่แล้วในนิยาย #${novelId} (episodeId ${classification.matchedEpisode.id}) - โหมด create only จะไม่ import แถวนี้`;
-    } else if (classification.action === "update_existing") {
-      preserveFileUrl = currentFileUrlExists;
-    }
+    const { target, error, title, candidates, archivedMatches, losesChapters, ambiguous } = decisions.get(row.row)!;
+    const action: ImportRowAction = error
+      ? (ambiguous ? "error_ambiguous_match" : "error_existing_conflict")
+      : target ? "update_existing" : "create_new";
+    const message = error || (target
+      ? `อัปเดต #${target.id} จาก ${target.episodeNumber} เป็น ${row.episodeNumber}`
+      : "สร้างแพ็กใหม่");
+    const currentFileUrlExists = Boolean(target?.hasFile);
+    const preserveFileUrl = !error && currentFileUrlExists;
 
     previewRows.push({
       row: row.row,
@@ -1541,11 +1547,12 @@ export async function buildMultiNovelImportPreview(
       matchedNovelTitle: row.matchedNovelTitle ?? null,
       novelMatchStatus: "matched",
       rawEpisodeNumber: row.episodeNumber,
-      normalizedRange: classification.normalizedRange || null,
-      episodeTitle: row.episodeTitle,
+      normalizedRange: normalizedRange || null,
+      candidates, archivedMatches, losesChapters,
+      episodeTitle: title,
       price: row.price,
       isFree: row.isFree,
-      matchedEpisodeId: classification.matchedEpisode?.id ?? null,
+      matchedEpisodeId: target?.id ?? null,
       currentFileUrlExists,
       incomingContentExists: Boolean(row.content && row.content.trim().length > 0),
       action,
@@ -1602,6 +1609,7 @@ export async function buildMultiNovelImportPreview(
     manifestFileName: parsed.manifestFileName,
     mode,
     rows: previewRows,
+    packages, versions,
     summary,
   };
 }
@@ -1619,23 +1627,15 @@ export interface MultiNovelImportSummary {
   results: Array<PackageImportRowResult & { novelId: number }>;
 }
 
-/**
- * Import already-parsed multi-novel rows into the DB. Resolves every row's
- * novel match first and rejects (without writing) any row whose novel match
- * didn't succeed, then groups the remaining rows by resolved novelId and
- * calls importPackageRows() per novelId - the exact same write path the
- * single-novel importer uses, so fileUrl-preservation/create-vs-update
- * behavior can never drift between the two import modes. A duplicate range
- * within the same resolved novel in this batch is rejected before any DB
- * write for that novel; the same range reused across two different novels is
- * fine and handled as two independent imports.
- */
+// Commit each novel as a unit so that a failed boundary change cannot
+// leave adjacent packs half moved. No new ID is allocated for a remap.
 export async function importMultiNovelPackageRows(
   parsedRows: MultiNovelPackageImportRow[],
   mode: "create_only" | "upsert",
   novelIdOverrideMap?: Record<string, number>,
   ownerUserId?: number,
-  actorUserId?: number
+  actorUserId?: number,
+  review?: PackReview
 ): Promise<MultiNovelImportSummary> {
   const adminNovelsRaw = await db.getAllNovelsForAdmin(undefined, undefined, ownerUserId);
   const adminNovels: AdminNovelForMatching[] = (adminNovelsRaw as any[]).map((n) => ({ id: n.id, title: n.title }));
@@ -1678,7 +1678,7 @@ export async function importMultiNovelPackageRows(
     // mirroring parsePackageZip's seenNumbers guard but per-novel instead of
     // per-zip - two different novels legitimately reuse the same range.
     const seenRanges = new Set<string>();
-    const dedupedRows: PackageImportRow[] = [];
+    const dedupedRows: MultiNovelPackageImportRow[] = [];
     for (const row of novelRows) {
       const normalizedRange = normalizeEpisodeRange(row.episodeNumber);
       if (normalizedRange && seenRanges.has(normalizedRange)) {
@@ -1697,13 +1697,56 @@ export async function importMultiNovelPackageRows(
       dedupedRows.push(row);
     }
 
-    const summary = await importPackageRows(novelId, dedupedRows, mode, actorUserId);
-    successCount += summary.successCount;
-    createdCount += summary.createdCount;
-    updatedCount += summary.updatedCount;
-    preservedFileUrlCount += summary.preservedFileUrlCount;
-    for (const err of summary.errors) errors.push({ ...err, novelId });
-    for (const res of summary.results) results.push({ ...res, novelId });
+    const apply = async (tx: Parameters<typeof reviewPackages>[0]) => {
+      const { plan, version } = await reviewPackages(tx, novelId, dedupedRows, mode, review?.edits, true);
+      if ((actorUserId != null || review?.versions) && version !== review?.versions?.[novelId]) {
+        throw new Error("แพ็กหรือข้อมูลนำเข้าเปลี่ยน กรุณาตรวจสอบไฟล์ใหม่");
+      }
+      const invalid = plan.find(item => item.error);
+      if (invalid) throw new Error(`แถว ${invalid.row.row} • ${invalid.error}`);
+      const written: MultiNovelImportSummary["results"] = [];
+      for (const { row, target, title } of plan) {
+        const data = {
+          title, price: row.price, isFree: row.isFree, isPublished: row.isPublished,
+          saleMode: "package" as const, content: row.content, contentFormat: row.contentFormat,
+          description: row.description, sortOrder: row.sortOrder,
+        };
+        // Keep the spelling of an equivalent range, and never set fileUrl.
+        const episodeNumber = target && normalizeEpisodeRange(target.episodeNumber) === normalizeEpisodeRange(row.episodeNumber)
+          ? target.episodeNumber : row.episodeNumber;
+        let episodeId: number;
+        if (target) {
+          await db.updateEpisode(target.id, { ...data, episodeNumber }, tx);
+          episodeId = target.id;
+        } else {
+          episodeId = (await db.createEpisode({ ...data, novelId, episodeNumber }, tx)).id;
+        }
+        written.push({
+          row: row.row, novelId, episodeNumber, episodeId, preservedFileUrl: Boolean(target?.hasFile),
+          action: target ? "updated" : "created",
+          message: `${target ? "อัปเดต" : "สร้าง"} #${episodeId} • ${episodeNumber} • ${title}`,
+        });
+      }
+      return written;
+    };
+    try {
+      const written = actorUserId != null
+        ? await withCatalogNovelWrite(actorUserId, novelId, apply)
+        : await (await db.getDb())!.transaction(apply);
+      for (const result of written) {
+        results.push(result);
+        successCount++;
+        if (result.action === "updated") updatedCount++;
+        else createdCount++;
+        if (result.preservedFileUrl) preservedFileUrlCount++;
+      }
+    } catch (err) {
+      const detail = err instanceof Error && /^(แถว |แพ็กหรือข้อมูล)/.test(err.message)
+        ? err.message : "บันทึกไม่ได้ โปรดตรวจสิทธิ์และข้อมูลแพ็ก";
+      for (const row of dedupedRows) {
+        errors.push({ novelId, row: row.row, field: "episodeNumber", message: `ไม่ได้บันทึกเรื่อง #${novelId} • ${detail}` });
+      }
+    }
   }
 
   return {

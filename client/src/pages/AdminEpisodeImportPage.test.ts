@@ -696,6 +696,32 @@ describe("AdminEpisodeImportPage - the job in flight and the file picked meanwhi
     expect(screen.queryByText("Step 2: Preview Diff")).toBeNull();
   });
 
+  it("requires a reviewed choice and sends the edited title and package ID for this novel", async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Import Multi-Novel ZIP" }));
+    await pickZip("multi-zip-upload", "changes.zip");
+    const version = "a".repeat(64);
+    const preview = (checked: boolean) => ({
+      mode: "upsert", totalRows: 1, novelCount: 1, createCount: 0, updateCount: Number(checked),
+      validRows: Number(checked), errorCount: Number(!checked), versions: { 5: version },
+      packages: { 5: [{ id: 10, title: "ชื่อเดิม", episodeNumber: "1-35", price: "80", isPublished: true }] },
+      rows: [{ row: 2, matchedNovelId: 5, matchedNovelTitle: "Novel Five", candidates: [10], rawEpisodeNumber: "1-50",
+        episodeTitle: "From file", action: checked ? "update_existing" : "error_existing_conflict" }],
+    });
+    state.importMultiNovelPackageZip.mockResolvedValueOnce(preview(false) as any).mockResolvedValueOnce(preview(true) as any);
+    await validateZip();
+    fireEvent.change(await screen.findByLabelText("แพ็กเดิม แถว 2"), { target: { value: "10" } });
+    fireEvent.click(screen.getByRole("button", { name: "ใช้ชื่อเดิม" }));
+    const title = screen.getByLabelText("ชื่อแพ็ก แถว 2") as HTMLInputElement;
+    expect(title.value).toBe("ชื่อเดิม");
+    fireEvent.change(title, { target: { value: "แพ็กใหม่" } });
+    expect(screen.queryByRole("button", { name: ZIP_CONFIRM })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "ตรวจสอบช่วงและชื่อที่แก้ไขอีกครั้ง" }));
+    fireEvent.click(await screen.findByRole("button", { name: ZIP_CONFIRM }));
+    await waitFor(() => expect(state.importMultiNovelPackageZip).toHaveBeenLastCalledWith(expect.objectContaining({
+      dryRun: false, packReview: { versions: { 5: version }, edits: { 2: { novelId: 5, episodeId: 10, title: "แพ็กใหม่" } } },
+    })));
+  });
+
   it("a multi-novel ZIP picked while its predecessor's import is still running keeps its own preview", async () => {
     fireEvent.click(screen.getByRole("button", { name: "Import Multi-Novel ZIP" }));
     await pickZip("multi-zip-upload", "first.zip");

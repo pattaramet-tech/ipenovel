@@ -2971,6 +2971,14 @@ export const appRouter = router({
             zipBase64: z.string(),
             mode: z.enum(["create_only", "upsert"]).default("upsert"),
             dryRun: z.boolean().default(true),
+            packReview: z.object({
+              edits: z.record(z.string(), z.object({
+                novelId: z.number().int().positive(),
+                episodeId: z.number().int().positive().optional(),
+                title: z.string().trim().min(1).max(500).optional(),
+              })).optional(),
+              versions: z.record(z.string(), z.string().length(64)).optional(),
+            }).optional(),
             // Manual novel-match override for not_found/ambiguous title
             // groups in the preview UI, keyed by the exact raw title text
             // the row used for matching (novelMatchTitle || novelTitle).
@@ -2996,7 +3004,8 @@ export const appRouter = router({
                 parsed,
                 input.mode,
                 input.novelIdOverrideMap,
-                ownerUserId
+                ownerUserId,
+                input.packReview
               );
             } catch (error) {
               mapCatalogMutation(error);
@@ -3018,6 +3027,8 @@ export const appRouter = router({
               novelNotFoundCount: preview.summary.novelNotFoundCount,
               missingContentFileCount: preview.summary.missingContentFileCount,
               rows: preview.rows,
+              packages: preview.packages,
+              versions: preview.versions,
               imported: false,
             };
           }
@@ -3029,7 +3040,8 @@ export const appRouter = router({
               input.mode,
               input.novelIdOverrideMap,
               ownerUserId,
-              ctx.user.id
+              ctx.user.id,
+              input.packReview
             );
           } catch (error) {
             mapCatalogMutation(error);
