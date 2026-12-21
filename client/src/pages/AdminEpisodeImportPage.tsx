@@ -839,7 +839,23 @@ function PackageZipImportSection({ novelId }: { novelId: number | undefined }) {
 
 // One row of the multi-novel preview table (mirrors the backend's
 // MultiNovelImportPreviewRow shape from packageZipImportService.ts).
+interface ExistingPack {
+  id: number;
+  episodeNumber: string;
+  title: string;
+  price: string;
+  isFree: boolean;
+  isPublished: boolean;
+  archived: boolean;
+}
+
+type PackEdit = { novelId: number; episodeId?: number; title?: string };
+
 interface MultiNovelPreviewRow {
+  matchedEpisodeId?: number | null;
+  candidates?: number[];
+  archivedMatches?: number;
+  losesChapters?: boolean;
   row: number;
   novelIdRaw?: number;
   novelTitle?: string;
@@ -936,6 +952,23 @@ function MultiNovelPackageZipImportSection() {
   const [isImporting, setIsImporting] = useState(false);
   const [overrideMap, setOverrideMap] = useState<Record<string, number>>({});
   const files = useFileSelection();
+  const [edits, setEdits] = useState<Record<number, PackEdit>>({});
+  const [dirty, setDirty] = useState(false);
+
+  const editPack = (row: MultiNovelPreviewRow, changes: Partial<PackEdit>) => {
+    if (!row.matchedNovelId) return;
+    setEdits(prev => ({
+      ...prev, [row.row]: { ...prev[row.row], novelId: row.matchedNovelId!, ...changes },
+    }));
+    setDirty(true);
+  };
+
+  const changeMode = (value: typeof mode) => {
+    setMode(value);
+    setPreview(null);
+    setEdits({});
+    setDirty(false);
+  };
 
   const importMutation = trpc.admin.episodes.importMultiNovelPackageZip.useMutation();
   const utils = trpc.useUtils();
@@ -954,6 +987,8 @@ function MultiNovelPackageZipImportSection() {
     setPreview(null);
     setResult(null);
     setOverrideMap({});
+    setEdits({});
+    setDirty(false);
   };
 
   const runPreview = async (currentOverrideMap: Record<string, number>) => {
@@ -963,7 +998,12 @@ function MultiNovelPackageZipImportSection() {
     }
 
     const selection = files.current();
+    if (Object.values(edits).some(edit => edit.title != null && !edit.title.trim())) {
+      toast.error("กรอกชื่อแพ็กให้ครบก่อนตรวจสอบ");
+      return;
+    }
     setIsValidating(true);
+    setDirty(true);
     setResult(null);
     try {
       const zipBase64 = await readFileAsBase64(zipFile);
@@ -971,12 +1011,14 @@ function MultiNovelPackageZipImportSection() {
         zipBase64,
         mode,
         dryRun: true,
+        packReview: { edits },
         novelIdOverrideMap: Object.keys(currentOverrideMap).length > 0 ? currentOverrideMap : undefined,
       });
       // Another ZIP was picked while this one was read and checked: this
       // preview is not what the screen shows now.
       if (!files.isCurrent(selection)) return;
       setPreview(response);
+      setDirty(false);
       if (response.errorCount > 0) {
         toast.error(`พบ ${response.errorCount} แถวที่มีปัญหา จาก ${response.novelCount} นิยาย`);
       } else {
@@ -998,7 +1040,7 @@ function MultiNovelPackageZipImportSection() {
   };
 
   const handleConfirmImport = async () => {
-    if (!zipFile) return;
+    if (!zipFile || !preview || dirty || isValidating || isImporting || hasBlockingErrors) return;
 
     const selection = files.current();
     setIsImporting(true);
@@ -1008,6 +1050,7 @@ function MultiNovelPackageZipImportSection() {
         zipBase64,
         mode,
         dryRun: false,
+        packReview: { edits, versions: preview.versions },
         novelIdOverrideMap: Object.keys(overrideMap).length > 0 ? overrideMap : undefined,
       });
       // The import happened and is reported either way. The result card and
@@ -1017,7 +1060,8 @@ function MultiNovelPackageZipImportSection() {
         setResult(response);
         setPreview(null);
       }
-      toast.success(
+      const notify = response.errorCount ? toast.error : toast.success;
+      notify(
         `Import complete: ${response.successCount} สำเร็จ จาก ${response.novelCount} นิยาย, ${response.errorCount} error`
       );
       await invalidateEpisodeQueries(utils);
@@ -1028,6 +1072,7 @@ function MultiNovelPackageZipImportSection() {
     }
   };
 
+  const packages: Record<number, ExistingPack[]> = preview?.packages ?? {};
   const previewRows: MultiNovelPreviewRow[] = preview?.rows ?? [];
   // Distinct title text for rows that still need a manual mapping - grouped
   // so the admin resolves one dropdown per title, not one per row.
@@ -1088,14 +1133,14 @@ function MultiNovelPackageZipImportSection() {
           <Label className="mb-2 block">Import Mode</Label>
           <div className="space-y-2">
             <label className="flex items-center gap-2">
-              <input type="radio" checked={mode === "upsert"} onChange={() => setMode("upsert")} />
+              <input type="radio" checked={mode === "upsert"} disabled={isValidating} onChange={() => changeMode("upsert")} />
               <span className="text-sm">
                 แนะนำ: Sync/Upsert - ถ้าแพ็กเลขเดิมมีอยู่แล้วในนิยายนั้น ระบบจะเติมเนื้อหาเข้าแพ็กเดิม (คงไฟล์เดิมและ
                 episodeId เดิม)
               </span>
             </label>
             <label className="flex items-center gap-2">
-              <input type="radio" checked={mode === "create_only"} onChange={() => setMode("create_only")} />
+              <input type="radio" checked={mode === "create_only"} disabled={isValidating} onChange={() => changeMode("create_only")} />
               <span className="text-sm">Create only - ใช้เมื่อมั่นใจว่าไม่มีแพ็กเลขนี้อยู่แล้วในนิยายนั้น</span>
             </label>
           </div>
@@ -1167,7 +1212,32 @@ function MultiNovelPackageZipImportSection() {
             </div>
           </div>
 
-          {unresolvedTitles.length > 0 && (
+          {Object.entries(packages).map(([id, packs]) => {
+            if (!packs.length) return null;
+            const novel = previewRows.find(row => row.matchedNovelId === Number(id));
+            return (
+              <details className="mb-2 rounded border bg-white text-sm" key={id}>
+                <summary className="cursor-pointer px-3 py-2 font-medium">
+                  {novel?.matchedNovelTitle} #{id} · แพ็กเดิม {packs.length} แพ็ก
+                </summary>
+                <ul className="max-h-52 overflow-y-auto divide-y px-3 text-xs">
+                  {packs.slice().sort((a, b) => a.episodeNumber.localeCompare(b.episodeNumber, "th", { numeric: true })).map(p => (
+                    <li key={p.id} className="flex flex-wrap gap-x-3 py-2">
+                      <strong>{p.episodeNumber}</strong>
+                      <span className="flex-1">{p.title}</span>
+                      <span>{p.archived ? "เก็บสิทธิ์เดิม · ห้ามทับ" : p.isFree ? "ฟรี" : "฿" + p.price}</span>
+                      <span>{p.isPublished ? "เผยแพร่" : "ฉบับร่าง"} · #{p.id}</span>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            );
+          })}
+          <p className="my-3 text-xs text-slate-600">
+            แก้ชื่อแพ็กในตารางได้ หากช่วงเปลี่ยนให้เลือกแพ็กเดิมที่จะรับเนื้อหาและช่วงบทใหม่ ระบบจะคง ID และไฟล์เดิม
+          </p>
+
+          {unresolvedTitles.length > 0 && !isValidating && (
             <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded">
               <div className="flex gap-2 mb-2">
                 <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
@@ -1203,8 +1273,8 @@ function MultiNovelPackageZipImportSection() {
                     <th className="text-left py-2 px-2">Row</th>
                     <th className="text-left py-2 px-2">novelTitle / novelMatchTitle</th>
                     <th className="text-left py-2 px-2">Matched Novel</th>
-                    <th className="text-left py-2 px-2">Episode #</th>
-                    <th className="text-left py-2 px-2">Episode Title</th>
+                    <th className="text-left py-2 px-2">ช่วงใน ZIP</th>
+                    <th className="text-left py-2 px-2">แพ็กเดิมในเรื่องนี้ → ชื่อหลังนำเข้า</th>
                     <th className="text-left py-2 px-2">Price</th>
                     <th className="text-left py-2 px-2">Free</th>
                     <th className="text-left py-2 px-2">Action</th>
@@ -1213,6 +1283,10 @@ function MultiNovelPackageZipImportSection() {
                 </thead>
                 <tbody>
                   {(preview.rows as MultiNovelPreviewRow[]).map((row) => {
+                    const edit = edits[row.row];
+                    const choices = (packages[row.matchedNovelId ?? 0] ?? []).filter(p => row.candidates?.includes(p.id));
+                    const selectedId = edit && "episodeId" in edit ? edit.episodeId : row.matchedEpisodeId;
+                    const selected = choices.find(p => p.id === selectedId);
                     const isError = String(row.action).startsWith("error_");
                     const isUpdate = row.action === "update_existing";
                     return (
@@ -1232,7 +1306,41 @@ function MultiNovelPackageZipImportSection() {
                           )}
                         </td>
                         <td className="py-2 px-2 font-medium">{row.rawEpisodeNumber || "-"}</td>
-                        <td className="py-2 px-2">{row.episodeTitle || "-"}</td>
+                        <td className="min-w-72 max-w-md space-y-1 py-2 px-2">
+                          {row.matchedNovelId && row.candidates ? (
+                            <>
+                              {choices.length > 0 && (
+                                <select
+                                  className="w-full max-w-sm rounded border bg-white p-2"
+                                  aria-label={`แพ็กเดิม แถว ${row.row}`}
+                                  disabled={mode === "create_only" || isValidating || isImporting}
+                                  value={selectedId ?? ""}
+                                  onChange={e => editPack(row, { episodeId: Number(e.target.value) || undefined })}
+                                >
+                                  <option value="">เลือกแพ็กเดิมที่ทับช่วง ({choices.length})</option>
+                                  {choices.map(p => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.episodeNumber} · {p.title} · #{p.id} · {p.isFree ? "ฟรี" : "฿" + p.price}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              {selected && (
+                                <div className="flex items-center justify-between gap-2 text-slate-600">
+                                  <span>{selected.episodeNumber} → {row.rawEpisodeNumber} · #{selected.id}</span>
+                                  <button type="button" className="text-blue-700 underline" disabled={isValidating || isImporting}
+                                    onClick={() => editPack(row, { title: selected.title })}>ใช้ชื่อเดิม</button>
+                                </div>
+                              )}
+                              <Input className="h-8 text-xs" maxLength={500} disabled={isValidating || isImporting}
+                                aria-label={`ชื่อแพ็ก แถว ${row.row}`} value={edit?.title ?? row.episodeTitle}
+                                onChange={e => editPack(row, { title: e.target.value })} />
+                              {!!row.archivedMatches && <p>เว้นแพ็กเก็บสิทธิ์ {row.archivedMatches} แพ็ก</p>}
+                              {choices.length > 1 && <p className="text-amber-800">ช่วงทับกับแพ็กเดิม {choices.length} แพ็ก</p>}
+                              {!dirty && row.losesChapters && <p className="text-amber-800">เนื้อหาใหม่ไม่ครอบคลุมทุกบทในช่วงเดิม</p>}
+                            </>
+                          ) : row.episodeTitle || "-"}
+                        </td>
                         <td className="py-2 px-2">฿{row.price || "0"}</td>
                         <td className="py-2 px-2">{row.isFree ? "Free" : "-"}</td>
                         <td className="py-2 px-2">
@@ -1245,10 +1353,10 @@ function MultiNovelPackageZipImportSection() {
                                   : "bg-green-100 text-green-800"
                             }`}
                           >
-                            {row.action}
+                            {dirty ? "รอตรวจใหม่" : row.action}
                           </span>
                         </td>
-                        <td className="py-2 px-2 text-muted-foreground max-w-xs">{row.message}</td>
+                        <td className="py-2 px-2 text-muted-foreground max-w-xs">{dirty ? "" : row.message}</td>
                       </tr>
                     );
                   })}
@@ -1257,9 +1365,14 @@ function MultiNovelPackageZipImportSection() {
             </div>
           )}
 
+          {dirty && (
+            <Button className="mt-4 w-full" disabled={isValidating || isImporting} onClick={handleValidate}>
+              ตรวจสอบช่วงและชื่อที่แก้ไขอีกครั้ง
+            </Button>
+          )}
           <Button
             onClick={handleConfirmImport}
-            disabled={preview.validRows === 0 || isImporting || hasBlockingErrors}
+            disabled={dirty || isValidating || preview.validRows === 0 || isImporting || hasBlockingErrors}
             className="w-full mt-6"
           >
             {isImporting ? (
@@ -1267,7 +1380,7 @@ function MultiNovelPackageZipImportSection() {
                 <Loader2 className="w-4 h-4 mr-2 animate-spin" />
                 กำลัง Import...
               </>
-            ) : hasBlockingErrors ? (
+            ) : dirty ? "ตรวจสอบอีกครั้งก่อน Import" : hasBlockingErrors ? (
               "แก้ปัญหาที่พบก่อน จึงจะ Import ได้"
             ) : (
               `Import (${preview.updateCount} update, ${preview.createCount} create, ${preview.novelCount} นิยาย)`
@@ -1277,7 +1390,7 @@ function MultiNovelPackageZipImportSection() {
       )}
 
       {result && (
-        <Card className="p-4 bg-green-50 border-green-200">
+        <Card className={result.errorCount ? "p-4 bg-amber-50 border-amber-200" : "p-4 bg-green-50 border-green-200"}>
           <h3 className="font-semibold mb-2">Import เสร็จสิ้น</h3>
           <p className="text-sm">
             ทั้งหมด {result.totalRows} แถว จาก {result.novelCount} นิยาย · สำเร็จ {result.successCount} · error{" "}
