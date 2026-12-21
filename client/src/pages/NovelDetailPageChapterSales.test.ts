@@ -11,6 +11,11 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
  *  - an unpurchased paid chapter shows its price and a buy button that
  *    calls reader.purchaseEpisode with that chapter;
  *  - the P3 upgrade entry point is still driven by owned chapters only.
+ *
+ * IPE-EXPORT-02: the sale list is split into two tabs, แพ็ก (first/default)
+ * and รายบท. A chapter-only novel falls back to รายบท, so these chapter
+ * cases render directly; a mixed novel opens on แพ็ก (see
+ * NovelDetailPageSaleTabs.test.ts).
  */
 
 const state = vi.hoisted(() => {
@@ -134,7 +139,10 @@ function chapterCard(label: string): HTMLElement {
 describe("NovelDetail chapter selling after a package split", () => {
   it("lists every published chapter; covered chapters are readable and never offered for sale", async () => {
     render(React.createElement(NovelDetailPage));
-    expect(await screen.findByText(/รายบท \(2\)/)).toBeTruthy();
+    // Chapter-only novel: รายบท is the fallback tab and is already open.
+    const chapterTab = await screen.findByRole("tab", { name: "รายบท (2)" });
+    expect(chapterTab.getAttribute("aria-selected")).toBe("true");
+    expect(screen.queryByRole("tab", { name: /^แพ็ก/ })).toBeNull();
 
     const covered = chapterCard("#1 บทที่ 1");
     expect(covered.textContent).toContain("ปลดล็อกผ่านแพ็ก");
@@ -144,7 +152,7 @@ describe("NovelDetail chapter selling after a package split", () => {
 
   it("an unpurchased paid chapter shows its price and the buy button purchases exactly that chapter", async () => {
     render(React.createElement(NovelDetailPage));
-    await screen.findByText(/รายบท \(2\)/);
+    await screen.findByRole("tab", { name: "รายบท (2)" });
     const forSale = chapterCard("#2 บทที่ 2");
     expect(forSale.textContent).toContain("฿5.00");
     const buy = Array.from(forSale.querySelectorAll("button")).find((b) => b.textContent?.includes("ซื้อบทนี้"))!;
@@ -154,7 +162,7 @@ describe("NovelDetail chapter selling after a package split", () => {
 
   it("the P3 upgrade entry point stays driven by owned chapters only (a covered chapter is not a purchase)", async () => {
     render(React.createElement(NovelDetailPage));
-    await screen.findByText(/รายบท \(2\)/);
+    await screen.findByRole("tab", { name: "รายบท (2)" });
     // No package row in this payload, and no chapter was actually purchased:
     // the upgrade CTA must not appear.
     expect(screen.queryByRole("button", { name: "อัปเกรดจากบทที่ซื้อแล้ว" })).toBeNull();
@@ -168,7 +176,10 @@ describe("R5: the P3 upgrade entry point needs a PAID chapter purchase", () => {
       state.chapter(602, 2, { isPurchased: true, hasPurchased: true, hasPaidPurchase: true }),
     ];
     render(React.createElement(NovelDetailPage));
-    await screen.findByText(/รายบท \(1\)/);
+    // Mixed novel: it opens on แพ็ก, where the upgrade CTA lives - the รายบท
+    // tab (the paid chapter's own list) is inactive.
+    await screen.findByRole("tab", { name: "รายบท (1)" });
+    expect(screen.getByRole("tab", { name: "แพ็ก (1)" }).getAttribute("aria-selected")).toBe("true");
     expect(upgradeButton()).not.toBeNull();
   });
 
@@ -180,7 +191,7 @@ describe("R5: the P3 upgrade entry point needs a PAID chapter purchase", () => {
       state.chapter(603, 3, { coveredByOwnedPackage: true }),
     ];
     render(React.createElement(NovelDetailPage));
-    await screen.findByText(/รายบท \(3\)/);
+    await screen.findByRole("tab", { name: "รายบท (3)" });
     expect(upgradeButton()).toBeNull();
   });
 });

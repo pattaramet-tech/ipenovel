@@ -389,13 +389,14 @@ test.describe("@public IPE-069 premium editorial storefront", () => {
         path: "/novels/" + novelIdentifier,
         key: "detail",
         // Detail needs BOTH payloads: the novel identity (canonical/H1) and
-        // the commercial package list (ขายแพ็ก) — capture only after the
-        // packages section is actually rendered.
+        // the commercial package tab (แพ็ก — IPE-EXPORT-02 replaced the old
+        // "ทั้งหมด / ขายแพ็ก" tabs; แพ็ก is first and default) — capture only
+        // after the package list is actually rendered.
         ready: async () => {
           await expect(page.locator(".ipe-public.ipe-detail")).toBeVisible();
           await expect(page.locator("h1")).not.toBeEmpty();
           await expect(
-            page.getByText(/ขายแพ็ก/).first()
+            page.getByRole("tab", { name: /^แพ็ก/ }).first()
           ).toBeVisible();
         },
       },
@@ -454,8 +455,9 @@ test.describe("@public IPE-069 premium editorial storefront", () => {
   test("detail retains canonical SEO and commercial package list", async ({ page }) => {
     await gotoOk(page, "/novels/" + novelIdentifier);
     // Wait for the API-backed detail payload before asserting SEO/ commerce.
+    // IPE-EXPORT-02: แพ็ก is the first/default sale tab (formerly "ขายแพ็ก").
     await expect(page.locator(".ipe-public.ipe-detail")).toBeVisible();
-    await expect(page.getByText(/ขายแพ็ก/).first()).toBeVisible();
+    await expect(page.getByRole("tab", { name: /^แพ็ก/ }).first()).toBeVisible();
     await expect(page.locator('link[rel="canonical"]')).toHaveAttribute("href", /\/novels\//);
     await expect(page.locator("#seo-json-ld")).toHaveCount(1);
     await expect(page.locator("h1")).toHaveCount(1);

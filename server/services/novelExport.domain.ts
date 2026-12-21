@@ -106,7 +106,11 @@ export type NovelExportErrorCode =
   | "EXPORT_LIMIT_ENTRY_BYTES"
   | "EXPORT_LIMIT_TOTAL_BYTES"
   | "EXPORT_LIMIT_ZIP_BYTES"
-  | "EXPORT_UNSAFE_PATH";
+  | "EXPORT_UNSAFE_PATH"
+  /** IPE-EXPORT-02: a Thai-Novel upload resolved to BOTH sale modes. */
+  | "EXPORT_MIXED_SALE_MODES"
+  /** IPE-EXPORT-02: an explicit episodeId belongs to another sale mode than the one requested. */
+  | "EXPORT_SALE_MODE_MISMATCH";
 
 export class NovelExportError extends Error {
   readonly code: NovelExportErrorCode;

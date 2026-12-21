@@ -20,6 +20,7 @@ import {
   buildNovelExportPreview,
   buildNovelTxtExport,
   buildNovelZipExport,
+  buildThaiNovelExportCatalog,
   buildThaiNovelExportPreview,
   buildThaiNovelZipExport,
 } from "../services/novelExport.service";
@@ -55,7 +56,23 @@ const thaiNovelOptionsInput = z.object({
   appendFilenameToTitle: z.boolean().optional(),
 });
 
-const thaiNovelExportInput = exportSelectionInput.merge(thaiNovelOptionsInput);
+/**
+ * IPE-EXPORT-02: the ONE sale tab a Thai-Novel upload exports. A Thai
+ * upload never mixes packs and standalone chapters, so the type is
+ * validated here - an unknown value is rejected before any service call -
+ * and the service then proves every explicit episodeId belongs to it.
+ * Optional only for legacy single-mode calls, where the service infers the
+ * mode and fails closed on an ambiguous mixed request.
+ */
+const thaiSaleModeInput = z.enum(["package", "chapter"]);
+
+const thaiNovelExportInput = exportSelectionInput
+  .merge(thaiNovelOptionsInput)
+  .extend({ saleMode: thaiSaleModeInput.optional() });
+
+const thaiNovelCatalogInput = z.object({
+  novelId: z.number().int().positive(),
+});
 
 async function guardExportNovel(actorUserId: number, novelId: number) {
   try {
@@ -126,10 +143,29 @@ export const novelExportRouter = router({
   // ============ IPE-059-B: Thai-Novel upload export ============
 
   /**
+   * IPE-EXPORT-02: content-free published-episode catalog for the Thai tabs
+   * (แพ็ก / รายบท), their counts and the subset pickers. Each episode is
+   * classified server-side by the repo's own resolveSaleMode, so a legacy
+   * row lands on the same tab the export reads it from. No content over the
+   * wire; same novel visibility guard as every other export procedure.
+   */
+  thaiNovelCatalog: authorContentProcedure.input(thaiNovelCatalogInput).query(async ({ input, ctx }) => {
+    try {
+      await guardExportNovel(ctx.user.id, input.novelId);
+      return await buildThaiNovelExportCatalog(input.novelId);
+    } catch (error) {
+      throw toTrpcError(error);
+    }
+  }),
+
+  /**
    * Preview for the Thai-Novel upload mode: source episode -> generated
    * filename/title mapping derived from the SAME serializer the download
    * uses. Also returns bounded published-episode metadata for the UI scope
    * selector. No TXT content over the wire.
+   * IPE-EXPORT-02: scoped to ONE sale tab - the request's `saleMode`, or the
+   * single mode a legacy call resolves to. `sourceEpisodes` lists that tab
+   * only; an ambiguous mixed request fails with BAD_REQUEST.
    */
   thaiNovelPreview: authorContentProcedure.input(thaiNovelExportInput).query(async ({ input, ctx }) => {
     try {
