@@ -28,6 +28,7 @@
 //
 // Optional environment:
 //   NOTIFICATIONS_CATALOG_FANOUT_ENABLED      - default OFF
+//   NOTIFICATIONS_WISHLIST_ENABLED           - optional override, defaults to catalog
 //   NOTIFICATIONS_CHECKIN_REMINDERS_ENABLED   - default OFF
 //
 // Exit codes: 0 = disabled/busy/completed, 1 = failed, 130 = terminated by

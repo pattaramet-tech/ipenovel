@@ -33,6 +33,7 @@
  *     try/finally even when assertions fail mid-way.
  */
 import "./firstEventE2EEnv";
+import { settleTestNotificationQueue } from "../test-helpers/wishlistFixture";
 import { afterEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -531,6 +532,7 @@ describe("R40R85 first-event E2E: wishlist_episodes_published (business API -> p
     const t = getTestDb();
     const testDbUrl = new URL(process.env.TEST_DATABASE_URL!);
     expect(testDbUrl.pathname).toBe("/ipenovel_test");
+    await settleTestNotificationQueue();
 
     // ---- fixtures (each id registered immediately) ---------------------
     const author = await createTestUser({ role: "author" });
@@ -665,6 +667,8 @@ describe("R40R85 first-event E2E: wishlist_episodes_published (business API -> p
     // InboxView deliberately hides raw kind - it exposes the localized label.
     expect(inbox.items[0].title).toBe("Wishlist มีตอนใหม่");
     expect(inbox.items[0].category).toBe("novel");
+    expect(inbox.items[0].novelId).toBe(novel.id);
+    expect(inbox.items[0].summary).toContain("R85 First-Event Novel");
     await callerR1.notifications.markRead({ id: inbox.items[0].id });
     const unreadAfter = await callerR1.notifications.unreadCount();
     expect(unreadAfter.count).toBe(0);

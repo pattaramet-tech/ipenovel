@@ -13,6 +13,8 @@ export interface NotificationRuntimeFlags {
   deliveryEnabled: boolean;
   checkinRemindersEnabled: boolean;
   catalogFanoutEnabled: boolean;
+  /** Explicit override allows Wishlist without broadcasting new novels. */
+  wishlistEnabled?: boolean;
 }
 export function readNotificationRuntimeFlags(
   env: Readonly<Record<string, string | undefined>>,
@@ -22,7 +24,14 @@ export function readNotificationRuntimeFlags(
     deliveryEnabled: env.NOTIFICATIONS_DELIVERY_ENABLED === "true",
     checkinRemindersEnabled: env.NOTIFICATIONS_CHECKIN_REMINDERS_ENABLED === "true",
     catalogFanoutEnabled: env.NOTIFICATIONS_CATALOG_FANOUT_ENABLED === "true",
+    ...(env.NOTIFICATIONS_WISHLIST_ENABLED === undefined ? {} : {
+      wishlistEnabled: env.NOTIFICATIONS_WISHLIST_ENABLED === "true",
+    }),
   };
+}
+
+export function wishlistEnabled(flags: NotificationRuntimeFlags) {
+  return flags.notificationsEnabled && (flags.wishlistEnabled ?? flags.catalogFanoutEnabled);
 }
 
 export type NotificationTickOutcome =

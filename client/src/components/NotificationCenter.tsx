@@ -19,6 +19,7 @@ export interface NotificationItem {
   createdAt: string;
   readAt: string | null;
   purchaseAction?: PurchaseAction;
+  novelId?: number;
 }
 
 export function unreadBadgeText(count: number | null): string | null {
@@ -159,6 +160,7 @@ export function NotificationCenter({
                   <span className={item.readAt ? "font-normal" : "font-semibold"}>{item.title}</span>
                   {!item.readAt && <span className="ml-2 text-xs text-primary">ยังไม่อ่าน</span>}
                   <p className="text-sm text-muted-foreground break-words">{item.summary}</p>
+                  {item.category === "novel" && item.novelId && <span className="block text-sm font-medium text-primary underline mt-1">เปิดหน้านิยาย</span>}
                   {purchaseActionHref(item.purchaseAction) && <span className="block text-sm font-medium text-primary underline mt-1">ดูรายการซื้อ</span>}
                   <time className="text-xs text-muted-foreground" dateTime={item.createdAt}>
                     {new Date(item.createdAt).toLocaleString("th-TH",{timeZone:"Asia/Bangkok"})}

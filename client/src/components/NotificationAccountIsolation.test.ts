@@ -649,9 +649,9 @@ describe("IPE-NOTIFICATION-R01R1 (F01) — Account Isolation Closure", () => {
   });
 });
 
-describe("financial receipt navigation", () => {
+describe.each(["receipt", "wishlist"])("%s inbox navigation", kind => {
   for (const switchAccount of [false, true]) {
-    it(switchAccount ? "does not navigate after the original session changes" : "opens the owned receipt from the inbox", async () => {
+    it(switchAccount ? "does not navigate after the original session changes" : "opens the related page from the inbox", async () => {
       const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       const location = memoryLocation({ path: "/", record: true });
       const pendingRead = deferred<{success: true}>();
@@ -659,7 +659,9 @@ describe("financial receipt navigation", () => {
         notifications: {
           unreadCount: { query: vi.fn(async () => ({count: 1})) },
           list: { query: vi.fn(async () => ({
-            items: [{...makeItem("1","ซื้อตอนสำเร็จ"),purchaseAction:{kind:"chapter" as const,id:123}}],
+            items: [kind === "wishlist"
+              ? {...makeItem("1","Wishlist มีตอนใหม่"),category:"novel" as const,novelId:42}
+              : {...makeItem("1","ซื้อตอนสำเร็จ"),purchaseAction:{kind:"chapter" as const,id:123}}],
             nextCursor: null,
           })) },
           markRead: { mutate: vi.fn(async () => pendingRead.promise) },
@@ -675,12 +677,12 @@ describe("financial receipt navigation", () => {
       setAuthUser({id:101});
       const view = render(element());
       fireEvent.click(await screen.findByRole("button",{name:/มี 1 รายการยังไม่อ่าน/}));
-      fireEvent.click(await screen.findByRole("button",{name:/ดูรายการซื้อ/}));
+      fireEvent.click(await screen.findByRole("button",{name:kind === "wishlist" ? /เปิดหน้านิยาย/ : /ดูรายการซื้อ/}));
       await waitFor(() => expect(client.notifications.markRead.mutate).toHaveBeenCalledWith({id:"1"}));
       if (switchAccount) { setAuthUser({id:202}); view.rerender(element()); }
       await act(async () => { pendingRead.resolve({success:true}); });
       if (switchAccount) expect(location.history).toEqual(["/"]);
-      else await waitFor(() => expect(location.history?.at(-1)).toBe("/orders/chapters/123"));
+      else await waitFor(() => expect(location.history?.at(-1)).toBe(kind === "wishlist" ? "/novels/42" : "/orders/chapters/123"));
     });
   }
 });

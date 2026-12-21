@@ -235,9 +235,12 @@ describe("episodes.draftProvenance is decided at birth, by the writers that stam
     return db.slice(start, end);
   };
 
-  it("the production files that name the column are exactly the reviewed three: the two birth writers and the guard that reads it", () => {
+  it("only the reviewed birth writers, mutation guard and read-only Wishlist check name the column", () => {
     const naming = sources.filter(entry => entry.source.includes("draftProvenance")).map(entry => relative(entry.file)).sort();
-    expect(naming).toEqual(["db.ts", "plugin/catalogDraftWrite.ts", "services/episodeDraftMutationGuard.ts"]);
+    expect(naming).toEqual(["db.ts", "notifications/wishlistPublication.ts", "plugin/catalogDraftWrite.ts", "services/episodeDraftMutationGuard.ts"]);
+    const wishlist = source("notifications/wishlistPublication.ts");
+    expect(wishlist).not.toMatch(DIRECT_EPISODE_WRITE);
+    expect(wishlist).toContain('row.draftProvenance === "tracked"');
   });
 
   it("db.createEpisode vouches for the row it creates - the helper stamps the marker on every publish", () => {

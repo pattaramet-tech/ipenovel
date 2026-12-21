@@ -21,6 +21,7 @@ export interface InboxView {
   createdAt: Date;
   readAt: Date | null;
   purchaseAction?: PurchaseAction;
+  novelId?: number;
 }
 export interface InboxQuery {
   actorUserId: number;
@@ -68,8 +69,8 @@ function assertCount(count: number): number {
 
 /**
  * Reject storage violations instead of trusting a faulty adapter to return
- * another actor's data or extra pages. Do not serialize DB identifiers other
- * than the self-scoped inbox row ID.
+ * another actor's data or extra pages. Do not serialize DB identifiers except
+ * the self-scoped row ID and validated public navigation targets.
  */
 function normalizeItems(items: InboxView[], before: bigint | null, limit: number) {
   if (items.length > limit) throw new Error("Notification page over limit");
@@ -80,6 +81,7 @@ function normalizeItems(items: InboxView[], before: bigint | null, limit: number
       (before !== null && item.receivedSequence >= before) ||
       typeof item.title !== "string" || typeof item.summary !== "string" ||
       item.title.length > 160 || item.summary.length > 240 ||
+      (item.novelId !== undefined && (item.category !== "novel" || !Number.isSafeInteger(item.novelId) || item.novelId < 1)) ||
       (item.purchaseAction !== undefined && (item.category !== "finance" || !isPurchaseAction(item.purchaseAction)))) {
       throw new Error("Invalid notification adapter response");
     }
@@ -89,8 +91,9 @@ function normalizeItems(items: InboxView[], before: bigint | null, limit: number
       throw new Error("Unstable notification page order");
     }
   }
-  return items.map(({ id, category, title, summary, createdAt, readAt, purchaseAction }) => ({
+  return items.map(({ id, category, title, summary, createdAt, readAt, purchaseAction, novelId }) => ({
     id, category, title, summary, createdAt, readAt,
+    ...(novelId ? { novelId } : {}),
     ...(purchaseAction ? { purchaseAction: { kind: purchaseAction.kind, id: purchaseAction.id } } : {}),
   }));
 }
