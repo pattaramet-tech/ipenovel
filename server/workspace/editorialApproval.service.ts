@@ -22,6 +22,10 @@ import {
 } from "../../drizzle/schema";
 import { getDb } from "../db";
 import { normalizeEpisodeRange } from "../services/readerService";
+import {
+  assertEpisodeChangeAllowed,
+  PackageMergeProtectionError,
+} from "../services/packageMergeAccess";
 import { requireWorkspacePlatformAdmin } from "./adminAccess";
 import { assertAuthorEditorialWrite, type AuthorGrantLock } from "./authorEditorialGrant";
 import {
@@ -1617,20 +1621,33 @@ export async function stageEditorialEpisodeDraft(input: {
             `Unpublished Episode ${plan.episodeNumber} drifted after its previous Workspace stage.`
           );
         }
+        const stageUpdate = {
+          title: plan.title,
+          content: plan.content,
+          contentFormat: plan.contentFormat,
+          wordCount: plan.wordCount,
+          saleMode,
+          price,
+          isFree,
+          isPublished: false,
+          publishedAt: null,
+          updatedAt: new Date(),
+        };
+        // IPE-PACK-MERGE-01: an unpublished episode matched by number can be
+        // the archived source of a package merge. Restaging would overwrite
+        // what undo restores, so it is refused like any other drift. This
+        // writer updates episodes directly, bypassing db.updateEpisode.
+        try {
+          await assertEpisodeChangeAllowed(tx, existingEpisode.id, { kind: "update", data: stageUpdate }, existingEpisode);
+        } catch (error) {
+          if (error instanceof PackageMergeProtectionError) {
+            throw new WorkspaceEditorialApprovalError("EPISODE_CONFLICT", error.message);
+          }
+          throw error;
+        }
         const update = await tx
           .update(episodes)
-          .set({
-            title: plan.title,
-            content: plan.content,
-            contentFormat: plan.contentFormat,
-            wordCount: plan.wordCount,
-            saleMode,
-            price,
-            isFree,
-            isPublished: false,
-            publishedAt: null,
-            updatedAt: new Date(),
-          })
+          .set(stageUpdate)
           .where(
             and(
               eq(episodes.id, existingEpisode.id),

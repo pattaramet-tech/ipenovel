@@ -4480,6 +4480,99 @@ export const packageUpgradeCreditItems = mysqlTable(
 export type PackageUpgradeCreditItem = typeof packageUpgradeCreditItems.$inferSelect;
 export type InsertPackageUpgradeCreditItem = typeof packageUpgradeCreditItems.$inferInsert;
 
+// ============================================================================
+// IPE-PACK-MERGE-01: admin-only merge of two duplicate published packages
+// (episodes rows of saleMode "package") of ONE novel.
+//
+// The merge never rewrites a money or entitlement row. The source package is
+// retired by setting episodes.isPublished = false, and this record is the
+// explicit, durable statement of what was merged into what. A reader's right
+// to the TARGET is DERIVED, at read time, from this active link plus the
+// reader's own real entitlement to the SOURCE (purchases / episodePurchases /
+// adminGiftEntitlements - see server/services/packageMergeAccess.ts). No grant
+// row is ever written, so nothing has to be revoked on undo and nobody can be
+// granted twice: deactivating the link withdraws exactly the derived rights.
+//
+// The two stored generated markers give the database-level idempotency and
+// chain/cycle barrier. UNIQUE on a nullable column lets any number of undone
+// records coexist while allowing at most ONE active record per source AND per
+// target: two concurrent executes cannot both retire the same package, a
+// package can never be merged twice, and an active target can never become a
+// source (or an active source a target) of another merge.
+//
+// packageMergeAuditLogs - append-only actor/time/reason trail; no update or
+// delete API exists for it (same construction as accountMergeAuditLogs).
+// ============================================================================
+
+export const packageMergeRecords = mysqlTable(
+  "packageMergeRecords",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    novelId: int("novelId").notNull(),
+    sourceEpisodeId: int("sourceEpisodeId").notNull(),
+    targetEpisodeId: int("targetEpisodeId").notNull(),
+    status: mysqlEnum("status", ["active", "undone"]).default("active").notNull(),
+    activeSourceMarker: int("activeSourceMarker").generatedAlwaysAs(
+      sql`(case when \`status\` = 'active' then \`sourceEpisodeId\` else NULL end)`,
+      { mode: "stored" }
+    ),
+    activeTargetMarker: int("activeTargetMarker").generatedAlwaysAs(
+      sql`(case when \`status\` = 'active' then \`targetEpisodeId\` else NULL end)`,
+      { mode: "stored" }
+    ),
+    // sha256 of the exact preview the administrator confirmed. Execute
+    // recomputes it under lock and refuses on any difference.
+    previewFingerprint: varchar("previewFingerprint", { length: 64 }).notNull(),
+    // What the source row was when it was retired. Undo refuses when either
+    // no longer matches - the archived package must be exactly what was merged.
+    sourceEpisodeNumber: varchar("sourceEpisodeNumber", { length: 100 }).notNull(),
+    sourceContentSha256: varchar("sourceContentSha256", { length: 64 }).notNull(),
+    targetContentSha256: varchar("targetContentSha256", { length: 64 }).notNull(),
+    // Manually serialized JSON of the ownership counts at execution (text +
+    // manual JSON, same convention as accountRecoveryAuditLogs.safeMetadata).
+    executedSummary: text("executedSummary").notNull(),
+    executedAt: timestamp("executedAt").defaultNow().notNull(),
+    undoneAt: timestamp("undoneAt"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => ({
+    novelIdIdx: index("packageMergeRecords_novelId_idx").on(table.novelId),
+    sourceEpisodeIdIdx: index("packageMergeRecords_sourceEpisodeId_idx").on(table.sourceEpisodeId),
+    targetEpisodeIdIdx: index("packageMergeRecords_targetEpisodeId_idx").on(table.targetEpisodeId),
+    statusIdx: index("packageMergeRecords_status_idx").on(table.status),
+    oneActivePerSourceUnique: uniqueIndex("packageMergeRecords_one_active_per_source_unique").on(
+      table.activeSourceMarker
+    ),
+    oneActivePerTargetUnique: uniqueIndex("packageMergeRecords_one_active_per_target_unique").on(
+      table.activeTargetMarker
+    ),
+  })
+);
+
+export type PackageMergeRecord = typeof packageMergeRecords.$inferSelect;
+export type InsertPackageMergeRecord = typeof packageMergeRecords.$inferInsert;
+
+export const packageMergeAuditLogs = mysqlTable(
+  "packageMergeAuditLogs",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    mergeRecordId: int("mergeRecordId").notNull(),
+    action: mysqlEnum("action", ["merged", "undone"]).notNull(),
+    actorAdminId: int("actorAdminId").notNull(),
+    reason: text("reason").notNull(),
+    // Bounded, content-free context only - ids and counts, never package text.
+    safeMetadata: text("safeMetadata"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => ({
+    mergeRecordIdIdx: index("packageMergeAuditLogs_mergeRecordId_idx").on(table.mergeRecordId),
+    createdAtIdx: index("packageMergeAuditLogs_createdAt_idx").on(table.createdAt),
+  })
+);
+
+export type PackageMergeAuditLog = typeof packageMergeAuditLogs.$inferSelect;
+export type InsertPackageMergeAuditLog = typeof packageMergeAuditLogs.$inferInsert;
+
 // AUTHOR-09: application-level append-only reviews, decisions and unique paid claims.
 export const authorPayoutReviews=mysqlTable("authorPayoutReviews",{
   id:int("id").autoincrement().primaryKey(),

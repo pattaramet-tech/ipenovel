@@ -10,6 +10,7 @@ import {
   purchases,
 } from "../../drizzle/schema";
 import { normalizeEpisodeRange, resolveSaleMode } from "./readerService";
+import { derivedOwnedEpisodeIds } from "./packageMergeAccess";
 
 /**
  * Package-ownership coverage for single chapters.
@@ -123,6 +124,19 @@ async function entitledEpisodeIds(
 ): Promise<Set<number>> {
   const owned = new Set<number>();
   if (candidateIds.length === 0) return owned;
+
+  // IPE-PACK-MERGE-01: a package merged into one of the candidates counts
+  // exactly like an owned package - derived from the active link and the
+  // user's own real entitlement to its source, so a chapter split out of the
+  // target is neither charged nor read twice for a source owner. Resolved
+  // FIRST: its first read is the merge record, and every locking reader of
+  // both (checkout, upgrade, the merge itself) reads that record before any
+  // entitlement row, so two of them queue instead of interleaving.
+  for (const targetId of Array.from(
+    await derivedOwnedEpisodeIds(userId, candidateIds, { tx: handle, lock: options.lock, includeLiveOrders: options.includeLiveOrders })
+  )) {
+    owned.add(targetId);
+  }
 
   const walletRows: Array<{ episodeId: number }> = await maybeLock(
     handle

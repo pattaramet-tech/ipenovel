@@ -51,6 +51,9 @@ const DIRECT_EPISODE_WRITERS = [
   "services/adminBulkEpisodePublish.ts",
   "services/packageChapterPublish.service.ts",
   "services/packageChapterSplit.service.ts",
+  // IPE-PACK-MERGE-01: retires a merged package with isPublished: false and
+  // republishes it on undo with the marker kept (coalesce(firstPublishedAt, NOW())).
+  "services/packageMergeService.ts",
   "workspace/editorialApproval.service.ts",
   "workspace/editorialHistoricalPackRepair.service.ts",
   "workspace/ipenovelPublish.provider.ts",

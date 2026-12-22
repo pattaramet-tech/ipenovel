@@ -57,6 +57,7 @@ import {
   walletTransactions,
 } from "../../drizzle/schema";
 import { normalizeEpisodeRange } from "./readerService";
+import { hasDerivedPackageAccess } from "./packageMergeAccess";
 import { normalizeMoneyAmount, formatMoney } from "../helpers/moneyNormalizer";
 import { createOrderFromCart, finalizeOrderCompletion, quoteCartPricing } from "./orderService";
 import { assertSlipCheckoutAvailable } from "./checkoutMaintenanceService";
@@ -127,6 +128,12 @@ async function hasEntitlementRow(tx: any, userId: number, episodeId: number): Pr
   // paths succeed. FOR UPDATE serializes the decision on the latest state
   // (and the cart row both sides take first keeps a single lock order, so
   // this cannot cycle into a deadlock).
+  // IPE-PACK-MERGE-01: the merge record is read FIRST, before any entitlement
+  // row - the order every locking reader of both takes (checkout, the merge
+  // itself). A package the reader already reads because a package they own
+  // was merged into it is ALREADY_OWNED_PACKAGE here too: quoting an upgrade
+  // to it would charge for content the reader can open.
+  if (await hasDerivedPackageAccess(userId, episodeId, { tx, lock: true })) return true;
   const wallet = await tx
     .select({ id: episodePurchases.id })
     .from(episodePurchases)

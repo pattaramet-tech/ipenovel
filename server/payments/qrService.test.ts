@@ -5,8 +5,16 @@ const deps = vi.hoisted(() => ({ getDb: vi.fn(), getOrderById: vi.fn(), getCartI
   getUserPointsBalance: vi.fn(), getCouponByCode: vi.fn(), resolveCouponOwnership: vi.fn(),
   createOrder: vi.fn(), createOrderItems: vi.fn(), createPayment: vi.fn() }));
 const entitlementDeps = vi.hoisted(() => ({ hasAdminGiftEntitlement: vi.fn() }));
+// IPE-PACK-MERGE-01: the merged-package access check needs a real query
+// builder; this suite prices against a hand-made transaction handle. No
+// package here takes part in a merge.
+const mergeDeps = vi.hoisted(() => ({
+  hasDerivedPackageAccess: vi.fn(async () => false),
+  listActiveMergeParticipation: vi.fn(async () => new Map()),
+}));
 vi.mock("../db", () => deps);
 vi.mock("../services/adminGiftWalletAdjustmentService", () => entitlementDeps);
+vi.mock("../services/packageMergeAccess", () => mergeDeps);
 import { renderPaymentQr, resolveQrAmount } from "./qrService";
 import { quoteCartPricing, createOrderFromCart } from "../services/orderService";
 beforeEach(() => {

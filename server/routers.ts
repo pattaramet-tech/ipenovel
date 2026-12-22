@@ -44,6 +44,39 @@ import {
   getChapterIdsCoveredByOwnedPackages,
   getPaidEpisodeIds,
 } from "./services/packageOwnershipService";
+import {
+  getDerivedOwnedEpisodeIdsForNovel,
+  listActiveMergeParticipation,
+  PackageMergeProtectionError,
+  withDerivedAccessBatch,
+} from "./services/packageMergeAccess";
+import {
+  executePackageMerge,
+  listPackageMergeHistory,
+  previewPackageMerge,
+  undoPackageMerge,
+} from "./services/packageMergeService";
+import { PackageMergeError } from "./services/packageMerge.domain";
+
+/**
+ * IPE-PACK-MERGE-01: the merge service's own error codes as tRPC errors. The
+ * code travels in the message - it is a fixed vocabulary written here, never
+ * a forwarded database message - so the admin UI can name the exact reason.
+ */
+function mapPackageMergeError(error: unknown): TRPCError {
+  if (!(error instanceof PackageMergeError)) throw error;
+  const code = error.code;
+  if (code === "ACTOR_NOT_ADMIN") return new TRPCError({ code: "FORBIDDEN", message: code });
+  if (code === "RECORD_NOT_FOUND" || code === "SOURCE_MISSING" || code === "TARGET_MISSING") {
+    return new TRPCError({ code: "NOT_FOUND", message: code });
+  }
+  if (code === "DATABASE_UNAVAILABLE") return new TRPCError({ code: "SERVICE_UNAVAILABLE", message: code });
+  if (code === "PREVIEW_STALE" || code === "RECORD_NOT_ACTIVE" || code === "SOURCE_ALREADY_MERGED" || code === "TARGET_ALREADY_MERGED") {
+    return new TRPCError({ code: "CONFLICT", message: code });
+  }
+  if (code === "UNDO_UNSAFE") return new TRPCError({ code: "PRECONDITION_FAILED", message: code });
+  return new TRPCError({ code: "BAD_REQUEST", message: code });
+}
 
 /**
  * Package-split pay guard as a tRPC CONFLICT: a chapter covered by a package
@@ -318,6 +351,12 @@ function mapEpisodeCatalogMutation(error: unknown): never {
 }
 
 function mapCatalogMutation(error: unknown): never {
+  // IPE-PACK-MERGE-01: the episode row is an archived merge source, or the
+  // change would strand the readers of a merge target. The Thai message is
+  // this application's own and tells the administrator what to do instead.
+  if (error instanceof PackageMergeProtectionError) {
+    throw new TRPCError({ code: "CONFLICT", message: error.message });
+  }
   const statusCode = (error as { statusCode?: number } | null)?.statusCode;
   if (statusCode === 403) {
     throw new TRPCError({ code: "FORBIDDEN", message: "Catalog access is no longer valid" });
@@ -955,12 +994,26 @@ export const appRouter = router({
           console.error("[novels.episodes] Paid-purchase enrichment failed", { novelId: input.novelId });
         }
       }
+      // IPE-PACK-MERGE-01: episodes of this novel the reader may open because
+      // a package they own was merged into them. Resolved once per novel and
+      // answered synchronously for every row below - hasPurchasedEpisode asks
+      // per row, and this must not become a fourth query on that path.
+      let derivedOwnedEpisodeIds = new Set<number>();
+      if (userId) {
+        try {
+          derivedOwnedEpisodeIds = await getDerivedOwnedEpisodeIdsForNovel(userId, input.novelId);
+        } catch (error) {
+          // Optional storefront personalization: fail closed (no derived
+          // right) for this response, never hide the published TOC.
+          console.error("[novels.episodes] Merge-derived access enrichment failed", { novelId: input.novelId });
+        }
+      }
 
       // Enrich episodes with purchase status. IMPORTANT: isPurchased/hasPurchased
       // must be computed from actual purchase records only (episodePurchases +
       // legacy purchases) - never from admin role or canReadEpisode(), otherwise
       // admin logins make every episode/file appear "purchased" in the UI.
-      const enriched = await Promise.all(
+      const enriched = await withDerivedAccessBatch(userId ?? 0, derivedOwnedEpisodeIds, () => Promise.all(
         episodes.map(async (entry) => {
           const ep = entry.episode;
           const isFree = ep.isFree === true;
@@ -1035,7 +1088,7 @@ export const appRouter = router({
             currentChapterTitle: progress?.currentChapterTitle ?? null,
           };
         })
-      );
+      ));
 
       return enriched;
     }),
@@ -1518,12 +1571,16 @@ export const appRouter = router({
         const payment = await withResolvedSlipUrl(await db.getPaymentByOrderId(order.id), "orders.detail");
         const history = await db.getOrderHistory(order.id);
 
-        // Enrich items with purchase status
+        // Keep the receipt and its historical episode intact. Only the read
+        // destination follows an active merge. The reader checks entitlement.
+        const links = await listActiveMergeParticipation(items.map(item => item.episodeId), undefined, { lock: false });
         const enrichedItems = await Promise.all(
           items.map(async (item: any) => {
             const purchase = order.userId ? await db.getPurchaseByUserAndEpisode(order.userId, item.episodeId) : undefined;
+            const link = links.get(item.episodeId);
             return {
               ...item,
+              readEpisodeId: link?.role === "source" ? link.otherEpisodeId : item.episodeId,
               episode: item.episode ? readerService.toCommerceEpisodeMetadata(item.episode) : null,
               purchase,
             };
@@ -1614,12 +1671,32 @@ export const appRouter = router({
       const novelById = new Map(novelsLite.map((n: any) => [n.id, n]));
       const episodeById = new Map(episodesLite.map((e: any) => [e.id, e]));
 
+      // IPE-PACK-MERGE-01: a purchased package that has since been merged into
+      // another one opens the TARGET from the bookshelf. Display only - the
+      // purchase row, its date and the reading progress stay the reader's own
+      // record of the source and are never copied or rewritten.
+      const purchasedEpisodeIds = Array.from(new Set(purchases.map((p) => p.episodeId)));
+      const mergeParticipation = await listActiveMergeParticipation(purchasedEpisodeIds, undefined, { lock: false });
+      const directEpisodeIds = new Set(purchasedEpisodeIds);
+      const mergedTargetIds = Array.from(
+        new Set(Array.from(mergeParticipation.values()).filter((p) => p.role === "source").map((p) => p.otherEpisodeId))
+      );
+      const mergedTargets = new Map(
+        (mergedTargetIds.length > 0 ? await db.getEpisodesByIdsLite(mergedTargetIds) : []).map((e: any) => [e.id, e])
+      );
+
       // Group by novel
       const novelMap = new Map();
 
       for (const purchase of purchases) {
         const novel = novelById.get(purchase.novelId);
-        const episode = episodeById.get(purchase.episodeId);
+        const participation = mergeParticipation.get(purchase.episodeId);
+        const mergedTarget = participation?.role === "source" ? mergedTargets.get(participation.otherEpisodeId) : undefined;
+        // Prefer the actual target receipt if the reader owns both packages.
+        if (mergedTarget && directEpisodeIds.has(mergedTarget.id)) continue;
+        const episode = mergedTarget
+          ? { ...mergedTarget, mergedFromEpisodeId: purchase.episodeId }
+          : episodeById.get(purchase.episodeId);
         const progress = progressMap.get(purchase.episodeId);
 
         if (!novelMap.has(purchase.novelId)) {
@@ -2478,6 +2555,79 @@ export const appRouter = router({
             mapCatalogMutation(error);
           }
           return { success: true };
+        }),
+    }),
+
+    // ============ IPE-PACK-MERGE-01: duplicate package merge ============
+    // Admin only (adminProcedure: role re-checked on the session AND again on
+    // the locked users row inside execute/undo). The source and target are
+    // always chosen EXPLICITLY by episode id - nothing is inferred, matched or
+    // auto-selected. preview -> explicit confirm with the preview's
+    // fingerprint -> execute; history lists what was done; undo reverses it.
+    packageMerge: router({
+      // Read-only, safe to call as often as the selection changes.
+      preview: adminProcedure
+        .input(
+          z.object({
+            sourceEpisodeId: z.number().int().positive(),
+            targetEpisodeId: z.number().int().positive(),
+          })
+        )
+        .query(async ({ input, ctx }) => {
+          try {
+            return await previewPackageMerge(input, ctx.user.id);
+          } catch (error) {
+            throw mapPackageMergeError(error);
+          }
+        }),
+
+      execute: adminProcedure
+        .input(
+          z.object({
+            sourceEpisodeId: z.number().int().positive(),
+            targetEpisodeId: z.number().int().positive(),
+            fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+            reason: z.string().trim().min(1).max(1000),
+            confirmation: z.literal("MERGE_PACKAGE"),
+          })
+        )
+        .mutation(async ({ input, ctx }) => {
+          try {
+            return await executePackageMerge(input, ctx.user.id);
+          } catch (error) {
+            throw mapPackageMergeError(error);
+          }
+        }),
+
+      history: adminProcedure
+        .input(
+          z.object({
+            novelId: z.number().int().positive().optional(),
+            episodeId: z.number().int().positive().optional(),
+          })
+        )
+        .query(async ({ input }) => {
+          try {
+            return await listPackageMergeHistory(input);
+          } catch (error) {
+            throw mapPackageMergeError(error);
+          }
+        }),
+
+      undo: adminProcedure
+        .input(
+          z.object({
+            mergeRecordId: z.number().int().positive(),
+            reason: z.string().trim().min(1).max(1000),
+            confirmation: z.literal("UNDO_PACKAGE_MERGE"),
+          })
+        )
+        .mutation(async ({ input, ctx }) => {
+          try {
+            return await undoPackageMerge(input, ctx.user.id);
+          } catch (error) {
+            throw mapPackageMergeError(error);
+          }
         }),
     }),
 
@@ -4872,7 +5022,17 @@ export const appRouter = router({
 
         if (purchases.length === 0 && gifts.length === 0) return [];
 
-        const episodeIds = Array.from(new Set([...purchases.map(p => p.episodeId), ...gifts.map(g => g.episodeId)]));
+        const receiptIds = Array.from(new Set([...purchases.map(p => p.episodeId), ...gifts.map(g => g.episodeId)]));
+        const links = await listActiveMergeParticipation(receiptIds, undefined, { lock: false });
+        // Display one book per readable episode. Keep dates, prices and receipts
+        // tied to their actual IDs, preferring an existing direct entitlement.
+        const receiptFor = new Map<number, number>();
+        for (const id of receiptIds) {
+          const link = links.get(id);
+          const readableId = link?.role === "source" ? link.otherEpisodeId : id;
+          if (id === readableId || !receiptFor.has(readableId)) receiptFor.set(readableId, id);
+        }
+        const episodeIds = Array.from(receiptFor.keys());
         // Exactly the fields the response uses. A reader with a large library
         // used to pull every owned chapter's full text into the heap.
         const episodeData = await db.select({
@@ -4897,8 +5057,9 @@ export const appRouter = router({
           .where(and(eq(readingProgress.userId, ctx.user.id), inArray(readingProgress.episodeId, visibleEpisodeIds)));
 
         return episodeData.map((ep: any) => {
-          const purchase = purchases.find(p => p.episodeId === ep.id);
-          const gift = gifts.find(g => g.episodeId === ep.id);
+          const receiptId = receiptFor.get(ep.id);
+          const purchase = purchases.find(p => p.episodeId === receiptId);
+          const gift = gifts.find(g => g.episodeId === receiptId);
           const progress = progressData.find((p: any) => p.episodeId === ep.id);
           return {
             entitlementSource: purchase ? "wallet" as const : "admin_gift" as const,

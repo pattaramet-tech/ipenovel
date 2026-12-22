@@ -139,6 +139,14 @@ export const REQUIRED_TABLES = [
   "workspaceNovelStoryEntries",
   "workspaceEditorialReviewIssues",
   "workspaceEditorialReviewCheckpoints",
+  // IPE-PACK-MERGE-01 (migration 0086): the package-merge record and its
+  // audit trail. A reader's right to a merged package's target is DERIVED from
+  // an active record (server/services/packageMergeAccess.ts), and the merge
+  // itself relies on the two unique generated-marker indexes below as its
+  // idempotency and chain barrier - a skipped or half-applied migration must
+  // fail the deploy here rather than surface inside the reader or the merge.
+  "packageMergeRecords",
+  "packageMergeAuditLogs",
 ];
 export const REQUIRED_COLUMNS = [
   ...["id","actorAdminId","kind","policy","requestDigest","planDigest","evidenceSha256","reason","periodStart","recognizedAt","createdAt"].map(column => ({table:"authorAdjustmentEvents",column})),
@@ -244,6 +252,11 @@ export const REQUIRED_INDEXES = [
   { table: "workspaceNovelStoryEntries", index: "wnse_novel_kind_key_unique" },
   { table: "workspaceEditorialReviewIssues", index: "weri_novel_idempotency_unique" },
   { table: "workspaceEditorialReviewCheckpoints", index: "werc_novel_key_unique" },
+  // IPE-PACK-MERGE-01: one ACTIVE merge record per source package and one per
+  // target package. Without either, two concurrent executes could both retire
+  // the same package or chain merges - the merge must not run at all.
+  { table: "packageMergeRecords", index: "packageMergeRecords_one_active_per_source_unique" },
+  { table: "packageMergeRecords", index: "packageMergeRecords_one_active_per_target_unique" },
 ];
 
 /**

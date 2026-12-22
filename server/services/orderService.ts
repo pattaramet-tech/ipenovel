@@ -14,6 +14,7 @@ const NOTIFICATION_RUNTIME_FLAGS = readNotificationRuntimeFlags(process.env);
 
 import { ApprovalService } from "./approvalService";
 import { hasAdminGiftEntitlement } from "./adminGiftWalletAdjustmentService";
+import { hasDerivedPackageAccess, listActiveMergeParticipation } from "./packageMergeAccess";
 import { normalizeMoneyAmount, formatMoney } from "../helpers/moneyNormalizer";
 import {
   formatOrderNumber,
@@ -199,6 +200,18 @@ export async function quoteCartPricing(
   // orders and their already-recorded entitlements are not rewritten.
   const episodeIds = Array.from(new Set<number>(cartItems.filter(item => item.episodeId).map(item => item.episodeId)));
   if (episodeIds.length) {
+    // IPE-PACK-MERGE-01: the merge record is locked BEFORE any purchase
+    // check. A package a merge retired is off sale, but the publication read
+    // below is a snapshot read: inside a checkout that began before a
+    // concurrent merge committed it still answers "published", and the order
+    // would be created for the archived package after the merge. This read
+    // is a locking one inside the transaction, so it answers the committed
+    // truth and holds the merge record until the checkout ends; a merge that
+    // has to wait here then finds this order pending and refuses.
+    const participation = await listActiveMergeParticipation(episodeIds, tx, { lock: Boolean(tx) });
+    if (Array.from(participation.values()).some((entry) => entry.role === "source")) {
+      throw new Error("Some items in your cart are no longer available. Please refresh your cart.");
+    }
     const states = await db.getEpisodePublicationStates(episodeIds, tx);
     if (states.length !== episodeIds.length || states.some(row => row.isPublished !== true)) {
       throw new Error("Some items in your cart are no longer available. Please refresh your cart.");
@@ -210,7 +223,17 @@ export async function quoteCartPricing(
     if (item.episodeId) {
       const existingPurchase = await db.getPurchaseByUserAndEpisode(userIdNumParsed, item.episodeId, tx);
       const gifted = await hasAdminGiftEntitlement(userIdNumParsed, item.episodeId, tx);
-      if (existingPurchase || gifted) {
+      // IPE-PACK-MERGE-01: a package the reader may already read because a
+      // package they own was merged into it must never be charged for again.
+      // A live order for the merged source counts too - it can still be
+      // approved. Locking reads inside the checkout transaction, so a merge
+      // that committed while this checkout waited for the cart lock is seen.
+      const derived = await hasDerivedPackageAccess(userIdNumParsed, item.episodeId, {
+        tx,
+        lock: Boolean(tx),
+        includeLiveOrders: true,
+      });
+      if (existingPurchase || gifted || derived) {
         throw new Error("Some items in your cart have already been purchased or gifted. Please refresh your cart.");
       }
     }

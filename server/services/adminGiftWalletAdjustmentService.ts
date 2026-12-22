@@ -1,3 +1,4 @@
+import { derivedOwnedEpisodeIds } from "./packageMergeAccess";
 import { and, desc, eq, inArray, or } from "drizzle-orm";
 import {
   accountRecoveryRequests,
@@ -59,18 +60,21 @@ async function assertNoRecoveryConflict(userId: number, database: any) {
   if (conflicts.length) throw new AdminGiftWalletAdjustmentError("ACCOUNT_RECOVERY_CONFLICT", "Account has an active recovery workflow");
 }
 
-async function getGiftEpisodes(database: any, novelId: number) {
-  const rows = await database.select({ id: episodes.id, novelId: episodes.novelId, title: episodes.title, episodeNumber: episodes.episodeNumber })
+async function getGiftEpisodes(database: any, novelId: number, lock: boolean) {
+  const query = database.select({ id: episodes.id, novelId: episodes.novelId, title: episodes.title, episodeNumber: episodes.episodeNumber })
     .from(episodes)
     .where(and(eq(episodes.novelId, novelId), eq(episodes.isPublished, true)))
     .orderBy(episodes.id);
+  const rows = await (lock ? query.for("update") : query);
   if (!rows.length) throw new AdminGiftWalletAdjustmentError("NO_GIFTABLE_EPISODES", "Novel has no published episodes to gift");
   return rows;
 }
 
-async function getGiftGrantability(database: any, targetUserId: number, novelId: number) {
-  const giftEpisodes = await getGiftEpisodes(database, novelId);
+async function getGiftGrantability(database: any, targetUserId: number, novelId: number, lock = false) {
+  const giftEpisodes = await getGiftEpisodes(database, novelId, lock);
   const episodeIds = giftEpisodes.map((episode: any) => episode.id);
+  // Never turn merge-derived access into a permanent gift that survives undo.
+  const inherited = await derivedOwnedEpisodeIds(targetUserId, episodeIds, { tx: database, lock });
   const [paidOrders, paidWallet, existingGift] = await Promise.all([
     database.select({ episodeId: purchases.episodeId }).from(purchases)
       .where(and(eq(purchases.userId, targetUserId), inArray(purchases.episodeId, episodeIds))),
@@ -79,16 +83,18 @@ async function getGiftGrantability(database: any, targetUserId: number, novelId:
     database.select({ episodeId: adminGiftEntitlements.episodeId }).from(adminGiftEntitlements)
       .where(and(eq(adminGiftEntitlements.userId, targetUserId), inArray(adminGiftEntitlements.episodeId, episodeIds))),
   ]);
-  return classifyGiftScope(giftEpisodes, paidOrders, paidWallet, existingGift);
+  return classifyGiftScope(giftEpisodes, paidOrders, paidWallet, existingGift, inherited);
 }
 
 export function classifyGiftScope(
   giftEpisodes: Array<{ id: number }>,
   paidOrders: Array<{ episodeId: number }>,
   paidWallet: Array<{ episodeId: number }>,
-  existingGift: Array<{ episodeId: number }>
+  existingGift: Array<{ episodeId: number }>,
+  inherited: ReadonlySet<number> = new Set()
 ) {
   const already = new Set<number>([...paidOrders, ...paidWallet, ...existingGift].map(row => Number(row.episodeId)));
+  for (const id of Array.from(inherited)) already.add(id);
   return {
     giftEpisodes,
     grantable: giftEpisodes.filter(episode => !already.has(episode.id)),
@@ -207,7 +213,7 @@ export async function executeAdminGiftWalletAdjustment(input: {
 
     if (input.action === "NOVEL_GIFT") {
       if (!input.novelId) throw new AdminGiftWalletAdjustmentError("NOVEL_REQUIRED", "Novel is required");
-      const scope = await getGiftGrantability(tx, input.targetUserId, input.novelId);
+      const scope = await getGiftGrantability(tx, input.targetUserId, input.novelId, true);
       const grantable = scope.grantable;
       const inserted: any = await tx.insert(adminGiftWalletAdjustments).values({
         action: "NOVEL_GIFT", targetUserId: input.targetUserId, actorAdminId: input.actorAdminId,

@@ -3,6 +3,7 @@ import { getDb } from "../db";
 import { episodes, purchases } from "../../drizzle/schema";
 import { eq, and } from "drizzle-orm";
 import { resolveStoredFileValue, R2PrivateStorageError } from "../services/r2PrivateStorage";
+import { hasDerivedPackageAccess } from "../services/packageMergeAccess";
 
 const router = Router();
 
@@ -72,7 +73,13 @@ router.get("/download/:episodeId", async (req: Request, res: Response) => {
         )
         .limit(1);
 
-      if (purchaseResult.length === 0) {
+      // IPE-PACK-MERGE-01: the file right of a package merged into this one is
+      // derived from the active link - consulted only after the direct
+      // purchase lookup missed, never instead of it.
+      const entitled =
+        purchaseResult.length > 0 || (await hasDerivedPackageAccess(user.id, episodeId));
+
+      if (!entitled) {
         console.warn(
           `[Download] Access denied for user ${user.id} to episode ${episodeId}`
         );

@@ -491,6 +491,12 @@ export const ACCOUNT_RECOVERY_USER_DATA_CLASSIFICATION: AccountRecoveryColumnCla
     reason: "The ADMIN who performed the audited merge action, not the source account's own data.",
   },
   {
+    table: "packageMergeAuditLogs",
+    column: "actorAdminId",
+    category: "deliberately_ignored",
+    reason: "The ADMIN who merged or undid a duplicate-package merge - catalog administration about episodes, not data owned by the Account Recovery source.",
+  },
+  {
     table: "accountMergeFinancialReconciliations",
     column: "actorAdminId",
     category: "deliberately_ignored",
