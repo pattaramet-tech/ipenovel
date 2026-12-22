@@ -8,19 +8,26 @@ import {
   labelBounds,
   labelMatchesHeadings,
   ownershipEffect,
+  readChapters,
   sha256Text,
   type MergeEvaluationInput,
+  type PackageCoverage,
   type PackageRowInput,
 } from "./packageMerge.domain";
 
 /**
- * IPE-PACK-MERGE-01 - the decision layer, with no database. The fixture is
+ * IPE-PACK-MERGE-01/02 - the decision layer, with no database. The fixture is
  * the real case: OLD "9451 - 9500" whose text really holds headings 451..500,
  * and NEW "451 - 500" holding the same fifty chapters.
  */
 
 function packContent(from = 451, count = 50): string {
   return Array.from({ length: count }, (_, i) => `บทที่ ${from + i} การทดสอบ\nเนื้อหาสำหรับการทดสอบ ${from + i}`).join("\n\n");
+}
+
+/** A package text of exactly these chapters: "บทที่ <number> ทดสอบ" over the body. */
+function textOf(...entries: Array<[number, string]>): string {
+  return entries.map(([number, body]) => `บทที่ ${number} ทดสอบ\n${body}`).join("\n\n");
 }
 
 const NOW = new Date("2026-12-22T10:00:00.000Z");
@@ -72,6 +79,31 @@ describe("extractHeadings - the real headings of a package text", () => {
     expect(extractHeadings("\uFEFFบทที่ 0451 แรก\nเนื้อเรื่อง").numbers).toEqual(["451"]);
     expect(extractHeadings("เนื้อเรื่องล้วน ๆ ไม่มีหัวบท").numbers).toEqual([]);
     expect(extractHeadings(null).numbers).toEqual([]);
+  });
+});
+
+describe("readChapters - the chapters of a package text", () => {
+  it("pairs every heading with the text after it, up to the next heading, whitespace-normalized", () => {
+    const { headings, chapters } = readChapters("\uFEFFบทที่ 0451 ชื่อบท\n เนื้อหา  บทแรก\r\n\r\nบรรทัดที่สอง \nบทที่ 452\nเนื้อหาบทสอง");
+    expect(headings.numbers).toEqual(["451", "452"]);
+    // The heading line (its title included) is not part of the body; the last chapter runs to the end.
+    expect(chapters).toEqual([
+      { number: "451", body: "เนื้อหา บทแรก บรรทัดที่สอง" },
+      { number: "452", body: "เนื้อหาบทสอง" },
+    ]);
+  });
+
+  it("reads a heading-shaped line as prose when told to, and keeps it inside its chapter", () => {
+    const text = "บทที่ 451\nเนื้อหา\n#26\nข้อความต่อจากบทเดิม\nบทที่ 452\nเนื้อหาสอง";
+    expect(readChapters(text).headings.numbers).toEqual(["451", "26", "452"]);
+    // Line 2 is the "#26" marker (0-based).
+    const { headings, chapters } = readChapters(text, new Set([2]));
+    expect(headings.numbers).toEqual(["451", "452"]);
+    expect(chapters[0]).toEqual({ number: "451", body: "เนื้อหา #26 ข้อความต่อจากบทเดิม" });
+  });
+
+  it("a chapter whose heading is followed by nothing but blank lines has an empty body", () => {
+    expect(readChapters("บทที่ 451 ทดสอบ\n\n  \nบทที่ 452 ทดสอบ\nจบ").chapters.map((chapter) => chapter.body)).toEqual(["", "จบ"]);
   });
 });
 
@@ -156,6 +188,22 @@ describe("evaluatePackageMerge - the renamed duplicate", () => {
     expect(effect.overlap).toBe(1);
     expect(effect.newRights).toBe(1);
   });
+
+  // IPE-PACK-MERGE-02: the same fifty chapters under the same numbers. Nothing
+  // to affirm beyond the acknowledgement.
+  it("is covered as the same chapters, paired one by one, and calls for no affirmation", () => {
+    expect(evaluation.coverage).toMatchObject({
+      mode: "same",
+      requiresExpansionConfirmation: false,
+      requiresContentConfirmation: false,
+      missing: [],
+      extra: [],
+    });
+    expect(evaluation.coverage?.matches).toHaveLength(50);
+    expect(evaluation.coverage?.matches[0]).toEqual({ source: "451", target: "451", bodyEqual: true });
+    expect(evaluation.coverage?.matches.every((match) => match.bodyEqual)).toBe(true);
+    expect(codes(evaluation.warnings)).not.toContain("CONTENT_DIFFERS");
+  });
 });
 
 describe("evaluatePackageMerge - fails closed", () => {
@@ -176,19 +224,129 @@ describe("evaluatePackageMerge - fails closed", () => {
   });
 
   it("a text without parseable headings proves nothing", () => {
-    blockedWith({ source: pack({ id: 10, episodeNumber: "9451 - 9500", content: "เนื้อเรื่องไม่มีหัวบท" }) }, "SOURCE_NO_HEADINGS");
+    const noSourceHeadings = blockedWith({ source: pack({ id: 10, episodeNumber: "9451 - 9500", content: "เนื้อเรื่องไม่มีหัวบท" }) }, "SOURCE_NO_HEADINGS");
     blockedWith({ target: pack({ id: 20, content: "เนื้อเรื่องไม่มีหัวบท" }) }, "TARGET_NO_HEADINGS");
+    // Said once: there are no chapters whose absence could be reported.
+    expect(codes(noSourceHeadings.blockers)).toEqual(["SOURCE_NO_HEADINGS"]);
+    expect(noSourceHeadings.coverage).toMatchObject({ mode: "unverified", missing: [] });
   });
 
-  it("any heading mismatch, including a target that is merely a superset", () => {
-    blockedWith({ target: pack({ id: 20, content: packContent(451, 51) }) }, "HEADING_MISMATCH");
-    blockedWith({ source: pack({ id: 10, episodeNumber: "9451 - 9500", content: packContent(451, 49) }) }, "HEADING_MISMATCH");
+  // IPE-PACK-MERGE-02: a target with MORE chapters is no longer refused for
+  // that alone. It is an expansion while every original chapter is proven
+  // present under its own number with an equal body, and it is still refused
+  // the moment one of them is not.
+  it("a target holding every original chapter plus more is an expansion that calls for its affirmation", () => {
+    // Under the label its fifty-one real headings announce.
+    const expanded = evaluatePackageMerge(input({ target: pack({ id: 20, episodeNumber: "451 - 501", content: packContent(451, 51) }) }));
+    expect(expanded.blockers).toEqual([]);
+    expect(expanded.coverage).toMatchObject({
+      mode: "expanded",
+      requiresExpansionConfirmation: true,
+      requiresContentConfirmation: false,
+      missing: [],
+      extra: ["501"],
+    });
+    expect(expanded.coverage?.matches).toHaveLength(50);
+    expect(expanded.coverage?.matches.every((match) => match.source === match.target && match.bodyEqual)).toBe(true);
+
+    // The source may be the shorter one just the same: all of its chapters are held.
+    const shorterSource = evaluatePackageMerge(
+      input({ source: pack({ id: 10, episodeNumber: "9451 - 9500", content: packContent(451, 49) }) })
+    );
+    expect(shorterSource.blockers).toEqual([]);
+    expect(shorterSource.coverage).toMatchObject({ mode: "expanded", requiresExpansionConfirmation: true });
+    expect(shorterSource.coverage?.extra).toEqual(["500"]);
   });
 
-  it("a target whose own label disagrees with its real headings", () => {
+  it("an expansion is still refused when a label, or an original chapter's text, is not right", () => {
+    // The same fifty-one chapters under a label that announces only fifty: a mislabeled survivor.
+    const mislabeled = blockedWith({ target: pack({ id: 20, content: packContent(451, 51) }) }, "TARGET_LABEL_MISMATCH");
+    expect(codes(mislabeled.blockers)).toEqual(["TARGET_LABEL_MISMATCH"]);
+
+    // Chapter 455 of the target is not the text the source's readers bought.
+    const edited = packContent(451, 51).replace("การทดสอบ 455", "การทดสอบที่แก้แล้ว");
+    const unproven = blockedWith({ target: pack({ id: 20, episodeNumber: "451 - 501", content: edited }) }, "HEADING_MISMATCH");
+    expect(codes(unproven.blockers)).toEqual(["HEADING_MISMATCH"]);
+    expect(unproven.blockers[0].detail).toMatchObject({ reason: "body_differs", changed: ["455"] });
+    // Nothing to affirm: an affirmation only ever covers the same range.
+    expect(unproven.coverage).toMatchObject({ mode: "unverified", requiresExpansionConfirmation: false, requiresContentConfirmation: false });
+    expect(codes(unproven.warnings)).not.toContain("CONTENT_DIFFERS");
+  });
+
+  it("a target that does not hold the source's chapters", () => {
+    const shifted = blockedWith(
+      { target: pack({ id: 20, episodeNumber: "452 - 501", content: packContent(452, 50) }) },
+      "HEADING_MISMATCH"
+    );
+    expect(shifted.blockers[0].detail).toMatchObject({ reason: "missing" });
+    expect(shifted.coverage).toMatchObject({ mode: "unverified", missing: ["451"], extra: ["501"] });
+  });
+
+  it("the same numbers over wholly other text is still the same range: every chapter is listed, and all of it must be affirmed", () => {
+    const other = evaluatePackageMerge(
+      input({ target: pack({ id: 20, content: textOf(...Array.from({ length: 50 }, (_, i) => [451 + i, `บทอื่น ${451 + i}`] as [number, string])) }) })
+    );
+    // Nothing is missing and nothing is waived: this is the explicit review path.
+    expect(other.blockers).toEqual([]);
+    expect(other.coverage).toMatchObject({ mode: "same", requiresContentConfirmation: true, requiresExpansionConfirmation: false, missing: [] });
+    expect(other.warnings.find((w) => w.code === "CONTENT_DIFFERS")?.detail).toMatchObject({ chapters: expect.arrayContaining(["451", "500"]), count: 50 });
+  });
+
+  it("the same chapters with edited prose is reviewable: shown chapter by chapter, affirmed explicitly", () => {
+    const edited = evaluatePackageMerge(input({ target: pack({ id: 20, content: packContent().replace("การทดสอบ 455", "การทดสอบที่แก้แล้ว") }) }));
+    expect(edited.blockers).toEqual([]);
+    expect(edited.coverage).toMatchObject({
+      mode: "same",
+      requiresContentConfirmation: true,
+      requiresExpansionConfirmation: false,
+      missing: [],
+      extra: [],
+    });
+    expect(edited.coverage?.matches.filter((match) => !match.bodyEqual)).toEqual([{ source: "455", target: "455", bodyEqual: false }]);
+    const warning = edited.warnings.find((w) => w.code === "CONTENT_DIFFERS");
+    expect(warning?.detail).toMatchObject({ chapters: ["455"], count: 1 });
+    expect(warning?.message).toContain("455");
+  });
+
+  it("a target chapter demonstrably holding ANOTHER chapter's text is not an edit to affirm", () => {
+    const [A, B, C] = ["เนื้อหา ของบทแรก", "เนื้อหา ของบทกลาง", "เนื้อหา ของบทสุดท้าย"];
+    const source = pack({ id: 10, episodeNumber: "9451 - 9453", content: textOf([451, A], [452, B], [453, C]) });
+    const against = (content: string) => evaluatePackageMerge(input({ source, target: pack({ id: 20, episodeNumber: "451 - 453", content }) }));
+
+    // Two chapters trade places.
+    const swapped = against(textOf([451, B], [452, A], [453, C]));
+    expect(codes(swapped.blockers)).toEqual(["HEADING_MISMATCH"]);
+    expect(swapped.blockers[0].detail).toMatchObject({ reason: "swapped", swapped: ["451", "452"] });
+    expect(swapped.coverage).toMatchObject({ mode: "unverified", requiresContentConfirmation: false });
+
+    // A chapter gone and the rest shifted up: 452 now carries 453's text.
+    expect(against(textOf([451, A], [452, C], [453, "เนื้อหาที่เพิ่มเข้ามา"])).blockers[0].detail).toMatchObject({
+      reason: "swapped",
+      swapped: ["452"],
+    });
+
+    // 452 replaced by a second copy of 451.
+    expect(against(textOf([451, A], [452, A], [453, C])).blockers[0].detail).toMatchObject({ reason: "swapped", swapped: ["452"] });
+
+    // An honest correction of 452 alone is not a swap.
+    expect(against(textOf([451, A], [452, "เนื้อหา บทกลาง ฉบับแก้ไข"], [453, C])).blockers).toEqual([]);
+  });
+
+  it("a chapter with a heading but no text cannot stand in for a chapter on either side", () => {
+    const sourceEmpty = blockedWith({ source: pack({ id: 10, episodeNumber: "9451 - 9500", content: packContent().replace("เนื้อหาสำหรับการทดสอบ 455", "") }) }, "EMPTY_SOURCE_CHAPTER");
+    expect(sourceEmpty.blockers.find((b) => b.code === "EMPTY_SOURCE_CHAPTER")?.detail).toEqual({ chapter: "455" });
+
+    const targetEmpty = blockedWith({ target: pack({ id: 20, content: packContent().replace("เนื้อหาสำหรับการทดสอบ 455", "") }) }, "EMPTY_TARGET_CHAPTER");
+    expect(codes(targetEmpty.blockers)).toEqual(["EMPTY_TARGET_CHAPTER"]);
+    expect(targetEmpty.blockers[0].detail).toEqual({ chapter: "455" });
+    // The missing text is not also offered as a prose difference to affirm.
+    expect(targetEmpty.coverage).toMatchObject({ mode: "same", requiresContentConfirmation: false });
+    expect(codes(targetEmpty.warnings)).not.toContain("CONTENT_DIFFERS");
+  });
+
+  it("a mislabeled target is a blocker; the identical wrong label on the source stays a warning", () => {
     blockedWith({ target: pack({ id: 20, episodeNumber: "450 - 500" }) }, "TARGET_LABEL_MISMATCH");
     blockedWith({ target: pack({ id: 20, episodeNumber: "แพ็กพิเศษ" }) }, "TARGET_LABEL_MISMATCH");
-    // But the identical wrong label on the source stays a warning.
     const sourceMislabeled = evaluatePackageMerge(input({ source: pack({ id: 10, episodeNumber: "9450 - 9500" }) }));
     expect(sourceMislabeled.blockers).toEqual([]);
     expect(codes(sourceMislabeled.warnings)).toContain("SOURCE_LABEL_MISMATCH");
@@ -234,11 +392,48 @@ describe("evaluatePackageMerge - fails closed", () => {
     expect(warning?.detail).toMatchObject({ episodeIds: [30], count: 1 });
   });
 
-  it("warnings carry no package text", () => {
-    const { warnings, blockers } = evaluatePackageMerge(input());
+  it("warnings carry no package text - and neither does the coverage nor a blocker", () => {
+    const { warnings, blockers, coverage } = evaluatePackageMerge(input());
     for (const issue of [...warnings, ...blockers]) {
       expect(JSON.stringify(issue)).not.toContain("เนื้อหาสำหรับการทดสอบ");
     }
+    expect(JSON.stringify(coverage)).not.toContain("เนื้อหาสำหรับการทดสอบ");
+    // Every number list is complete: fifty pairs for fifty chapters.
+    expect(coverage?.matches).toHaveLength(50);
+  });
+
+  // IPE-PACK-MERGE-02: a warning that overstates what was found sends the
+  // administrator looking for a problem that is not there.
+  it("does not call a reflowed text different content, and no longer warns of a reorder it refuses anyway", () => {
+    const reflowed = packContent().replace(/\n/g, "\r\n") + "\n\n";
+    const evaluation = evaluatePackageMerge(input({ target: pack({ id: 20, content: reflowed }) }));
+    expect(evaluation.blockers).toEqual([]);
+    expect(evaluation.comparison?.contentIdentical).toBe(false);
+    expect(evaluation.coverage).toMatchObject({ mode: "same", requiresContentConfirmation: false });
+    expect(codes(evaluation.warnings)).toEqual(["SOURCE_LABEL_MISMATCH", "PRICE_DIFFERS"]);
+
+    // Same set of chapters in another order is not consecutive, and is a blocker - not a notice.
+    const reordered = evaluatePackageMerge(input({ target: pack({ id: 20, content: textOf([451, "เนื้อหาหนึ่ง"], [453, "เนื้อหาสาม"], [452, "เนื้อหาสอง"]) }) }));
+    expect(codes(reordered.blockers)).toContain("INVALID_SEQUENCE");
+    expect(reordered.warnings.map((warning) => warning.code)).not.toContain("HEADING_ORDER_DIFFERS");
+  });
+
+  it("says which package's chapter numbers are out of order", () => {
+    const irregular = packContent(451, 49) + "\n\nบทที่ 455 ซ้ำ\nเนื้อหาซ้ำ";
+    const source = blockedWith({ source: pack({ id: 10, episodeNumber: "9451 - 9500", content: irregular }) }, "INVALID_SEQUENCE");
+    const blocker = source.blockers.find((b) => b.code === "INVALID_SEQUENCE");
+    expect(blocker?.message).toContain("แพ็กต้นทาง");
+    expect(blocker?.message).not.toContain("ปลายทาง");
+    expect(blocker?.detail).toEqual({ source: true, target: false, episodeIds: [10] });
+
+    const target = blockedWith({ target: pack({ id: 20, content: irregular }) }, "INVALID_SEQUENCE");
+    expect(target.blockers.find((b) => b.code === "INVALID_SEQUENCE")?.detail).toEqual({ source: false, target: true, episodeIds: [20] });
+
+    const both = evaluatePackageMerge(input({ source: pack({ id: 10, episodeNumber: "9451 - 9500", content: irregular }), target: pack({ id: 20, content: irregular }) }));
+    expect(both.blockers.find((b) => b.code === "INVALID_SEQUENCE")).toMatchObject({
+      message: expect.stringContaining("ทั้งสองแพ็ก"),
+      detail: { source: true, target: true, episodeIds: [10, 20] },
+    });
   });
 });
 
@@ -254,6 +449,15 @@ describe("buildMergeFingerprint - binds exactly what was confirmed", () => {
     updatedAt: NOW.getTime(),
     contentSha256: sha256Text(packContent()),
   });
+  /** A fresh copy each time: a test that patches one list must not leak into the next. */
+  const sameCoverage = (): PackageCoverage => ({
+    mode: "same",
+    requiresExpansionConfirmation: false,
+    requiresContentConfirmation: false,
+    matches: Array.from({ length: 50 }, (_, i) => ({ source: String(451 + i), target: String(451 + i), bodyEqual: true })),
+    missing: [],
+    extra: [],
+  });
   const base = () => ({
     actorAdminId: 99,
     novelId: 7,
@@ -266,6 +470,7 @@ describe("buildMergeFingerprint - binds exactly what was confirmed", () => {
       overlap: [2],
     },
     commerce: { pendingOrders: 0, pendingUpgrades: 0, cartLines: 0 },
+    coverage: sameCoverage(),
   });
 
   it("is stable across input order and 64 hex characters", () => {
@@ -276,6 +481,10 @@ describe("buildMergeFingerprint - binds exactly what was confirmed", () => {
     reordered.owners.target.order = [5, 2];
     reordered.mappings.source = [6, 5];
     expect(buildMergeFingerprint(reordered)).toBe(a);
+    // The lists of the coverage are part of what was shown, so their ORDER is bound like any other fact.
+    const coverageReordered = base();
+    coverageReordered.coverage.matches.reverse();
+    expect(buildMergeFingerprint(coverageReordered)).not.toBe(a);
   });
 
   it("moves with anything the administrator saw or confirmed", () => {
@@ -295,6 +504,29 @@ describe("buildMergeFingerprint - binds exactly what was confirmed", () => {
     changed((b) => { b.owners.overlap = [2, 3]; });
     changed((b) => { b.mappings.source = [5]; });
     changed((b) => { b.commerce.pendingUpgrades = 1; });
+  });
+
+  // IPE-PACK-MERGE-02: the two affirmations are about the coverage, so the
+  // coverage is bound with everything else - a preview of one coverage is
+  // never executed against another, whatever was ticked.
+  it("moves with the coverage: its mode, which chapter paired with which, whose prose differed, what came extra", () => {
+    const a = buildMergeFingerprint(base());
+    const changed = (patch: (coverage: PackageCoverage) => void) => {
+      const next = base();
+      patch(next.coverage);
+      expect(buildMergeFingerprint(next), "fingerprint must change").not.toBe(a);
+    };
+    changed((coverage) => { coverage.mode = "expanded"; });
+    changed((coverage) => { coverage.requiresContentConfirmation = true; });
+    changed((coverage) => { coverage.requiresExpansionConfirmation = true; });
+    changed((coverage) => { coverage.matches[10].bodyEqual = false; });
+    changed((coverage) => { coverage.matches[10].target = "1"; });
+    changed((coverage) => { coverage.matches.pop(); });
+    changed((coverage) => { coverage.extra.push("501"); });
+    changed((coverage) => { coverage.missing.push("451"); });
+    // Texts that could not be compared are bound as that, not as an empty coverage.
+    expect(buildMergeFingerprint({ ...base(), coverage: null })).not.toBe(a);
+    expect(buildMergeFingerprint({ ...base(), coverage: null })).toBe(buildMergeFingerprint({ ...base(), coverage: null }));
   });
 });
 

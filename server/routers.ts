@@ -59,7 +59,7 @@ import {
 import { PackageMergeError } from "./services/packageMerge.domain";
 
 /**
- * IPE-PACK-MERGE-01: the merge service's own error codes as tRPC errors. The
+ * IPE-PACK-MERGE-01/02: the merge service's own error codes as tRPC errors. The
  * code travels in the message - it is a fixed vocabulary written here, never
  * a forwarded database message - so the admin UI can name the exact reason.
  */
@@ -2558,12 +2558,20 @@ export const appRouter = router({
         }),
     }),
 
-    // ============ IPE-PACK-MERGE-01: duplicate package merge ============
+    // ============ IPE-PACK-MERGE-01/02: duplicate package merge ============
     // Admin only (adminProcedure: role re-checked on the session AND again on
     // the locked users row inside execute/undo). The source and target are
     // always chosen EXPLICITLY by episode id - nothing is inferred, matched or
     // auto-selected. preview -> explicit confirm with the preview's
     // fingerprint -> execute; history lists what was done; undo reverses it.
+    //
+    // IPE-PACK-MERGE-02: the preview's `coverage` says whether the target
+    // holds extra chapters (source owners would gain) or the same chapters
+    // with different prose (source owners would read that instead), and which
+    // affirmation each calls for. Execute requires the affirmation the
+    // coverage it recomputes under lock calls for - EXPANSION_CONFIRMATION_
+    // REQUIRED / CONTENT_CONFIRMATION_REQUIRED when it is missing. Both are
+    // optional here so a coverage that calls for neither needs neither.
     packageMerge: router({
       // Read-only, safe to call as often as the selection changes.
       preview: adminProcedure
@@ -2589,6 +2597,10 @@ export const appRouter = router({
             fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
             reason: z.string().trim().min(1).max(1000),
             confirmation: z.literal("MERGE_PACKAGE"),
+            // Affirmations of what the preview's coverage showed. Booleans only:
+            // the string "true" is not an affirmation.
+            confirmExpansion: z.boolean().optional(),
+            confirmContentChange: z.boolean().optional(),
           })
         )
         .mutation(async ({ input, ctx }) => {

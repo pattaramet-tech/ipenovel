@@ -1,20 +1,43 @@
 import { createHash } from "node:crypto";
+import { identicalPackMarkerLines } from "./packageMergeMarkers";
 import { projectPackageToc } from "./packageTocProjectionService";
 import { normalizeEpisodeRange } from "./readerService";
 
 /**
- * IPE-PACK-MERGE-01 - the pure decision layer of the admin-only package merge.
+ * IPE-PACK-MERGE-02 - the pure decision layer of the admin-only package merge.
  *
  * A "package" is an episodes row of saleMode "package" whose content bundles
- * many chapters behind headings ("บทที่ 451 ..."). Two such rows of one novel
- * can be the SAME package under different labels - the case this feature
- * exists for: OLD "9451 - 9500" whose text really holds headings 451..500,
- * and NEW "451 - 500" holding the same fifty. So equivalence is decided on the
- * REAL headings of the text, never on the label. The labels are only reported:
- * a source label that disagrees with its own headings is the normal symptom of
- * the duplicate being retired (a warning), while a target label that
- * disagrees with its headings means the surviving package is itself mislabeled
- * and must be fixed first (a blocker).
+ * many chapters behind headings ("บทที่ 451 ..."). Retiring one package into
+ * another moves every reader of the first onto the second, so the second must
+ * be PROVEN to hold every chapter the first held. Nothing about the package
+ * on its way out has to match - not its price, title or label (OLD "9451 -
+ * 9500" is the normal case: a wrong label over the same fifty chapters). The
+ * label of the surviving package does have to be right: a target that
+ * disagrees with its own headings is a mislabeled package, and is fixed before
+ * anything is merged into it.
+ *
+ * Coverage - how the source's chapters are proven present in the target
+ * (judgeCoverage). Exactly one of these proofs holds:
+ *
+ *   same        - both hold the same chapter numbers. Bodies that differ are
+ *                 listed chapter by chapter and need an explicit content
+ *                 confirmation. A target chapter demonstrably holding
+ *                 ANOTHER chapter's text - swapped, shifted, duplicated - is a
+ *                 blocker: no confirmation accepts it.
+ *   expanded    - the target holds every source chapter under the same number
+ *                 with an equal body, plus more. Every original body is proven
+ *                 on its own, never inferred from its position, and the extra
+ *                 chapters need an explicit expansion confirmation.
+ *   renumbered  - the numbers differ and every source body is found exactly
+ *                 once in the target, in the source's order: unique, one-to-
+ *                 one, order preserving, covering the whole source. Extra
+ *                 target chapters need the expansion confirmation.
+ *   unverified  - none of the above. Always a blocker: a chapter a reader paid
+ *                 for is never waived through by a confirmation.
+ *
+ * Bodies are compared after whitespace normalization with the heading line
+ * excluded: a reflowed or re-padded text is the same chapter, and a renumbered
+ * or retitled heading is not a content change.
  *
  * Nothing here reads or writes a database. The service
  * (packageMergeService.ts) loads facts under lock and hands them in, so every
@@ -34,10 +57,12 @@ export type PackageMergeBlockerCode =
   | "TARGET_MISSING_CONTENT"
   | "SOURCE_NO_HEADINGS"
   | "TARGET_NO_HEADINGS"
+  /** The target cannot be proven to hold every source chapter - see the detail's `reason`. */
   | "HEADING_MISMATCH"
   | "TARGET_LABEL_MISMATCH"
   | "FREE_ACCESS_LOST"
   | "INVALID_SEQUENCE"
+  | "EMPTY_SOURCE_CHAPTER"
   | "EMPTY_TARGET_CHAPTER"
   | "UNSAFE_MAPPINGS"
   | "PENDING_ORDERS"
@@ -47,11 +72,13 @@ export type PackageMergeBlockerCode =
 
 export type PackageMergeWarningCode =
   | "SOURCE_LABEL_MISMATCH"
+  /** Chapters under the same number whose prose differs - what the content confirmation is about. */
   | "CONTENT_DIFFERS"
-  | "HEADING_ORDER_DIFFERS"
   | "PRICE_DIFFERS"
   | "CART_LINES"
-  | "OTHER_PACKS_OVERLAP";
+  | "OTHER_PACKS_OVERLAP"
+  /** An inline "#N" line between two chapters, read as prose (see packageMergeMarkers.ts). */
+  | "INLINE_HASH_MARKER";
 
 export interface PackageMergeIssue<Code extends string> {
   code: Code;
@@ -72,6 +99,10 @@ export type PackageMergeErrorCode =
   | "RECORD_NOT_ACTIVE"
   | "UNDO_UNSAFE"
   | "CONFIRMATION_REQUIRED"
+  /** The target holds chapters beyond the source and the administrator did not affirm that. */
+  | "EXPANSION_CONFIRMATION_REQUIRED"
+  /** Same-numbered chapters differ in prose and the administrator did not affirm that. */
+  | "CONTENT_CONFIRMATION_REQUIRED"
   | "DATABASE_UNAVAILABLE";
 
 export class PackageMergeError extends Error {
@@ -106,6 +137,19 @@ export interface HeadingFacts {
   allIntegers: boolean;
 }
 
+/** One chapter of a package text: its heading number and its body. */
+export interface PackageChapter {
+  /** Chapter number as the heading prints it, normalized ("0451" -> "451"). */
+  number: string;
+  /** Everything after the heading line up to the next heading, whitespace-normalized. */
+  body: string;
+}
+
+export interface PackageText {
+  headings: HeadingFacts;
+  chapters: PackageChapter[];
+}
+
 export const MAX_LISTED_HEADINGS = 200;
 export const MAX_LISTED_IDS = 20;
 
@@ -114,11 +158,24 @@ function normalizeHeadingNumber(raw: string): string {
   return Number.isFinite(value) ? String(value) : raw;
 }
 
-/** The real chapter headings of a package text, read the way the reader's TOC reads them. */
-export function extractHeadings(content: string | null | undefined): HeadingFacts {
-  const numbers = projectPackageToc(content ?? "").map((entry) => normalizeHeadingNumber(entry.chapterNumber));
+/** Order- and whitespace-insensitive text identity. */
+function looseText(text: string): string {
+  return text.replace(/[\s\uFEFF]+/g, " ").trim();
+}
+
+const NO_SKIPPED_LINES: ReadonlySet<number> = new Set();
+
+/**
+ * The chapters of a package text, read the way the reader's TOC reads the
+ * headings. `skipLines` are heading-shaped lines to read as prose instead (an
+ * inline "#N" marker); the line then stays in the chapter it sits in.
+ */
+export function readChapters(content: string | null | undefined, skipLines: ReadonlySet<number> = NO_SKIPPED_LINES): PackageText {
+  const text = content ?? "";
+  const entries = projectPackageToc(text).filter((entry) => !skipLines.has(entry.lineIndex));
+  const numbers = entries.map((entry) => normalizeHeadingNumber(entry.chapterNumber));
   const numeric = numbers.map(Number).filter((value) => Number.isFinite(value));
-  return {
+  const headings: HeadingFacts = {
     numbers,
     first: numbers[0] ?? null,
     last: numbers[numbers.length - 1] ?? null,
@@ -126,6 +183,18 @@ export function extractHeadings(content: string | null | undefined): HeadingFact
     max: numeric.length ? Math.max(...numeric) : null,
     allIntegers: numeric.length === numbers.length && numbers.every((value) => /^\d+$/.test(value)),
   };
+  if (entries.length === 0) return { headings, chapters: [] };
+  const lines = text.split("\n");
+  const chapters = entries.map((entry, index) => ({
+    number: numbers[index],
+    body: looseText(lines.slice(entry.lineIndex + 1, entries[index + 1]?.lineIndex ?? lines.length).join("\n")),
+  }));
+  return { headings, chapters };
+}
+
+/** The real chapter headings of a package text, read the way the reader's TOC reads them. */
+export function extractHeadings(content: string | null | undefined, skipLines?: ReadonlySet<number>): HeadingFacts {
+  return readChapters(content, skipLines).headings;
 }
 
 /** "451 - 500" -> { start: 451, end: 500 }. Anything that is not a numeric range is null. */
@@ -160,17 +229,8 @@ function consecutive(headings: HeadingFacts): boolean {
 }
 
 /** A heading alone cannot replace the chapter a reader paid for. */
-function firstEmptyChapter(content: string): string | null {
-  const lines = content.split("\n");
-  const headings = projectPackageToc(content);
-  for (let i = 0; i < headings.length; i++) {
-    const entry = headings[i];
-    const end = headings[i + 1]?.lineIndex ?? lines.length;
-    let line = entry.lineIndex + 1;
-    while (line < end && !lines[line].trim()) line++;
-    if (line === end) return entry.chapterNumber;
-  }
-  return null;
+function firstEmptyChapter(chapters: PackageChapter[]): string | null {
+  return chapters.find((chapter) => chapter.body === "")?.number ?? null;
 }
 
 function contentOf(row: PackageRowInput): string {
@@ -187,11 +247,6 @@ export function isPackageRow(row: PackageRowInput): boolean {
 
 export function sha256Text(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
-}
-
-/** Order- and whitespace-insensitive text identity, for the report only - never for the decision. */
-function looseText(text: string): string {
-  return text.replace(/[\s\uFEFF]+/g, " ").trim();
 }
 
 function priceText(price: string | number | null): string {
@@ -296,6 +351,295 @@ function comparePackagesWithHeadings(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Coverage: how the source's chapters are proven present in the target
+// ---------------------------------------------------------------------------
+
+export type PackageCoverageMode = "same" | "renumbered" | "expanded" | "unverified";
+
+export interface PackageCoverageMatch {
+  /** The chapter's number in the source. */
+  source: string;
+  /** The number of the target chapter it is paired with. */
+  target: string;
+  /** The two chapter bodies are equal once whitespace is normalized, heading line excluded. */
+  bodyEqual: boolean;
+}
+
+/**
+ * What was proven about the chapters. Every list is complete - never
+ * truncated, never package text - and says what the administrator will
+ * affirm; the service returns it as the preview's `coverage` as it is.
+ */
+export interface PackageCoverage {
+  mode: PackageCoverageMode;
+  /** The target holds chapters no source chapter is; source owners would read them too. */
+  requiresExpansionConfirmation: boolean;
+  /** Same-numbered chapters differ in prose; source owners would read the target's text instead. */
+  requiresContentConfirmation: boolean;
+  /** Every source chapter paired with a target chapter, in the source's order. */
+  matches: PackageCoverageMatch[];
+  /** Source chapters the target does not hold. Always empty on a merge that is allowed. */
+  missing: string[];
+  /** Target chapters no source chapter is. */
+  extra: string[];
+}
+
+export type CoverageUnverifiedReason = "missing" | "body_differs" | "ambiguous" | "reordered" | "swapped";
+
+/** Why a coverage could not be proven. Chapter numbers only, for the blocker. */
+export interface CoverageUnverified {
+  reason: CoverageUnverifiedReason;
+  /** body_differs: source chapters paired by number whose body differs. */
+  changed: string[];
+  /** ambiguous: source chapters whose body does not pair with exactly one target chapter. */
+  ambiguous: string[];
+  /** reordered: source chapters whose counterpart lies before an earlier pair. */
+  reordered: string[];
+  /** swapped: target chapters that hold another chapter's text. */
+  swapped: string[];
+}
+
+export interface CoverageJudgement {
+  coverage: PackageCoverage;
+  /** Present only for mode "unverified". */
+  unverified: CoverageUnverified | null;
+  /** The chapters the content confirmation is about: same number, different prose. Empty unless it is called for. */
+  edited: string[];
+}
+
+function push(map: Map<string, number[]>, key: string, index: number): void {
+  const list = map.get(key);
+  if (list) list.push(index);
+  else map.set(key, [index]);
+}
+
+function emptyUnverified(reason: CoverageUnverifiedReason): CoverageUnverified {
+  return { reason, changed: [], ambiguous: [], reordered: [], swapped: [] };
+}
+
+/** An unverified coverage affirms nothing, whatever it lists. */
+function notProven(coverage: Omit<PackageCoverage, "mode" | "requiresExpansionConfirmation" | "requiresContentConfirmation">, failure: CoverageUnverified): CoverageJudgement {
+  return {
+    coverage: { ...coverage, mode: "unverified", requiresExpansionConfirmation: false, requiresContentConfirmation: false },
+    unverified: failure,
+    edited: [],
+  };
+}
+
+/**
+ * Equal ranges are compared chapter by chapter. With a wider target we
+ * first check for an exact number and body match. Renumbering (including
+ * a shift within overlapping ranges) requires unique, ordered body matches
+ * across the entire source, with explicit confirmation for extra chapters.
+ *
+ * A chapter is never paired by its position in the text, and nothing is
+ * assumed from a prefix lining up: a proof that fails anywhere is
+ * "unverified" as a whole.
+ */
+export function judgeCoverage(source: PackageChapter[], target: PackageChapter[]): CoverageJudgement {
+  if (source.length === 0 || target.length === 0) {
+    return notProven(
+      { matches: [], missing: source.map((chapter) => chapter.number), extra: target.map((chapter) => chapter.number) },
+      emptyUnverified("missing")
+    );
+  }
+  if (source.length === target.length && source.every((chapter, index) => chapter.number === target[index].number)) {
+    return pairedByPosition(source, target);
+  }
+  const targetNumbers = new Set(target.map((chapter) => chapter.number));
+  if (source.every((chapter) => targetNumbers.has(chapter.number))) {
+    const numbered = pairedByNumber(source, target);
+    if (numbered.unverified?.reason !== "body_differs" || target.length <= source.length) return numbered;
+    // A newly inserted chapter can shift every heading, even when all old
+    // numbers still exist. Never combine partial number and text matches.
+    const shifted = pairedByBody(source, target);
+    return shifted.unverified ? numbered : shifted;
+  }
+  return pairedByBody(source, target);
+}
+
+/** Both texts hold the same chapter numbers: every chapter is compared with its own number. */
+function pairedByPosition(source: PackageChapter[], target: PackageChapter[]): CoverageJudgement {
+  const matches = source.map((chapter, index) => ({
+    source: chapter.number,
+    target: target[index].number,
+    bodyEqual: chapter.body === target[index].body,
+  }));
+  const base = {
+    matches,
+    missing: [] as string[],
+    extra: [] as string[],
+  };
+
+  // A chapter with no text at all has no prose to differ: it is the empty
+  // chapter's blocker (EMPTY_TARGET_CHAPTER), never a difference to affirm.
+  const edited = source.flatMap((chapter, index) =>
+    chapter.body === target[index].body || target[index].body === "" ? [] : [index]
+  );
+
+  // A changed target chapter whose text is another chapter's - of the source
+  // (it displaced that chapter) or of the target itself (it duplicates it) -
+  // is not an edit of the chapter a reader paid for, and is not reviewable as
+  // one: it is a chapter sitting in the wrong place.
+  const sourceBodies = new Map<string, number[]>();
+  const targetBodies = new Map<string, number[]>();
+  source.forEach((chapter, index) => push(sourceBodies, chapter.body, index));
+  target.forEach((chapter, index) => push(targetBodies, chapter.body, index));
+  const swapped = edited.filter((index) => {
+    const body = target[index].body;
+    return (sourceBodies.get(body) ?? []).some((other) => other !== index) ||
+      (targetBodies.get(body) ?? []).some((other) => other !== index);
+  });
+  if (swapped.length > 0) return notProven(base, { ...emptyUnverified("swapped"), swapped: swapped.map((index) => source[index].number) });
+
+  // Only a difference of PROSE is left, and only that may be affirmed. A
+  // missing chapter cannot occur here: the numbers are the same.
+  return {
+    coverage: { ...base, mode: "same", requiresExpansionConfirmation: false, requiresContentConfirmation: edited.length > 0 },
+    unverified: null,
+    edited: edited.map((index) => source[index].number),
+  };
+}
+
+/** Every source number is among the target's: each chapter is proven against the chapter of its own number. */
+function pairedByNumber(source: PackageChapter[], target: PackageChapter[]): CoverageJudgement {
+  const targetIndexes = new Map<string, number[]>();
+  target.forEach((chapter, index) => push(targetIndexes, chapter.number, index));
+  const matches: PackageCoverageMatch[] = [];
+  const positions: number[] = [];
+  const missing: string[] = [];
+  const ambiguous: string[] = [];
+  const changed: string[] = [];
+  const paired = new Set<number>();
+  for (const chapter of source) {
+    const candidates = targetIndexes.get(chapter.number) ?? [];
+    if (candidates.length === 0) {
+      missing.push(chapter.number);
+      continue;
+    }
+    // A number printed twice on either side pairs with no single chapter.
+    if (candidates.length !== 1 || paired.has(candidates[0])) {
+      ambiguous.push(chapter.number);
+      continue;
+    }
+    const position = candidates[0];
+    paired.add(position);
+    positions.push(position);
+    const bodyEqual = chapter.body === target[position].body;
+    matches.push({ source: chapter.number, target: target[position].number, bodyEqual });
+    if (!bodyEqual) changed.push(chapter.number);
+  }
+  const extra = target.filter((_, index) => !paired.has(index)).map((chapter) => chapter.number);
+  const base = { matches, missing, extra };
+  if (missing.length > 0) return notProven(base, emptyUnverified("missing"));
+  if (ambiguous.length > 0) return notProven(base, { ...emptyUnverified("ambiguous"), ambiguous });
+  // The pairs must run in the source's order: a number found out of place is a reorder, not coverage.
+  const reordered = matches.filter((_, index) => index > 0 && positions[index] <= positions[index - 1]).map((match) => match.source);
+  if (reordered.length > 0) return notProven(base, { ...emptyUnverified("reordered"), reordered });
+  // An original chapter whose text differs is not present however near it is. There is no
+  // content confirmation outside the same range: "the same number, edited" is the one difference
+  // an affirmation may accept, and this target does not hold the same range.
+  if (changed.length > 0) return notProven(base, { ...emptyUnverified("body_differs"), changed });
+
+  // Unreachable with nothing extra unless the numbers were the same, which was decided first.
+  const expanded = extra.length > 0;
+  return {
+    coverage: { ...base, mode: expanded ? "expanded" : "same", requiresExpansionConfirmation: expanded, requiresContentConfirmation: false },
+    unverified: null,
+    edited: [],
+  };
+}
+
+/** The numbers do not line up: each source body must be found exactly once in the target, in order. */
+function pairedByBody(source: PackageChapter[], target: PackageChapter[]): CoverageJudgement {
+  const targetIndexes = new Map<string, number[]>();
+  target.forEach((chapter, index) => push(targetIndexes, chapter.body, index));
+  const sourceOccurrences = new Map<string, number>();
+  source.forEach((chapter) => sourceOccurrences.set(chapter.body, (sourceOccurrences.get(chapter.body) ?? 0) + 1));
+
+  const matches: PackageCoverageMatch[] = [];
+  const missing: string[] = [];
+  const ambiguous: string[] = [];
+  const reordered: string[] = [];
+  const paired = new Set<number>();
+  let cursor = 0;
+  for (const chapter of source) {
+    const candidates = targetIndexes.get(chapter.body) ?? [];
+    if (candidates.length === 0) {
+      missing.push(chapter.number);
+      continue;
+    }
+    // A body that appears more than once on either side proves no single pair.
+    if (candidates.length > 1 || (sourceOccurrences.get(chapter.body) ?? 0) > 1) {
+      ambiguous.push(chapter.number);
+      continue;
+    }
+    const position = candidates[0];
+    if (position < cursor) {
+      reordered.push(chapter.number);
+      continue;
+    }
+    cursor = position + 1;
+    paired.add(position);
+    matches.push({ source: chapter.number, target: target[position].number, bodyEqual: true });
+  }
+  const extra = target.filter((_, index) => !paired.has(index)).map((chapter) => chapter.number);
+  const base = { matches, missing, extra };
+  if (missing.length > 0) return notProven(base, emptyUnverified("missing"));
+  if (reordered.length > 0) return notProven(base, { ...emptyUnverified("reordered"), reordered });
+  if (ambiguous.length > 0) return notProven(base, { ...emptyUnverified("ambiguous"), ambiguous });
+  return {
+    coverage: { ...base, mode: "renumbered", requiresExpansionConfirmation: extra.length > 0, requiresContentConfirmation: false },
+    unverified: null,
+    edited: [],
+  };
+}
+
+/** The confirmations a coverage calls for, as the preview reports them and execute requires them. */
+export interface CoverageConfirmations {
+  expansion: boolean;
+  contentChange: boolean;
+}
+
+/**
+ * Execute's gate, decided from the coverage recomputed under lock: a merge
+ * that gives source owners extra chapters, or the target's prose instead of
+ * the text they bought, runs only when the administrator affirmed exactly that.
+ * An affirmation nothing asked for is harmless and changes nothing.
+ */
+export function assertCoverageConfirmations(coverage: PackageCoverage | null, confirmations: CoverageConfirmations): void {
+  if (!coverage) return;
+  if (coverage.requiresExpansionConfirmation && !confirmations.expansion) throw new PackageMergeError("EXPANSION_CONFIRMATION_REQUIRED");
+  if (coverage.requiresContentConfirmation && !confirmations.contentChange) throw new PackageMergeError("CONTENT_CONFIRMATION_REQUIRED");
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation
+// ---------------------------------------------------------------------------
+
+/** The first numbers for a sentence; the detail beside it carries every one. */
+function chapterList(numbers: string[], max = 12): string {
+  const shown = numbers.slice(0, max).join(", ");
+  const rest = numbers.length - Math.min(numbers.length, max);
+  return rest > 0 ? `${shown} และอีก ${rest} บท` : shown;
+}
+
+function unverifiedMessage(failure: CoverageUnverified, missing: string[]): string {
+  switch (failure.reason) {
+    case "missing":
+      return `แพ็กปลายทางไม่มีบทที่ ${chapterList(missing)} ของแพ็กต้นทาง - ไม่พบเนื้อหาของบทเหล่านี้ในปลายทางเลย ผู้ซื้อต้นทางจะสูญเสียบทเหล่านี้ จึงรวมไม่ได้`;
+    case "body_differs":
+      return `เนื้อหาบทที่ ${chapterList(failure.changed)} ของแพ็กต้นทางไม่ตรงกับบทเดียวกันในแพ็กปลายทาง - เมื่อปลายทางมีบทเพิ่ม ทุกบทเดิมต้องมีเนื้อหาตรงกันเป๊ะ จึงยืนยันข้อแตกต่างแทนไม่ได้`;
+    case "ambiguous":
+      return `บทที่ ${chapterList(failure.ambiguous)} ของแพ็กต้นทางมีเนื้อหาเหมือนบทอื่นมากกว่าหนึ่งบท จับคู่บทกับแพ็กปลายทางได้ไม่ชัดเจน จึงพิสูจน์ไม่ได้ว่าปลายทางมีบทเดิมครบทุกบท`;
+    case "reordered":
+      return `บทที่ ${chapterList(failure.reordered)} ของแพ็กต้นทางอยู่คนละลำดับกับแพ็กปลายทาง - บทถูกสลับหรือเลื่อนตำแหน่ง จึงจับคู่บทแทนกันไม่ได้`;
+    case "swapped":
+      return `แพ็กปลายทางมีบทที่ ${chapterList(failure.swapped)} ที่เนื้อหาเป็นของบทอื่น (บทถูกสลับ เลื่อนตำแหน่ง หรือซ้ำกับบทข้างเคียง) - ผู้ซื้อต้นทางจะอ่านบทผิด จึงยืนยันแทนไม่ได้ กรุณาแก้ไขเนื้อหาของแพ็กปลายทางก่อน`;
+  }
+}
+
 export interface MergeEvaluationInput {
   source: PackageRowInput | null;
   target: PackageRowInput | null;
@@ -312,14 +656,17 @@ export interface MergeEvaluation {
   blockers: PackageMergeBlocker[];
   warnings: PackageMergeWarning[];
   comparison: PackageComparison | null;
+  /** How the source's chapters are proven present in the target; null when the two texts could not be compared. */
+  coverage: PackageCoverage | null;
   effect: ReturnType<typeof ownershipEffect> | null;
 }
 
 /**
  * Every reason the merge must not run (blockers) and everything the
  * administrator should know before confirming it (warnings). A merge is
- * allowed only with zero blockers; warnings never decide, they inform.
- * The rules fail closed: anything that cannot be PROVEN equivalent is refused.
+ * allowed only with zero blockers; warnings never decide, they inform - and
+ * what an affirmation may accept is decided here (PackageCoverage), not by
+ * the caller. The rules fail closed: anything that cannot be PROVEN is refused.
  */
 export function evaluatePackageMerge(input: MergeEvaluationInput): MergeEvaluation {
   const blockers: PackageMergeBlocker[] = [];
@@ -399,66 +746,108 @@ export function evaluatePackageMerge(input: MergeEvaluationInput): MergeEvaluati
   }
 
   let comparison: PackageComparison | null = null;
+  let coverage: PackageCoverage | null = null;
   const textComparable =
     source && target && source.id !== target.id &&
     !blockers.some((b) => b.code === "SOURCE_MISSING_CONTENT" || b.code === "TARGET_MISSING_CONTENT");
   if (source && target && textComparable) {
-    const sourceHeadings = extractHeadings(contentOf(source));
-    const targetHeadings = extractHeadings(contentOf(target));
-    comparison = comparePackagesWithHeadings(source, target, sourceHeadings, targetHeadings);
+    const sourceText = contentOf(source);
+    const targetText = contentOf(target);
+    // The reader's TOC reads a line like "#26" between two chapters as a
+    // heading. This merge reads it as prose, and only where that cannot hide
+    // anything: between two texts that are the same to the byte, over the range
+    // the surviving package's label announces (packageMergeMarkers.ts).
+    const markerLines = identicalPackMarkerLines(sourceText, targetText, labelBounds(target.episodeNumber));
+    const sourcePack = readChapters(sourceText, markerLines);
+    const targetPack = readChapters(targetText, markerLines);
+    comparison = comparePackagesWithHeadings(source, target, sourcePack.headings, targetPack.headings);
+    const judged = judgeCoverage(sourcePack.chapters, targetPack.chapters);
+    coverage = judged.coverage;
 
-    if (sourceHeadings.numbers.length === 0) {
+    if (markerLines.size > 0) {
+      warn("INLINE_HASH_MARKER", "เนื้อหาของสองแพ็กมีบรรทัดที่ขึ้นต้นด้วย \"#\" อยู่ระหว่างบท (เช่น \"#26\") ซึ่งไม่ใช่หัวบท - การตรวจนี้อ่านบรรทัดนั้นเป็นส่วนหนึ่งของบท และไม่ได้แก้ไขเนื้อหาของแพ็ก", {
+        count: markerLines.size,
+        lines: Array.from(markerLines).sort((a, b) => a - b),
+      });
+    }
+
+    if (sourcePack.headings.numbers.length === 0) {
       block("SOURCE_NO_HEADINGS", "ไม่พบหัวบท (เช่น \"บทที่ 451\") ในเนื้อหาของแพ็กต้นทาง จึงพิสูจน์ว่าเป็นบทเดียวกันไม่ได้", { episodeId: source.id });
     }
-    if (targetHeadings.numbers.length === 0) {
+    if (targetPack.headings.numbers.length === 0) {
       block("TARGET_NO_HEADINGS", "ไม่พบหัวบท (เช่น \"บทที่ 451\") ในเนื้อหาของแพ็กปลายทาง จึงพิสูจน์ว่าเป็นบทเดียวกันไม่ได้", { episodeId: target.id });
     }
-    if (sourceHeadings.numbers.length > 0 && targetHeadings.numbers.length > 0 && !comparison.headingSetsIdentical) {
-      block("HEADING_MISMATCH", "หัวบทจริงในเนื้อหาไม่ตรงกัน - ต้นทางและปลายทางต้องมีบทชุดเดียวกันเป๊ะ", {
+    // A source with no chapters at all has none to miss: its NO_HEADINGS
+    // blocker above is the whole of it, and would only be repeated here.
+    const nothingToMiss = judged.unverified?.reason === "missing" && coverage.missing.length === 0;
+    if (judged.unverified && !nothingToMiss) {
+      block("HEADING_MISMATCH", unverifiedMessage(judged.unverified, coverage.missing), {
+        ...judged.unverified,
         sourceCount: comparison.headingCount.source,
         targetCount: comparison.headingCount.target,
-        missingInTarget: comparison.missingInTarget,
-        extraInTarget: comparison.extraInTarget,
+        missingInTarget: coverage.missing,
+        extraInTarget: coverage.extra,
       });
     }
     if (source.isFree && !target.isFree) {
       block("FREE_ACCESS_LOST", "แพ็กต้นทางเปิดให้อ่านฟรี เลือกปลายทางที่เปิดให้อ่านฟรีด้วย");
     }
-    if (!consecutive(sourceHeadings) || !consecutive(targetHeadings)) {
-      block("INVALID_SEQUENCE", "พบเลขบทซ้ำ ขาด หรือเรียงผิด กรุณาตรวจลำดับหัวบทก่อนรวมแพ็ก");
+
+    // "Consecutive distinct heads" on both sides: every chapter number once, in
+    // order, with no gap. A duplicate, a gap or a reorder is never paired around.
+    const sourceSequence = consecutive(sourcePack.headings);
+    const targetSequence = consecutive(targetPack.headings);
+    if (!sourceSequence || !targetSequence) {
+      const side = sourceSequence ? "แพ็กปลายทาง" : targetSequence ? "แพ็กต้นทาง" : "ทั้งสองแพ็ก";
+      block("INVALID_SEQUENCE", `พบเลขบทซ้ำ ขาด หรือเรียงผิดในเนื้อหาของ${side} กรุณาตรวจลำดับหัวบทก่อนรวมแพ็ก`, {
+        source: !sourceSequence,
+        target: !targetSequence,
+        episodeIds: [sourceSequence ? null : source.id, targetSequence ? null : target.id].filter((id): id is number => id !== null),
+      });
     }
-    const emptyChapter = firstEmptyChapter(contentOf(target));
-    if (emptyChapter !== null) {
-      block("EMPTY_TARGET_CHAPTER", "ปลายทางมีหัวบทแต่ไม่มีเนื้อหาในบทที่ " + emptyChapter);
+
+    // A heading alone cannot replace the chapter a reader paid for - on either side.
+    const emptySourceChapter = firstEmptyChapter(sourcePack.chapters);
+    if (emptySourceChapter !== null) {
+      block("EMPTY_SOURCE_CHAPTER", `แพ็กต้นทางมีหัวบทแต่ไม่มีเนื้อหาในบทที่ ${emptySourceChapter} - บทว่างพิสูจน์ว่าเป็นบทเดียวกับปลายทางไม่ได้`, {
+        chapter: emptySourceChapter,
+      });
+    }
+    const emptyTargetChapter = firstEmptyChapter(targetPack.chapters);
+    if (emptyTargetChapter !== null) {
+      block("EMPTY_TARGET_CHAPTER", `ปลายทางมีหัวบทแต่ไม่มีเนื้อหาในบทที่ ${emptyTargetChapter}`, { chapter: emptyTargetChapter });
     }
     if (!comparison.targetLabelMatchesHeadings) {
       block("TARGET_LABEL_MISMATCH", "เลขตอนของแพ็กปลายทางไม่ตรงกับหัวบทจริงในเนื้อหา - แพ็กที่จะเหลือไว้ต้องมีเลขตอนถูกต้องก่อน", {
         label: target.episodeNumber,
         firstHeading: comparison.targetHeadings[0] ?? null,
-        lastHeading: targetHeadings.last,
+        lastHeading: targetPack.headings.last,
         headingCount: comparison.headingCount.target,
       });
     }
 
     // The retired duplicate's label is exactly what this feature tolerates: the
-    // fifty real headings decide, a wrong label on the way out is only reported.
+    // real headings and bodies decide, and nothing on the way out has to be fixed.
     if (!comparison.sourceLabelMatchesHeadings) {
-      warn("SOURCE_LABEL_MISMATCH", "เลขตอนของแพ็กต้นทางไม่ตรงกับหัวบทจริง - ใช้หัวบทจริงในการเทียบ", {
+      warn("SOURCE_LABEL_MISMATCH", "เลขตอนของแพ็กต้นทางไม่ตรงกับหัวบทจริงในเนื้อหา - อาการปกติของแพ็กซ้ำที่กำลังจะปลด การเทียบใช้หัวบทและเนื้อหาจริง ไม่ต้องแก้ไขเลขตอนนี้", {
         label: source.episodeNumber,
         firstHeading: comparison.sourceHeadings[0] ?? null,
-        lastHeading: sourceHeadings.last,
+        lastHeading: sourcePack.headings.last,
         headingCount: comparison.headingCount.source,
       });
     }
-    if (!comparison.contentIdentical) {
-      warn("CONTENT_DIFFERS", "เนื้อหาไม่ได้เหมือนกันทุกตัวอักษร แต่หัวบทตรงกันทั้งหมด - ผู้ซื้อต้นทางจะอ่านเนื้อหาของแพ็กปลายทางแทน", {
+
+    // Only a difference of PROSE is reported here, and only where the
+    // administrator can do something about it. A text that merely reflows its
+    // whitespace is the same content and is not called different.
+    if (coverage?.requiresContentConfirmation) {
+      warn("CONTENT_DIFFERS", `เนื้อหาของบทที่ ${chapterList(judged.edited)} ในแพ็กปลายทางแตกต่างจากต้นทาง (เลขบทเดียวกัน) - ผู้ซื้อต้นทางจะอ่านเนื้อหาของแพ็กปลายทางแทน ต้องยืนยันว่าทราบข้อแตกต่างนี้ก่อนรวม`, {
+        chapters: judged.edited,
+        count: judged.edited.length,
         identicalIgnoringWhitespace: comparison.contentIdenticalIgnoringWhitespace,
         sourceLength: comparison.contentLength.source,
         targetLength: comparison.contentLength.target,
       });
-    }
-    if (!comparison.headingOrderIdentical) {
-      warn("HEADING_ORDER_DIFFERS", "ลำดับหัวบทในเนื้อหาต่างกัน แต่มีบทชุดเดียวกัน");
     }
   }
 
@@ -470,7 +859,7 @@ export function evaluatePackageMerge(input: MergeEvaluationInput): MergeEvaluati
   }
 
   if (input.commerce.cartLines > 0) {
-    warn("CART_LINES", "มีสินค้าในตะกร้าที่อ้างถึงแพ็กต้นทาง - ตะกร้าเหล่านั้นจะชำระเงินไม่ได้ ผู้ซื้อต้องเลือกแพ็กปลายทางแทน", {
+    warn("CART_LINES", "มีสินค้าในตะกร้าที่อ้างถึงแพ็กต้นทาง - ตะกร้าเหล่านั้นจะชำระเงินไม่ได้ ผู้ที่ยังไม่ได้ซื้อต้องเลือกแพ็กปลายทางแทน ส่วนผู้ที่ซื้อต้นทางแล้วอ่านแพ็กปลายทางได้ทันที ไม่ต้องซื้อซ้ำ", {
       count: input.commerce.cartLines,
     });
   }
@@ -493,7 +882,7 @@ export function evaluatePackageMerge(input: MergeEvaluationInput): MergeEvaluati
 
   const effect = ownershipEffect(input.owners.source, input.owners.target);
 
-  return { blockers, warnings, comparison, effect };
+  return { blockers, warnings, comparison, coverage, effect };
 }
 
 /** Row identity that the preview fingerprint binds: anything here changing invalidates the preview. */
@@ -519,6 +908,8 @@ export interface MergeFingerprintInput {
   /** Who holds the source (who gains a derived right), the target, and the overlap (who must not gain twice). */
   owners: { source: OwnershipChannel; target: OwnershipChannel; overlap: number[] };
   commerce: { pendingOrders: number; pendingUpgrades: number; cartLines: number };
+  /** The coverage the administrator was shown and may have affirmed; null when the texts could not be compared. */
+  coverage: PackageCoverage | null;
 }
 
 /**
@@ -527,10 +918,17 @@ export interface MergeFingerprintInput {
  * made by one administrator cannot be executed by another, and any change to
  * either package, its mappings, whoever holds either package, or the live
  * commerce on them - however small - rejects the execute (PREVIEW_STALE).
+ *
+ * The coverage is bound with them (v3): which chapters paired with which and
+ * whose prose differed is what the two affirmations are about, so a preview
+ * of one coverage is never executed against another. Both texts' hashes are
+ * bound as well; the coverage is spelled out so the binding does not depend
+ * on the proof being recomputed the same way by an older build.
  */
 export function buildMergeFingerprint(input: MergeFingerprintInput): string {
+  const { coverage } = input;
   const canonical = {
-    v: 2,
+    v: 3,
     latestMergeId: input.latestMergeId ?? 0,
     actorAdminId: input.actorAdminId,
     novelId: input.novelId,
@@ -550,6 +948,16 @@ export function buildMergeFingerprint(input: MergeFingerprintInput): string {
       overlap: Array.from(new Set(input.owners.overlap)).sort((a, b) => a - b),
     },
     commerce: input.commerce,
+    coverage: coverage === null
+      ? null
+      : {
+          mode: coverage.mode,
+          requiresExpansionConfirmation: coverage.requiresExpansionConfirmation,
+          requiresContentConfirmation: coverage.requiresContentConfirmation,
+          matches: coverage.matches.map((match) => [match.source, match.target, match.bodyEqual]),
+          missing: coverage.missing,
+          extra: coverage.extra,
+        },
   };
   return createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
 }
@@ -620,9 +1028,9 @@ export function decideMergeProtection(
   if (has(change.data, "content")) {
     const content = change.data.content;
     if (typeof content !== "string") return "blocked_target";
-    const headings = extractHeadings(content);
+    const { headings, chapters } = readChapters(content);
     if (!consecutive(headings) || !labelMatchesHeadings(labelBounds(current?.episodeNumber), headings) ||
-        firstEmptyChapter(content) !== null) return "blocked_target";
+        firstEmptyChapter(chapters) !== null) return "blocked_target";
   }
   if (has(change.data, "isPublished") && change.data.isPublished !== true) {
     return "blocked_target";
@@ -633,4 +1041,4 @@ export function decideMergeProtection(
 export const MERGED_SOURCE_MUTATION_MESSAGE =
   "แพ็กนี้ถูกรวมเข้ากับแพ็กอื่นแล้วและไม่ได้จำหน่ายอีก - แก้ไข เผยแพร่ หรือลบไม่ได้ หากต้องการใช้แพ็กนี้อีกให้ยกเลิกการรวมก่อน";
 export const MERGED_TARGET_MUTATION_MESSAGE =
-  "แพ็กนี้เป็นปลายทางของการรวมแพ็กที่ยังมีผลอยู่ - ห้ามลบ ซ่อน เปลี่ยนหัวแพ็ก หรือแก้เนื้อหาจนบทขาด ว่าง หรือผิดลำดับ หากต้องการดำเนินการให้ยกเลิกการรวมก่อน";
+  "แพ็กนี้เป็นปลายทางของการรวมแพ็กที่ยังมีผลอยู่ - ห้ามลบ ซ่อน เปลี่ยนหัวแพ็ก หรือแก้เนื้อหาจนบทขาด ว่าง หรือผิดลำดับ หากต้องดำเนินการให้ยกเลิกการรวมก่อน";

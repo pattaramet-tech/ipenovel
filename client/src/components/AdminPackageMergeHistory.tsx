@@ -11,6 +11,8 @@ import { formatContentTimestamp } from "@/lib/formatContentTimestamp";
 import {
   REASON_MAX_LENGTH,
   UNDO_CONFIRMATION,
+  mergeCoverageSummaryOf,
+  mergeCoverageSummaryText,
   mergeErrorMessage,
   reasonIsValid,
   type PackageMergeRecordView,
@@ -20,7 +22,8 @@ import {
  * Admin: what was merged, by whom and why, with undo. Undo republishes the
  * source package and ends the derived rights; it never touches a financial
  * row. The server re-checks under lock that the source is still exactly what
- * was merged and refuses (UNDO_UNSAFE) otherwise.
+ * was merged and refuses (UNDO_UNSAFE) otherwise. Since IPE-PACK-MERGE-02 a
+ * record also says how its chapters were proven and what was affirmed.
  */
 
 interface AdminPackageMergeHistoryProps {
@@ -91,6 +94,7 @@ export function AdminPackageMergeHistory({ records, isLoading, allNovels, onRedo
                   <td className="px-2 py-2 text-xs text-muted-foreground">
                     <div>รวมโดย แอดมิน #{record.mergedBy?.actorAdminId ?? "—"} เมื่อ {formatContentTimestamp(record.executedAt) ?? "—"}</div>
                     <div className="whitespace-pre-wrap break-words">เหตุผล: {record.mergedBy?.reason ?? "—"}</div>
+                    <CoverageLine record={record} />
                     {record.undoneBy && (
                       <>
                         <div>ยกเลิกโดย แอดมิน #{record.undoneBy.actorAdminId} เมื่อ {formatContentTimestamp(record.undoneBy.at) ?? "—"}</div>
@@ -137,4 +141,11 @@ export function AdminPackageMergeHistory({ records, isLoading, allNovels, onRedo
       )}
     </Card>
   );
+}
+
+/** How the chapters were proven and what was affirmed about them; nothing for records merged before IPE-PACK-MERGE-02. */
+function CoverageLine({ record }: { record: PackageMergeRecordView }) {
+  const summary = mergeCoverageSummaryOf(record);
+  if (!summary) return null;
+  return <div className="break-words">บทที่รวม: {mergeCoverageSummaryText(summary, record.executedSummary?.confirmations)}</div>;
 }

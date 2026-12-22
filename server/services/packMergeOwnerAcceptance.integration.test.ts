@@ -446,3 +446,112 @@ describe("Package merge, buyer and sales acceptance",()=>{
   });
 
 });
+
+describe("Legacy package coverage and purchase history", () => {
+  it.each(["expanded", "renumbered", "same", "shiftedExpansion"] as const)(
+    "checks %s coverage in the router, preserves sales and restores all original rights",
+    async mode => {
+      const {db, admin, buyer, wallet, gift, both, targetOnly, outsider, source, target, content, financialState} = await fixture();
+      const expands = mode === "expanded" || mode === "shiftedExpansion";
+      const oldBody = mode === "shiftedExpansion"
+        ? content.split("\n\n").slice(1, 36).join("\n\n").replace(/^บทที่ (\d+)/gm, (_, n) => "บทที่ " + (Number(n) - 1))
+        : expands ? content.split("\n\n").slice(0, 35).join("\n\n")
+        : mode === "renumbered" ? content.replace(/^บทที่ (\d+)/gm, (_, n) => "บทที่ " + (Number(n) + 9000))
+        : content.replace("เนื้อหาสำหรับการทดสอบ 451", "เนื้อหาฉบับก่อนเกลา 451");
+      const label = expands ? "451 - 485" : mode === "same" ? "x451 - x500" : "9451 - 9500";
+      await db.update(episodes).set({episodeNumber: label, title:"ฉบับเก่า", content:oldBody}).where(eq(episodes.id, source));
+      const api = admin.admin.packageMerge;
+      const pair = { sourceEpisodeId:source, targetEpisodeId:target };
+      const before = await financialState();
+      const plan = await api.preview(pair);
+      expect(plan.blockers).toEqual([]);
+      expect(plan.coverage).toMatchObject({
+        mode: mode === "shiftedExpansion" ? "renumbered" : mode, missing: [], requiresExpansionConfirmation: expands,
+        requiresContentConfirmation: mode === "same",
+      });
+      expect(plan.coverage?.matches).toHaveLength(expands ? 35 : 50);
+      expect(plan.coverage?.extra).toHaveLength(expands ? 15 : 0);
+      if (mode === "shiftedExpansion") {
+        expect(plan.coverage?.matches[0]).toEqual({source:"451",target:"452",bodyEqual:true});
+        expect(plan.coverage?.extra).toContain("451");
+      }
+      const request = { ...pair, confirmation: MERGE_CONFIRMATION as "MERGE_PACKAGE",
+        reason:"ตรวจสอบสิทธิ์ผู้ซื้อแพ็กเดิม", fingerprint:plan.fingerprint! };
+      if (mode !== "renumbered") {
+        await expect(api.execute(request)).rejects.toThrow();
+        await expect(api.execute({...request,confirmContentChange:expands,confirmExpansion:mode === "same"})).rejects.toThrow();
+        expect(await canReadEpisode(buyer,source)).toBe(true);
+        expect(await canReadEpisode(buyer,target)).toBe(false);
+      }
+      const {record} = await api.execute({...request,confirmExpansion:expands,confirmContentChange:mode === "same"});
+      for (const uid of [buyer,wallet,gift,both,targetOnly]) {
+        expect(await canReadEpisode(uid,target)).toBe(true);
+        expect(await canReadEpisode(uid,source)).toBe(false);
+      }
+      expect(await canReadEpisode(outsider,target)).toBe(false);
+      await expect(caller(buyer).cart.add({episodeId:target})).rejects.toThrow();
+      expect(await financialState()).toEqual(before);
+      await api.undo({mergeRecordId:record.id,confirmation:"UNDO_PACKAGE_MERGE",reason:"คืนสิทธิ์เดิมหลังตรวจสอบ"});
+      for (const uid of [buyer,wallet,gift,both,targetOnly,outsider]) {
+        expect(await canReadEpisode(uid,source)).toBe([buyer,wallet,gift,both].includes(uid));
+        expect(await canReadEpisode(uid,target)).toBe([both,targetOnly].includes(uid));
+      }
+      const [restored] = await db.select().from(episodes).where(eq(episodes.id,source));
+      expect(restored).toMatchObject({isPublished:true,episodeNumber:label,title:"ฉบับเก่า",content:oldBody});
+      expect(await financialState()).toEqual(before);
+    },
+  );
+
+  it("rejects a stale expansion even with every acknowledgement when a paid body disappears", async () => {
+    const {db,admin,buyer,source,target,content,financialState} = await fixture();
+    const api = admin.admin.packageMerge;
+    const pair = {sourceEpisodeId:source,targetEpisodeId:target};
+    const before = await financialState();
+    await db.update(episodes).set({content:content.split("\n\n").slice(0,35).join("\n\n")}).where(eq(episodes.id,source));
+    const plan = await api.preview(pair);
+    expect(plan.canMerge).toBe(true);
+    await db.update(episodes).set({content:content.replace("เนื้อหาสำหรับการทดสอบ 462","บทอื่นแทนที่")}).where(eq(episodes.id,target));
+    const changed = await api.preview(pair);
+    expect(changed.canMerge).toBe(false);
+    await expect(api.execute({...pair,confirmation:"MERGE_PACKAGE",fingerprint:plan.fingerprint!,
+      reason:"ใบยืนยันเดิมต้องใช้ไม่ได้",confirmExpansion:true,confirmContentChange:true})).rejects.toThrow();
+    expect(await canReadEpisode(buyer,source)).toBe(true);
+    expect(await canReadEpisode(buyer,target)).toBe(false);
+    expect(await financialState()).toEqual(before);
+  });
+
+  it("keeps an out-of-range hash marker inside identical prose without losing the original text", async () => {
+    const {db,admin,source,target,buyer,outsider,financialState,content} = await fixture();
+    const withMarker = content.replace("บทที่ 474", "#26\nข้อความต่อจากบทเดิม\n\nบทที่ 474");
+    const pair = {sourceEpisodeId:source,targetEpisodeId:target};
+    const api = admin.admin.packageMerge;
+    const before = await financialState();
+    await db.update(episodes).set({content:withMarker}).where(inArray(episodes.id,[source,target]));
+    const preview = await api.preview(pair);
+    expect(preview.blockers).toEqual([]);
+    expect(preview.comparison?.headingCount).toEqual({source:50,target:50});
+    expect(preview.coverage?.matches).toHaveLength(50);
+    expect(preview.warnings.map(w => w.code)).toContain("INLINE_HASH_MARKER");
+    const {record} = await api.execute({...pair, fingerprint:preview.fingerprint!, confirmation:"MERGE_PACKAGE",
+      reason:"Checked identical text and all 50 numbered chapters"});
+    expect(await canReadEpisode(buyer,target)).toBe(true);
+    expect(await canReadEpisode(outsider,target)).toBe(false);
+    const stored = await db.select({content:episodes.content}).from(episodes).where(inArray(episodes.id,[source,target]));
+    expect(stored.map(s => s.content)).toEqual([withMarker,withMarker]);
+    await api.undo({mergeRecordId:record.id,confirmation:"UNDO_PACKAGE_MERGE",reason:"Restore duplicate to test adjacent anomalies"});
+    expect(await canReadEpisode(buyer,source)).toBe(true);
+    expect(await canReadEpisode(buyer,target)).toBe(false);
+    await db.update(episodes).set({content:withMarker + "different"}).where(eq(episodes.id,target));
+    expect((await api.preview(pair)).canMerge).toBe(false);
+    for (const bad of [
+      withMarker.replace("#26", "#473"),
+      withMarker.replace("#26", "บทที่ 26"),
+      withMarker.replace("บทที่ 474", "บทที่ 475"),
+      withMarker.replace("บทที่ 474", "ไม่มีบทนี้"),
+    ]) {
+      await db.update(episodes).set({content:bad}).where(inArray(episodes.id,[source,target]));
+      expect((await api.preview(pair)).canMerge).toBe(false);
+    }
+    expect(await financialState()).toEqual(before);
+  });
+});
