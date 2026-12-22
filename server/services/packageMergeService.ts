@@ -19,15 +19,18 @@ import {
 } from "../../drizzle/schema";
 import {
   PackageMergeError,
+  assertCoverageConfirmations,
   assertMergeAllowed,
   buildMergeFingerprint,
   evaluatePackageMerge,
   sha256Text,
+  type CoverageConfirmations,
   type FingerprintRow,
   type MergeEvaluation,
   type MergeFingerprintInput,
   type MergeParticipation,
   type OwnershipChannel,
+  type PackageCoverage,
   type PackageMergeBlocker,
   type PackageMergeWarning,
   type PackageRowInput,
@@ -36,18 +39,21 @@ import { listActiveMergeParticipation } from "./packageMergeAccess";
 import { resolveSaleMode } from "./readerService";
 
 /**
- * IPE-PACK-MERGE-01 - admin-only merge of two duplicate published packages.
+ * IPE-PACK-MERGE-01/02 - admin-only merge of two duplicate published packages.
  *
  * preview  - read-only; loads every fact, evaluates the rules of
- *            packageMerge.domain.ts and returns the result with a
+ *            packageMerge.domain.ts and returns the result - including the
+ *            chapter `coverage` and the affirmations it calls for - with a
  *            fingerprint over exactly what was shown.
  * execute  - ONE transaction: lock actor -> novel -> episode rows -> merge
  *            records, reload the same facts with LOCKING reads, re-evaluate,
- *            refuse on any blocker or on a fingerprint that moved, then insert
- *            the record + audit row and retire the source by setting
- *            isPublished = false. Nothing else is written: no order, purchase,
- *            gift, wallet, sale, payout, progress or mapping row is touched and
- *            no notification producer runs.
+ *            refuse on any blocker, on a fingerprint that moved, or on an
+ *            affirmation the coverage calls for that was not given (the
+ *            coverage is recomputed here, never taken from the preview);
+ *            then insert the record + audit row and retire the source by
+ *            setting isPublished = false. Nothing else is written: no order,
+ *            purchase, gift, wallet, sale, payout, progress or mapping row is
+ *            touched and no notification producer runs.
  * undo     - ONE transaction under the same locks: prove the archived source is
  *            still exactly what was retired, republish it, mark the record
  *            'undone'. The derived rights end with the link; no financial row
@@ -69,6 +75,8 @@ export const MERGE_CONFIRMATION = "MERGE_PACKAGE";
 export const UNDO_CONFIRMATION = "UNDO_PACKAGE_MERGE";
 const MAX_HISTORY = 100;
 const MAX_OTHER_PACKS = 1000;
+/** Chapter numbers listed by name in the record's summary; the counts beside them are always complete. */
+const MAX_SUMMARY_CHAPTERS = 200;
 
 function maybeLock<T>(query: T, lock: boolean): T {
   return lock ? ((query as any).for("update") as T) : query;
@@ -334,6 +342,7 @@ function fingerprintOf(actorAdminId: number, facts: MergeFacts, evaluation: Merg
     mappings: facts.mappings,
     owners: { source: facts.owners.source, target: facts.owners.target, overlap: evaluation.effect?.overlapIds ?? [] },
     commerce: facts.commerce,
+    coverage: evaluation.coverage,
   };
   return buildMergeFingerprint(input);
 }
@@ -346,6 +355,8 @@ export interface PackageMergePreview {
   warnings: PackageMergeWarning[];
   source: PackageFactsView | null;
   target: PackageFactsView | null;
+  /** How the source's chapters are proven present in the target, and the affirmations that calls for. Complete number lists, never text. */
+  coverage: PackageCoverage | null;
   comparison: MergeEvaluation["comparison"];
   ownership: MergeEvaluation["effect"];
   mappings: MergeFacts["mappings"];
@@ -371,6 +382,7 @@ export async function previewPackageMerge(
     warnings: evaluation.warnings,
     source: factsView(facts.source),
     target: factsView(facts.target),
+    coverage: evaluation.coverage,
     comparison: evaluation.comparison,
     ownership: evaluation.effect,
     mappings: facts.mappings,
@@ -414,10 +426,35 @@ async function lockMergeScope(tx: Handle, actorAdminId: number, episodeIds: numb
   }
 }
 
+/**
+ * What the record keeps of the chapters: how they were proven, how many were
+ * paired and how many came extra, and the chapters whose prose differed when
+ * the administrator affirmed that - numbers only, bounded. Records merged
+ * before IPE-PACK-MERGE-02 carry no `coverage`; the history reads them as before.
+ */
+function coverageSummaryOf(coverage: PackageCoverage | null) {
+  if (!coverage) return null;
+  const changed = coverage.matches.filter((match) => !match.bodyEqual).map((match) => match.source);
+  return {
+    mode: coverage.mode,
+    pairedChapters: coverage.matches.length,
+    extraChapters: coverage.extra.length,
+    changedChapters: changed.slice(0, MAX_SUMMARY_CHAPTERS),
+    changedCount: changed.length,
+  };
+}
+
 function executedSummaryOf(facts: MergeFacts, evaluation: MergeEvaluation): string {
+  const coverage = evaluation.coverage;
   return JSON.stringify({
     sourceEpisodeId: facts.source?.id ?? null,
     targetEpisodeId: facts.target?.id ?? null,
+    coverage: coverageSummaryOf(coverage),
+    // What the administrator affirmed beyond the acknowledgement. Execute
+    // refuses unless each of these the coverage called for was given.
+    confirmations: coverage
+      ? { expansion: coverage.requiresExpansionConfirmation, contentChange: coverage.requiresContentConfirmation }
+      : null,
     ownership: evaluation.effect
       ? {
           source: evaluation.effect.source,
@@ -518,6 +555,10 @@ export interface ExecutePackageMergeInput {
   fingerprint: string;
   reason: string;
   confirmation: string;
+  /** "Source owners will also read the target's extra chapters" - required when the coverage says so. */
+  confirmExpansion?: boolean;
+  /** "Source owners will read the target's prose for the chapters that differ" - required when the coverage says so. */
+  confirmContentChange?: boolean;
 }
 
 /**
@@ -526,6 +567,12 @@ export interface ExecutePackageMergeInput {
  * call - finds the active record for this exact pair under the locks and
  * returns it with alreadyMerged = true instead of writing anything. The UNIQUE
  * generated markers of packageMergeRecords are the database-level backstop.
+ *
+ * The two affirmations are decided here under lock, from the coverage
+ * recomputed on the locked rows - never trusted from the preview or the
+ * request. They are asked for only once the fingerprint matched: a preview
+ * that moved is reported as moved, not as a box left unticked on a preview
+ * that never showed what the box is about.
  */
 export async function executePackageMerge(
   input: ExecutePackageMergeInput,
@@ -566,6 +613,10 @@ export async function executePackageMerge(
 
     const fingerprint = fingerprintOf(actorAdminId, facts, evaluation);
     if (!fingerprint || fingerprint !== input.fingerprint) throw new PackageMergeError("PREVIEW_STALE");
+    assertCoverageConfirmations(evaluation.coverage, {
+      expansion: input.confirmExpansion === true,
+      contentChange: input.confirmContentChange === true,
+    });
 
     let recordId: number;
     try {
@@ -607,6 +658,19 @@ export async function executePackageMerge(
         sourceEpisodeId: sourceId,
         targetEpisodeId: targetId,
         previewFingerprint: fingerprint,
+        // How the chapters were proven and what was affirmed about them - ids and counts only.
+        coverage: {
+          mode: evaluation.coverage?.mode ?? null,
+          pairedChapters: evaluation.coverage?.matches.length ?? 0,
+          extraChapters: evaluation.coverage?.extra.length ?? 0,
+          changedChapters: evaluation.coverage?.matches.filter((match) => !match.bodyEqual).length ?? 0,
+        },
+        confirmations: evaluation.coverage
+          ? {
+              expansion: evaluation.coverage.requiresExpansionConfirmation,
+              contentChange: evaluation.coverage.requiresContentConfirmation,
+            }
+          : null,
       }),
     });
 

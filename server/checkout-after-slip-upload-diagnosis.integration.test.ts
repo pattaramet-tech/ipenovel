@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeAll } from "vitest";
+import { S3Client } from "@aws-sdk/client-s3";
+import { describe, it, expect, vi, beforeAll, onTestFinished } from "vitest";
 import { eq } from "drizzle-orm";
 import { appRouter } from "./routers";
 import type { TrpcContext } from "./_core/context";
@@ -54,22 +55,7 @@ import { carts, cartItems, dailyCheckins, orders, orderItems, payments, couponUs
 // putPrivateObject itself) means Case D exercises the real
 // slipFileUploadService validation/key-building logic - only the actual
 // network call is faked, so no real R2 call is ever made.
-const { sendMock, getSignedUrlMock } = vi.hoisted(() => ({
-  sendMock: vi.fn(),
-  getSignedUrlMock: vi.fn(),
-}));
-
-vi.mock("@aws-sdk/client-s3", async () => {
-  const actual = await vi.importActual<typeof import("@aws-sdk/client-s3")>("@aws-sdk/client-s3");
-  return {
-    ...actual,
-    S3Client: vi.fn().mockImplementation(() => ({ send: sendMock })),
-  };
-});
-
-vi.mock("@aws-sdk/s3-request-presigner", () => ({
-  getSignedUrl: getSignedUrlMock,
-}));
+vi.mock("@aws-sdk/s3-request-presigner", () => ({ getSignedUrl: vi.fn() }));
 
 const SYNTHETIC_SLIP_URL = "https://local.invalid/test-payment-slip.png";
 
@@ -240,9 +226,10 @@ describe.sequential("Checkout-after-slip-upload diagnosis (real disposable test 
     const caller = appRouter.createCaller(makeUserContext(seeded.userId));
 
     // Step 1: exactly what the client does - call payment.uploadSlipFile
-    // (the private-R2 S3 client is mocked at the top of this file, so no
-    // real S3/R2 call happens).
-    sendMock.mockReset().mockResolvedValue({});
+    // The DB setup may have loaded the storage module before file-level mocks.
+    // Intercept the actual client prototype, including any cached client.
+    const sendMock = vi.spyOn(S3Client.prototype, "send").mockImplementation(async () => ({}));
+    onTestFinished(() => { sendMock.mockRestore(); });
     const uploadResult = await caller.payment.uploadSlipFile({
       fileName: "slip.png",
       mimeType: "image/png",

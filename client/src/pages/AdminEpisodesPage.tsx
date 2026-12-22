@@ -472,7 +472,7 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
                 </select>
                 {bulkKind === "price" && <Input className="h-8 w-28" aria-label="ราคาใหม่" placeholder="ราคา (฿)" inputMode="decimal" value={bulkPrice} onChange={e => setBulkPrice(e.target.value)} />}
                 <Button size="sm" disabled={selection.selected.size > 100 || publishPreview.isPending || selectingFiltered || isFetching || (bulkKind === "price" && !priceValid)} onClick={() => void previewPublish()}>ตรวจตัวอย่าง</Button>
-                {/* The first ticked row is offered as the source, the second as the target; the dialog states both roles and can swap them. */}
+                {/* The two ticked rows only pre-fill the dialog; which one is kept is chosen there, explicitly, on its card. */}
                 {selection.selected.size === 2 && <Button size="sm" variant="outline" disabled={isFetching || selectingFiltered} onClick={() => { const [first, second] = Array.from(selection.selected); openMergeDialog(first ?? null, second ?? null); }}>รวมแพ็กที่เลือก</Button>}
               </>}
               {selection.selected.size > 0 && <Button size="sm" variant="ghost" onClick={selection.clear}>ล้างที่เลือก</Button>}

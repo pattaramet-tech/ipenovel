@@ -1,12 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * IPE-PACK-MERGE-01 - execute, undo and history of the package merge over a
+ * IPE-PACK-MERGE-01/02 - execute, undo and history of the package merge over a
  * scripted Drizzle handle (test-helpers/scriptedDb.ts): every read is the real
  * query with its real parameters, every write is recorded. What these tests
  * prove is the orchestration - lock order, the fingerprint binding, the
  * idempotent replay, exactly which rows a merge writes, exactly what undo
  * restores - and that nothing outside the merge's own tables is ever written.
+ *
+ * IPE-PACK-MERGE-02 adds: the preview's chapter coverage, and that execute
+ * insists on the affirmations that coverage calls for - decided under the
+ * locks from the rows as they are, never from the request.
  */
 
 const state = vi.hoisted(() => ({ db: null as any }));
@@ -71,7 +75,12 @@ interface WorldOptions {
   sourcePublished?: boolean;
   /** the label the source ROW carries now (it was retired as "9451 - 9500") */
   sourceEpisodeNumber?: string;
+  /** the label the source was retired under, when it was not "9451 - 9500" */
+  recordedSourceEpisodeNumber?: string;
   sourceContent?: string;
+  /** the target's text and label (default: the fifty chapters both packages hold, "451 - 500") */
+  targetContent?: string;
+  targetEpisodeNumber?: string;
   /** sha256 stored on the record - differs from the row to simulate drift */
   recordedSourceSha?: string;
   recordStatus?: "active" | "undone";
@@ -114,7 +123,7 @@ function world(options: WorldOptions = {}) {
       targetEpisodeId: TARGET,
       // What the merge wrote when it retired the source.
       status: recordStatus,
-      sourceEpisodeNumber: "9451 - 9500",
+      sourceEpisodeNumber: options.recordedSourceEpisodeNumber ?? "9451 - 9500",
       sourceContentSha256: options.recordedSourceSha ?? CONTENT_SHA,
       executedSummary: JSON.stringify({ ownership: { newRights: 3 } }),
       executedAt: NOW,
@@ -143,7 +152,7 @@ function world(options: WorldOptions = {}) {
   });
   const catalog = [
     packageRow(SOURCE, sourceEpisodeNumber, "แพ็กเก่า", "9999.00", sourcePublished, options.sourceContent ?? packContent()),
-    packageRow(TARGET, "451 - 500", "แพ็กใหม่", "30.00", true),
+    packageRow(TARGET, options.targetEpisodeNumber ?? "451 - 500", "แพ็กใหม่", "30.00", true, options.targetContent ?? packContent()),
     packageRow(THIRD, "501 - 550", "แพ็กถัดไป", "30.00", true, packContent().replace(/45\d|500/g, (n) => String(Number(n) + 50))),
   ];
 
@@ -206,7 +215,17 @@ function world(options: WorldOptions = {}) {
 
 const previewWith = (actorAdminId = ADMIN) => previewPackageMerge({ sourceEpisodeId: SOURCE, targetEpisodeId: TARGET }, actorAdminId);
 
-const mergeInput = (fingerprint: string, overrides: Partial<{ sourceEpisodeId: number; targetEpisodeId: number; reason: string; confirmation: string }> = {}) => ({
+const mergeInput = (
+  fingerprint: string,
+  overrides: Partial<{
+    sourceEpisodeId: number;
+    targetEpisodeId: number;
+    reason: string;
+    confirmation: string;
+    confirmExpansion: boolean;
+    confirmContentChange: boolean;
+  }> = {}
+) => ({
   sourceEpisodeId: SOURCE,
   targetEpisodeId: TARGET,
   fingerprint,
@@ -222,13 +241,15 @@ const undoInput = (overrides: Partial<{ mergeRecordId: number; reason: string; c
   ...overrides,
 });
 
-/** Previews, then clears the journal so the next operation's queries stand alone. */
-async function previewedFresh(actorAdminId = ADMIN) {
-  const db = world();
-  const { fingerprint } = await previewWith(actorAdminId);
+/** Previews the given world, then clears the journal so the next operation's queries stand alone. */
+async function previewedWith(options: WorldOptions = {}, actorAdminId = ADMIN) {
+  const db = world(options);
+  const { fingerprint, coverage } = await previewWith(actorAdminId);
   db.reset();
-  return { db, fingerprint };
+  return { db, fingerprint, coverage };
 }
+
+const previewedFresh = (actorAdminId = ADMIN) => previewedWith({}, actorAdminId);
 
 /** What mysql2 reports when InnoDB rolled this transaction back as a deadlock victim. */
 function deadlockVictim() {
@@ -258,6 +279,16 @@ describe("preview", () => {
     expect(preview.source).toMatchObject({ id: SOURCE, episodeNumber: "9451 - 9500", price: "9999.00", isPublished: true });
     expect(preview.target).toMatchObject({ id: TARGET, episodeNumber: "451 - 500", price: "30.00", isPublished: true });
     expect(preview.comparison).toMatchObject({ headingSetsIdentical: true, headingCount: { source: 50, target: 50 } });
+    // IPE-PACK-MERGE-02: the same fifty chapters under the same numbers - nothing to affirm.
+    expect(preview.coverage).toMatchObject({
+      mode: "same",
+      requiresExpansionConfirmation: false,
+      requiresContentConfirmation: false,
+      missing: [],
+      extra: [],
+    });
+    expect(preview.coverage?.matches).toHaveLength(50);
+    expect(preview.coverage?.matches.every((match) => match.source === match.target && match.bodyEqual)).toBe(true);
     // Source owners: buyer, wallet, gift, both (4). Overlap: both. New rights: 3.
     expect(preview.ownership).toMatchObject({
       source: { orders: 2, wallet: 1, gifts: 1, totalOwners: 4 },
@@ -458,10 +489,135 @@ describe("execute", () => {
   });
 });
 
+// IPE-PACK-MERGE-02: what the coverage calls for is decided here, under the
+// locks, from the rows as they are now - never from the preview or the request.
+describe("execute - the affirmations the coverage calls for", () => {
+  const FIRST_35 = packContent().split("\n\n").slice(0, 35).join("\n\n");
+  const RENUMBERED = packContent().replace(/^บทที่ (\d+)/gm, (_, number) => `บทที่ ${Number(number) + 9000}`);
+  const EDITED = packContent().replace("เนื้อหาสำหรับการทดสอบ 455", "เนื้อหาที่แก้แล้ว 455");
+  const EXPANDED = { sourceContent: FIRST_35, sourceEpisodeNumber: "451 - 485" };
+
+  it("an expansion runs only with the expansion affirmed; the other affirmation does not stand in for it", async () => {
+    const { db, fingerprint, coverage } = await previewedWith(EXPANDED);
+    expect(coverage).toMatchObject({ mode: "expanded", requiresExpansionConfirmation: true, requiresContentConfirmation: false });
+
+    await expect(executePackageMerge(mergeInput(fingerprint), ADMIN)).rejects.toMatchObject({ code: "EXPANSION_CONFIRMATION_REQUIRED" });
+    await expect(executePackageMerge(mergeInput(fingerprint, { confirmContentChange: true }), ADMIN)).rejects.toMatchObject({
+      code: "EXPANSION_CONFIRMATION_REQUIRED",
+    });
+    // Only the boolean true is an affirmation.
+    await expect(executePackageMerge(mergeInput(fingerprint, { confirmExpansion: "true" as unknown as boolean }), ADMIN)).rejects.toMatchObject({
+      code: "EXPANSION_CONFIRMATION_REQUIRED",
+    });
+    await expect(executePackageMerge(mergeInput(fingerprint, { confirmExpansion: 1 as unknown as boolean }), ADMIN)).rejects.toMatchObject({
+      code: "EXPANSION_CONFIRMATION_REQUIRED",
+    });
+    expect(db.writes).toHaveLength(0);
+
+    const result = await executePackageMerge(mergeInput(fingerprint, { confirmExpansion: true }), ADMIN);
+    expect(result.alreadyMerged).toBe(false);
+    // What was proven and what was affirmed travel with the record - numbers and counts only.
+    expect(result.record.executedSummary).toMatchObject({
+      coverage: { mode: "expanded", pairedChapters: 35, extraChapters: 15, changedChapters: [], changedCount: 0 },
+      confirmations: { expansion: true, contentChange: false },
+    });
+    expect(writesOf(db, "insert", "packageMergeRecords")[0].values).toMatchObject({
+      sourceContentSha256: sha256Text(FIRST_35),
+      sourceEpisodeNumber: "451 - 485",
+      previewFingerprint: fingerprint,
+    });
+    const [audit] = writesOf(db, "insert", "packageMergeAuditLogs");
+    expect(JSON.parse(audit.values.safeMetadata)).toMatchObject({
+      previewFingerprint: fingerprint,
+      coverage: { mode: "expanded", pairedChapters: 35, extraChapters: 15, changedChapters: 0 },
+      confirmations: { expansion: true, contentChange: false },
+    });
+    expect(JSON.stringify(audit.values)).not.toContain("เนื้อหาสำหรับการทดสอบ");
+    expectNothingWrittenOutsideTheMerge(db);
+  });
+
+  it("edited prose under the same numbers runs only with the content change affirmed", async () => {
+    const { db, fingerprint, coverage } = await previewedWith({ targetContent: EDITED });
+    expect(coverage).toMatchObject({ mode: "same", requiresContentConfirmation: true, requiresExpansionConfirmation: false });
+
+    await expect(executePackageMerge(mergeInput(fingerprint), ADMIN)).rejects.toMatchObject({ code: "CONTENT_CONFIRMATION_REQUIRED" });
+    await expect(executePackageMerge(mergeInput(fingerprint, { confirmExpansion: true }), ADMIN)).rejects.toMatchObject({
+      code: "CONTENT_CONFIRMATION_REQUIRED",
+    });
+    expect(db.writes).toHaveLength(0);
+
+    const result = await executePackageMerge(mergeInput(fingerprint, { confirmContentChange: true }), ADMIN);
+    // The record names the chapters whose prose differed when that was affirmed.
+    expect(result.record.executedSummary).toMatchObject({
+      coverage: { mode: "same", pairedChapters: 50, extraChapters: 0, changedChapters: ["455"], changedCount: 1 },
+      confirmations: { expansion: false, contentChange: true },
+    });
+    expectNothingWrittenOutsideTheMerge(db);
+  });
+
+  it("a renumbered duplicate calls for nothing beyond the acknowledgement", async () => {
+    const { db, fingerprint, coverage } = await previewedWith({ sourceContent: RENUMBERED, sourceEpisodeNumber: "9451 - 9500" });
+    expect(coverage).toMatchObject({ mode: "renumbered", requiresExpansionConfirmation: false, requiresContentConfirmation: false });
+    expect(coverage?.matches[0]).toEqual({ source: "9451", target: "451", bodyEqual: true });
+
+    const result = await executePackageMerge(mergeInput(fingerprint), ADMIN);
+    expect(result.alreadyMerged).toBe(false);
+    expect(result.record.executedSummary).toMatchObject({
+      coverage: { mode: "renumbered", pairedChapters: 50, extraChapters: 0 },
+      confirmations: { expansion: false, contentChange: false },
+    });
+    expectNothingWrittenOutsideTheMerge(db);
+  });
+
+  it("what cannot be proven is refused with every affirmation given, and writes nothing", async () => {
+    // Previewed as a sound expansion; by the execute an original chapter's text is gone from the target.
+    const { fingerprint } = await previewedWith(EXPANDED);
+    const db = world({ ...EXPANDED, targetContent: packContent().replace("เนื้อหาสำหรับการทดสอบ 462", "บทอื่นแทนที่") });
+    const preview = await previewWith();
+    expect(preview.canMerge).toBe(false);
+    expect(preview.blockers.map((b) => b.code)).toEqual(["HEADING_MISMATCH"]);
+    expect(preview.coverage).toMatchObject({ mode: "unverified", requiresExpansionConfirmation: false, requiresContentConfirmation: false });
+    expect(preview.coverage?.matches.find((match) => match.source === "462")).toEqual({ source: "462", target: "462", bodyEqual: false });
+    db.reset();
+
+    // The old fingerprint and every affirmation: the blocker refuses before either counts.
+    await expect(
+      executePackageMerge(mergeInput(fingerprint, { confirmExpansion: true, confirmContentChange: true }), ADMIN)
+    ).rejects.toMatchObject({ code: "HEADING_MISMATCH" });
+    expect(db.writes).toHaveLength(0);
+  });
+
+  it("a preview that moved is reported as moved, whatever is or is not affirmed", async () => {
+    // Seen as the same fifty chapters; by the execute the source holds thirty-five.
+    const { fingerprint } = await previewedWith();
+    for (const affirmed of [{}, { confirmExpansion: true }, { confirmExpansion: true, confirmContentChange: true }]) {
+      const db = world(EXPANDED);
+      await expect(executePackageMerge(mergeInput(fingerprint, affirmed), ADMIN)).rejects.toMatchObject({ code: "PREVIEW_STALE" });
+      expect(db.writes).toHaveLength(0);
+    }
+    // A sound preview of the expansion is not accepted on the strength of an older fingerprint either.
+    const { fingerprint: expandedFingerprint } = await previewedWith(EXPANDED);
+    const db = world();
+    await expect(executePackageMerge(mergeInput(expandedFingerprint, { confirmExpansion: true }), ADMIN)).rejects.toMatchObject({ code: "PREVIEW_STALE" });
+    expect(db.writes).toHaveLength(0);
+  });
+
+  it("a replay of a request that already ran asks for no affirmation", async () => {
+    // The retry of an expansion whose affirmation was, or was not, repeated: nothing is written either way.
+    const db = world({ merged: true, ...EXPANDED, recordedSourceSha: sha256Text(FIRST_35), recordedSourceEpisodeNumber: "451 - 485" });
+    const result = await executePackageMerge(mergeInput("0".repeat(64), { reason: "replay" }), ADMIN);
+    expect(result.alreadyMerged).toBe(true);
+    expect(result.record.status).toBe("active");
+    expect(db.writes).toHaveLength(0);
+  });
+});
+
 describe("undo", () => {
   const merged = () => world({ merged: true });
 
   it("restores the source exactly as it was and closes the record; nothing else is written", async () => {
+    // The record this world holds was merged before IPE-PACK-MERGE-02: its
+    // summary says nothing about chapters, and it is undone all the same.
     const db = merged();
     const result = await undoPackageMerge(undoInput(), ADMIN);
 
@@ -470,6 +626,8 @@ describe("undo", () => {
       status: "undone",
       mergedBy: { actorAdminId: ADMIN },
       undoneBy: { actorAdminId: ADMIN, reason: "ยกเลิกเพราะรวมผิดแพ็ก" },
+      // Passed through as it was written, with nothing added to it.
+      executedSummary: { ownership: { newRights: 3 } },
     });
 
     const [restore] = writesOf(db, "update", "episodes");
@@ -539,6 +697,30 @@ describe("undo", () => {
     expect(db.writes).toHaveLength(0);
   });
 
+  // IPE-PACK-MERGE-02: an expansion gives source owners chapters they never
+  // bought; undo takes the link away and gives them back exactly their own
+  // package. The proof is the same as for any merge - the archived source is
+  // still what was retired - and nothing about the coverage is re-decided.
+  it("undoes an expansion the same way, on the same proof", async () => {
+    const first35 = packContent().split("\n\n").slice(0, 35).join("\n\n");
+    const db = world({
+      merged: true,
+      sourceEpisodeNumber: "451 - 485",
+      recordedSourceEpisodeNumber: "451 - 485",
+      sourceContent: first35,
+      recordedSourceSha: sha256Text(first35),
+    });
+    const result = await undoPackageMerge(undoInput(), ADMIN);
+    expect(result.record.status).toBe("undone");
+    expect(db.writes.map((write) => `${write.kind} ${write.table}`)).toEqual([
+      "update episodes",
+      "update packageMergeRecords",
+      "insert packageMergeAuditLogs",
+    ]);
+    expect(writesOf(db, "update", "episodes")[0].params).toEqual([SOURCE, false]);
+    expectNothingWrittenOutsideTheMerge(db);
+  });
+
   it("comes back on a fresh transaction when the database makes it a deadlock victim, and still writes once", async () => {
     let lockAttempts = 0;
     const db = world({ merged: true, fail: ({ table }) => (table === "users" && lockAttempts++ === 0 ? deadlockVictim() : undefined) });
@@ -563,7 +745,13 @@ describe("history", () => {
     db.reset();
     const history = await listPackageMergeHistory({ novelId: NOVEL });
     expect(history).toHaveLength(1);
-    expect(history[0]).toMatchObject({ id: RECORD_ID, status: "active", mergedBy: { actorAdminId: ADMIN, reason: "รวมแพ็กซ้ำอย่างเดียวกัน" } });
+    expect(history[0]).toMatchObject({
+      id: RECORD_ID,
+      status: "active",
+      mergedBy: { actorAdminId: ADMIN, reason: "รวมแพ็กซ้ำอย่างเดียวกัน" },
+      // How the chapters were proven when it ran, with what was affirmed about them.
+      executedSummary: { coverage: { mode: "same", pairedChapters: 50, extraChapters: 0, changedChapters: [] }, confirmations: { expansion: false, contentChange: false } },
+    });
     expect(readsOf(db, "packageMergeRecords")[0].params).toEqual([NOVEL]);
 
     db.reset();

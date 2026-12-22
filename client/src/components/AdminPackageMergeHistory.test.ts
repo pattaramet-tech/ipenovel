@@ -181,4 +181,24 @@ describe("AdminPackageMergeHistory", () => {
     expect(screen.getByText("กำลังโหลด…")).toBeTruthy();
     expect(screen.getByRole("heading", { name: /ทุกนิยาย ล่าสุด 50 รายการ/ })).toBeTruthy();
   });
+
+  it("records since IPE-PACK-MERGE-02 say how their chapters were proven and what was affirmed; older ones say nothing", () => {
+    const expanded: PackageMergeRecordView = {
+      ...ACTIVE,
+      id: 3,
+      executedSummary: {
+        coverage: { mode: "expanded", pairedChapters: 50, extraChapters: 20, changedChapters: [], changedCount: 0 },
+        confirmations: { expansion: true, contentChange: false },
+      },
+    };
+    const legacy: PackageMergeRecordView = { ...ACTIVE, id: 4, executedSummary: { coverage: null, confirmations: null } };
+    mount([ACTIVE, expanded, legacy]);
+    // A record from before the coverage existed: no line at all.
+    expect(rowOf(1).textContent).not.toContain("บทที่รวม");
+    expect(rowOf(4).textContent).not.toContain("บทที่รวม");
+    expect(rowOf(3).textContent).toContain("บทที่รวม: มีบทครบทุกบทของต้นทาง และแพ็กหลักมีบทเพิ่ม · จับคู่ 50 บท · บทเพิ่ม 20 บท · เนื้อหาแก้ไข 0 บท · ยืนยันเพิ่ม: สิทธิ์อ่านบทเพิ่ม");
+    // The audit of who and why is as it was.
+    expect(rowOf(3).textContent).toContain("รวมโดย แอดมิน #3");
+    expect(rowOf(3).textContent).toContain("เหตุผล: แพ็กซ้ำ ชื่อเปลี่ยนแล้ว");
+  });
 });
