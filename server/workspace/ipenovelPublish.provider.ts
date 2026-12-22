@@ -13,6 +13,10 @@ import {
 } from "../../drizzle/schema";
 import { getDb } from "../db";
 import {
+  assertEpisodeChangeAllowed,
+  PackageMergeProtectionError,
+} from "../services/packageMergeAccess";
+import {
   assertStageCreatorAuthorityLocked,
   lockNovelThenEpisode,
   publishLockBarrier,
@@ -562,6 +566,20 @@ export function createIpeNovelWorkspacePublishProvider(): WorkspacePublishProvid
               publishedAt: episode.publishedAt ?? publishedNow,
               firstPublishedAt,
             };
+
+        // IPE-PACK-MERGE-01: an archived package-merge source is never
+        // republished, and a merge target keeps the package it is. Guarded
+        // here because this writer updates episodes directly, bypassing
+        // db.updateEpisode. The locked row is passed so an unchanged identity
+        // column of a replacement is not mistaken for a change.
+        try {
+          await assertEpisodeChangeAllowed(tx, episode.id, { kind: "update", data: episodeUpdate }, episode);
+        } catch (error) {
+          if (error instanceof PackageMergeProtectionError) {
+            throw new IpeNovelWorkspacePublishProviderError("TARGET_CHANGED", error.message);
+          }
+          throw error;
+        }
 
         await tx
           .update(episodes)

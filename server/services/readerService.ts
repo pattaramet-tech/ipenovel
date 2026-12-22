@@ -2,6 +2,10 @@ import { eq, and, asc } from "drizzle-orm";
 import { getDb } from "../db";
 import { adminGiftEntitlements, episodes, episodePurchases, purchases, walletAccounts, novels } from "../../drizzle/schema";
 import { resolveStoredFileValue, R2PrivateStorageError } from "./r2PrivateStorage";
+// IPE-PACK-MERGE-01: derived rights of a merged package. Static import is
+// safe - the module reads only the merge records and the entitlement tables,
+// never this one - and it answers "no merge" in one indexed read when none exists.
+import { hasDerivedPackageAccess } from "./packageMergeAccess";
 
 export interface ReaderEpisodeData {
   episode: any;
@@ -210,7 +214,12 @@ export async function hasPurchasedEpisode(userId: number | undefined, episodeId:
     .where(and(eq(adminGiftEntitlements.userId, userId), eq(adminGiftEntitlements.episodeId, episodeId)))
     .limit(1);
 
-  return gift.length > 0;
+  if (gift.length > 0) return true;
+
+  // IPE-PACK-MERGE-01: the reader owns a package that was merged into this
+  // one. Derived from the active link plus the reader's own real entitlement
+  // to the source - nothing was ever written for it (see packageMergeAccess).
+  return hasDerivedPackageAccess(userId, episodeId);
 }
 
 /**

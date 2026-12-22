@@ -171,7 +171,7 @@ export default function OrderDetailPage() {
                           {hasAccess && item.episode?.id ? (
                             <Button
                               size="sm"
-                              onClick={() => navigate(`/read/${item.episode.id}`)}
+                              onClick={() => navigate(`/read/${item.readEpisodeId ?? item.episode.id}`)}
                               className="bg-blue-600 hover:bg-blue-700 text-white"
                             >
                               <BookOpen className="w-4 h-4 mr-1" />

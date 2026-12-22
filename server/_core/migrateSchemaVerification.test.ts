@@ -91,6 +91,8 @@ describe("findMissingSchemaObjects - required object lists", () => {
       "workspaceNovelStoryEntries",
       "workspaceEditorialReviewIssues",
       "workspaceEditorialReviewCheckpoints",
+      "packageMergeRecords",
+      "packageMergeAuditLogs",
     ]);
   });
 
@@ -187,6 +189,8 @@ describe("findMissingSchemaObjects - required object lists", () => {
       "wnse_novel_kind_key_unique",
       "weri_novel_idempotency_unique",
       "werc_novel_key_unique",
+      "packageMergeRecords_one_active_per_source_unique",
+      "packageMergeRecords_one_active_per_target_unique",
     ]);
   });
 

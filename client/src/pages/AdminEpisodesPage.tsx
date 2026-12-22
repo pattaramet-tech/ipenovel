@@ -21,6 +21,15 @@ import {
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { formatContentTimestamp } from "@/lib/formatContentTimestamp";
+import { AdminPackageMergeDialog } from "@/components/AdminPackageMergeDialog";
+import { AdminPackageMergeHistory } from "@/components/AdminPackageMergeHistory";
+import {
+  ARCHIVED_SOURCE_EDIT_HINT,
+  MERGE_TARGET_DELETE_HINT,
+  buildMergeIndex,
+  mergeBadgeText,
+  mergeParticipationOf,
+} from "@/components/adminPackageMergePresentation";
 
 interface AdminEpisodesPageProps {
   params?: {
@@ -104,6 +113,19 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
     items: { id: number; number: string; title: string; reason: string | null; currentPrice: string | null }[];
   } | null>(null);
   const editor = useEpisodeEditor(user?.id, scopedNovelId);
+
+  // IPE-PACK-MERGE-01: duplicate packages are merged by an explicit pair of
+  // ids. `key` remounts the dialog with fresh state each time it is opened.
+  // Only administrators reach these procedures; the list below stays shared
+  // with authors, so every merge control is gated on the role.
+  const isAdmin = user?.role === "admin";
+  const [mergeDialog, setMergeDialog] = useState<{ key: number; source: number | null; target: number | null } | null>(null);
+  const mergeScopeNovelId = scopedNovelId ?? novelFilter;
+  const mergeHistoryQuery = trpc.admin.packageMerge.history.useQuery({ novelId: mergeScopeNovelId }, { enabled: isAdmin });
+  const mergeRecords = mergeHistoryQuery.data;
+  const mergeIndex = useMemo(() => buildMergeIndex(mergeRecords), [mergeRecords]);
+  const openMergeDialog = (source: number | null, target: number | null) =>
+    setMergeDialog({ key: Date.now(), source, target });
 
   // Debounce search ~400ms and reset to page 1 whenever search/filter/sort change.
   useEffect(() => {
@@ -313,6 +335,7 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
             <Button onClick={() => editor.startNew()}>
               <Plus className="w-4 h-4 mr-2" />สร้างตอน
             </Button>
+            {isAdmin && <Button variant="outline" onClick={() => openMergeDialog(null, null)}>รวมแพ็กซ้ำ</Button>}
             <Dialog open={editor.active && editor.mode === "quick"} onOpenChange={open => { if (!open) editor.close(); }}>
               <DialogContent className="max-w-2xl max-h-[90dvh] overflow-y-auto" aria-describedby={undefined}>
                 <DialogHeader><DialogTitle>เพิ่มตอนด่วน</DialogTitle></DialogHeader>
@@ -449,6 +472,8 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
                 </select>
                 {bulkKind === "price" && <Input className="h-8 w-28" aria-label="ราคาใหม่" placeholder="ราคา (฿)" inputMode="decimal" value={bulkPrice} onChange={e => setBulkPrice(e.target.value)} />}
                 <Button size="sm" disabled={selection.selected.size > 100 || publishPreview.isPending || selectingFiltered || isFetching || (bulkKind === "price" && !priceValid)} onClick={() => void previewPublish()}>ตรวจตัวอย่าง</Button>
+                {/* The first ticked row is offered as the source, the second as the target; the dialog states both roles and can swap them. */}
+                {selection.selected.size === 2 && <Button size="sm" variant="outline" disabled={isFetching || selectingFiltered} onClick={() => { const [first, second] = Array.from(selection.selected); openMergeDialog(first ?? null, second ?? null); }}>รวมแพ็กที่เลือก</Button>}
               </>}
               {selection.selected.size > 0 && <Button size="sm" variant="ghost" onClick={selection.clear}>ล้างที่เลือก</Button>}
             </div>
@@ -463,7 +488,10 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
                   </tr>
                 </thead>
                 <tbody>
-                  {episodesList.map((episode: any) => (
+                  {episodesList.map((episode: any) => {
+                    // A live merge link makes the row immutable: the archived source entirely, the target against deletion.
+                    const participation = isAdmin ? mergeParticipationOf(mergeIndex, episode.id) : null;
+                    return (
                     <tr key={episode.id} className="border-t hover:bg-muted/50">
                       <td className={`px-2 ${rowPadding}`}><input type="checkbox" aria-label={`เลือกตอน ${episode.episodeNumber} ${episode.title}`} disabled={isFetching || searchTerm !== debouncedSearchTerm} checked={selection.selected.has(episode.id)} onChange={e => selection.update([episode.id], e.target.checked)} /></td>
                       <td className="whitespace-nowrap px-2 tabular-nums">{episode.episodeNumber}</td>
@@ -471,7 +499,10 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
                         <div className="truncate font-medium" title={episode.title}>{episode.title}</div>
                         {!isScoped && <div className="truncate text-xs text-muted-foreground">{episode.novelTitle}</div>}
                       </td>
-                      <td className="px-2"><Badge variant={episode.isPublished ? "secondary" : "outline"}>{episode.isPublished ? "เผยแพร่แล้ว" : "Draft"}</Badge></td>
+                      <td className="px-2">
+                        <Badge variant={episode.isPublished ? "secondary" : "outline"}>{episode.isPublished ? "เผยแพร่แล้ว" : "Draft"}</Badge>
+                        {participation && <Badge variant={participation.kind === "archived_source" ? "destructive" : "outline"} className="ml-1">{mergeBadgeText(participation)}</Badge>}
+                      </td>
                       <td className="whitespace-nowrap px-2 tabular-nums">{episode.isFree ? "ฟรี" : `฿${episode.price}`}</td>
                       <td className="px-2">{episode.saleMode === "package" ? "แพ็ก" : "รายบท"}</td>
                       <td className="px-2">{episode.hasContent ? "มีเนื้อหา" : episode.hasLegacyFile ? "มีไฟล์" : "ไม่มี"}</td>
@@ -482,8 +513,8 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
                       </td>
                       <td className="px-2">
                         <div className="flex">
-                          <Button size="sm" variant="ghost" aria-label={`แก้ไข ${episode.title}`} onClick={() => editor.startEdit(episode.id, episode.novelId)}><Edit2 className="h-4 w-4" /></Button>
-                          <Button size="sm" variant="ghost" aria-label={`ลบ ${episode.title}`} onClick={() => {
+                          <Button size="sm" variant="ghost" aria-label={`แก้ไข ${episode.title}`} title={participation?.kind === "archived_source" ? ARCHIVED_SOURCE_EDIT_HINT : undefined} disabled={participation?.kind === "archived_source"} onClick={() => editor.startEdit(episode.id, episode.novelId)}><Edit2 className="h-4 w-4" /></Button>
+                          <Button size="sm" variant="ghost" aria-label={`ลบ ${episode.title}`} title={participation ? (participation.kind === "archived_source" ? ARCHIVED_SOURCE_EDIT_HINT : MERGE_TARGET_DELETE_HINT) : undefined} disabled={Boolean(participation)} onClick={() => {
                             if (confirm("ต้องการลบตอนนี้หรือไม่?")) {
                               selection.update([episode.id], false);
                               deleteMutation.mutate({ episodeId: episode.id });
@@ -492,7 +523,8 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -519,6 +551,14 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
             </div>
           </div>
         )}
+        {isAdmin && (
+          <AdminPackageMergeHistory
+            records={mergeRecords}
+            isLoading={mergeHistoryQuery.isLoading}
+            allNovels={mergeScopeNovelId === undefined}
+            onRedo={openMergeDialog}
+          />
+        )}
         <Dialog open={Boolean(publishPlan && publishPlan.scope === selectionScope)} onOpenChange={open => { if (!open && !publishApply.isPending) setPublishPlan(null); }}>
           <DialogContent aria-describedby="compact-publish-description" className="max-w-xl">
             <DialogHeader><DialogTitle>ตรวจตัวอย่าง: {publishPlan && actionLabel[publishPlan.action.kind]}</DialogTitle></DialogHeader>
@@ -532,6 +572,16 @@ export default function AdminEpisodesPage({ params }: AdminEpisodesPageProps) {
             </div>
           </DialogContent>
         </Dialog>
+        {mergeDialog && (
+          <AdminPackageMergeDialog
+            key={mergeDialog.key}
+            open
+            onOpenChange={open => { if (!open) setMergeDialog(null); }}
+            novelId={mergeScopeNovelId}
+            initialSourceId={mergeDialog.source}
+            initialTargetId={mergeDialog.target}
+          />
+        )}
       </div>
     </AdminLayout>
   );

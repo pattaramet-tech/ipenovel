@@ -14,6 +14,10 @@ import { eq, and, or, desc, asc, inArray, isNull, isNotNull, gte, lte, count, sq
 import { alias } from "drizzle-orm/mysql-core";
 import { getTableColumns } from "drizzle-orm";
 import { EPISODE_METADATA_COLUMNS, type EpisodeMetadataRow } from "./services/episodeColumns";
+// IPE-PACK-MERGE-01: the one guard every episode update/delete passes through
+// (see updateEpisode / deleteEpisode below). Function-level use only, so the
+// db <-> packageMergeAccess import cycle is inert.
+import { assertEpisodeChangeAllowed, namesMergeIdentity } from "./services/packageMergeAccess";
 import { drizzle } from "drizzle-orm/mysql2";
 import {
   InsertUser,
@@ -68,6 +72,7 @@ import {
   accountMergeFinancialReconciliations,
   accountMergeDataReconciliations,
   accountMergeCompensations,
+  packageMergeAuditLogs,
   accountMergeCompensationReceipts,
   accountMergeCompensationAuditLogs,
   workspaceWorkspaces,
@@ -1575,9 +1580,35 @@ export async function createEpisode(data: {
   return { id: insertedId } as any;
 }
 
-export async function updateEpisode(episodeId: number, data: any, tx?: any) {
-  const db = tx ?? (await getDb());
-  if (!db) throw new Error("Database not available");
+export async function updateEpisode(episodeId: number, data: any, tx?: any): Promise<void> {
+  if (!tx) {
+    // IPE-PACK-MERGE-01: the guard and the write are one decision. Called
+    // without a transaction they were two autocommit statements, and a merge
+    // could commit between them - retiring this very package after the guard
+    // had let the write through.
+    const database = await getDb();
+    if (!database) throw new Error("Database not available");
+    return database.transaction((transaction: any) => updateEpisode(episodeId, data, transaction));
+  }
+
+  // IPE-PACK-MERGE-01: never write to an archived merge source, and never a
+  // destructive change to a merge target. Checked here because every catalog
+  // writer that changes an episode row funnels through this helper. The row
+  // is locked first - the catalog's order (episode row, then merge records),
+  // the one a merge takes too - and its identity is handed to the guard when
+  // the payload names one, so an unchanged novelId / episodeNumber / saleMode
+  // (a ZIP re-sync always names saleMode) is not mistaken for a change.
+  const [current] = await tx
+    .select({ novelId: episodes.novelId, episodeNumber: episodes.episodeNumber, saleMode: episodes.saleMode })
+    .from(episodes)
+    .where(eq(episodes.id, episodeId))
+    .limit(1)
+    .for("update");
+  if (namesMergeIdentity(data)) {
+    await assertEpisodeChangeAllowed(tx, episodeId, { kind: "update", data }, current);
+  } else {
+    await assertEpisodeChangeAllowed(tx, episodeId, { kind: "update", data });
+  }
 
   // Auto-calculate wordCount if content is being updated
   if (data.content !== undefined) {
@@ -1596,13 +1627,22 @@ export async function updateEpisode(episodeId: number, data: any, tx?: any) {
   // helper can vouch for a row.
   delete data.draftProvenance;
 
-  await db.update(episodes).set(data).where(eq(episodes.id, episodeId));
+  await tx.update(episodes).set(data).where(eq(episodes.id, episodeId));
 }
 
-export async function deleteEpisode(episodeId: number, tx?: any) {
-  const db = tx ?? (await getDb());
-  if (!db) throw new Error("Database not available");
-  await db.delete(episodes).where(eq(episodes.id, episodeId));
+export async function deleteEpisode(episodeId: number, tx?: any): Promise<void> {
+  if (!tx) {
+    // IPE-PACK-MERGE-01: guard and delete are one decision - see updateEpisode.
+    const database = await getDb();
+    if (!database) throw new Error("Database not available");
+    return database.transaction((transaction: any) => deleteEpisode(episodeId, transaction));
+  }
+  // IPE-PACK-MERGE-01: an archived merge source keeps the record of what its
+  // readers bought (and what undo restores); a merge target is what they read.
+  // The row is locked before the merge record, in the catalog's order.
+  await tx.select({ id: episodes.id }).from(episodes).where(eq(episodes.id, episodeId)).limit(1).for("update");
+  await assertEpisodeChangeAllowed(tx, episodeId, { kind: "delete" });
+  await tx.delete(episodes).where(eq(episodes.id, episodeId));
 }
 
 // ============ READING PROGRESS ============
@@ -10161,6 +10201,9 @@ export const ADMIN_USER_DELETE_CHECKS: Array<{
   { table: "supportTicketMessageRedactions", reference: "Ticket Message Redactions", category: "audit_or_actor", coversColumns: ["redactedByAdminUserId"], from: supportTicketMessageRedactions, condition: (id) => eq(supportTicketMessageRedactions.redactedByAdminUserId, id) },
   { table: "contentReportDecisions", reference: "Content Report Decisions", category: "audit_or_actor", coversColumns: ["adminUserId"], from: contentReportDecisions, condition: (id) => eq(contentReportDecisions.adminUserId, id) },
   { table: "novelCommentModerationAudit", reference: "Comment Moderation Audit", category: "audit_or_actor", coversColumns: ["actorUserId"], from: novelCommentModerationAudit, condition: (id) => eq(novelCommentModerationAudit.actorUserId, id) },
+  // IPE-PACK-MERGE-01: who merged or undid a duplicate-package merge must stay
+  // attributable - an administrator's identity is protected from hard delete.
+  { table: "packageMergeAuditLogs", reference: "Package Merge Audit References", category: "audit_or_actor", coversColumns: ["actorAdminId"], from: packageMergeAuditLogs, condition: (id) => eq(packageMergeAuditLogs.actorAdminId, id) },
 ];
 
 /**

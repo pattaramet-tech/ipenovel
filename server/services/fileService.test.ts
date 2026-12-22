@@ -21,6 +21,9 @@ vi.mock("../storage", () => ({
 vi.mock("../db", () => ({
   getEpisodeById: vi.fn(),
   getPurchaseByUserAndEpisode: vi.fn(),
+  // IPE-PACK-MERGE-01: the merged-package access check reads through getDb;
+  // no handle here means no merge link, so entitlement stays purchase-only.
+  getDb: vi.fn(async () => undefined),
 }));
 
 describe("fileService", () => {
