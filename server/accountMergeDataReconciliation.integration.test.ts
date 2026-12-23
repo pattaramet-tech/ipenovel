@@ -265,6 +265,34 @@ describe.sequential(
       while (fixtures.length > 0) await cleanupFixture(fixtures.pop()!);
     });
 
+    it("carries package transfer rights once and records only matching duplicates", async () => {
+      const f = await createMergePair();
+      const t = requireTestDb();
+      const { packageMergeTransferGrants: grants } = await import("../drizzle/schema");
+      const key = 1_000_000_000 + f.caseId * 2;
+      const first = { novelId: 10, mergeRecordId: key, sourceEpisodeId: 6000, targetEpisodeId: 6001 };
+      const shared = { novelId: 10, mergeRecordId: key + 1, sourceEpisodeId: 7000, targetEpisodeId: 7001 };
+      const read = () => t.select().from(grants).where(inArray(grants.userId, [f.sourceId, f.targetId])).orderBy(grants.id);
+      try {
+        await t.insert(grants).values([
+          {...first, userId: f.sourceId}, {...shared, userId: f.sourceId}, {...shared, userId: f.targetId},
+        ]);
+        const [moved, duplicate, retained] = await read();
+        await expect(db.assertAccountMergeClassifiedMutationsAllowed([f.sourceId], t)).rejects.toThrow();
+        await reconcileAccountMergeData({ caseId: f.caseId, actorAdminId: 7 });
+        expect(await read()).toEqual([{...moved, userId: f.targetId}, retained]);
+        const dedupes = await t.select().from(accountMergeDataDedupeRecords)
+          .where(eq(accountMergeDataDedupeRecords.mergeCaseId, f.caseId));
+        expect(dedupes).toMatchObject([{ domain: "packageMergeTransferGrants",
+          sourceRowId: duplicate.id, targetRowId: retained.id, keySummary: "merge:" + shared.mergeRecordId }]);
+        await reconcileAccountMergeData({ caseId: f.caseId, actorAdminId: 7 });
+        expect(await read()).toEqual([{...moved, userId: f.targetId}, retained]);
+      } finally {
+        await t.delete(grants).where(inArray(grants.userId, [f.sourceId, f.targetId]));
+      }
+    });
+
+
     it("reparents orders/entitlements/coupon ownership while preserving order child IDs/history", async () => {
       const f = await createMergePair();
       const t = requireTestDb();

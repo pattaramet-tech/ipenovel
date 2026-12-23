@@ -4484,14 +4484,19 @@ export type InsertPackageUpgradeCreditItem = typeof packageUpgradeCreditItems.$i
 // IPE-PACK-MERGE-01: admin-only merge of two duplicate published packages
 // (episodes rows of saleMode "package") of ONE novel.
 //
-// The merge never rewrites a money or entitlement row. The source package is
-// retired by setting episodes.isPublished = false, and this record is the
-// explicit, durable statement of what was merged into what. A reader's right
-// to the TARGET is DERIVED, at read time, from this active link plus the
-// reader's own real entitlement to the SOURCE (purchases / episodePurchases /
-// adminGiftEntitlements - see server/services/packageMergeAccess.ts). No grant
-// row is ever written, so nothing has to be revoked on undo and nobody can be
-// granted twice: deactivating the link withdraws exactly the derived rights.
+// The merge never rewrites a money or entitlement row. This record is the
+// explicit, durable statement of what was merged into what.
+//
+// IPE-PACK-MERGE-01 retired the source by setting episodes.isPublished =
+// false and DERIVED a reader's right to the target at read time from the
+// active link plus the reader's own real entitlement to the source (see
+// server/services/packageMergeAccess.ts). IPE-PACK-MERGE-03 removes the
+// source row from `episodes` altogether, keeps every column of it in
+// packageMergeSourceSnapshots, and materializes each buyer's right to the
+// target in packageMergeTransferGrants (both below, migration 0087). A record
+// made before 0087 and never converted is still a soft merge: its link keeps
+// working and its undo still works exactly as before, until an administrator
+// converts it explicitly, record by record.
 //
 // The two stored generated markers give the database-level idempotency and
 // chain/cycle barrier. UNIQUE on a nullable column lets any number of undone
@@ -4557,7 +4562,9 @@ export const packageMergeAuditLogs = mysqlTable(
   {
     id: int("id").autoincrement().primaryKey(),
     mergeRecordId: int("mergeRecordId").notNull(),
-    action: mysqlEnum("action", ["merged", "undone"]).notNull(),
+    // IPE-PACK-MERGE-03: 'converted' - an administrator turned an existing
+    // soft merge (source kept as an unpublished row) into a physical archive.
+    action: mysqlEnum("action", ["merged", "undone", "converted"]).notNull(),
     actorAdminId: int("actorAdminId").notNull(),
     reason: text("reason").notNull(),
     // Bounded, content-free context only - ids and counts, never package text.
@@ -4572,6 +4579,93 @@ export const packageMergeAuditLogs = mysqlTable(
 
 export type PackageMergeAuditLog = typeof packageMergeAuditLogs.$inferSelect;
 export type InsertPackageMergeAuditLog = typeof packageMergeAuditLogs.$inferInsert;
+
+// ============================================================================
+// IPE-PACK-MERGE-03: physical archive of a merged package (migration 0087).
+//
+// A merge no longer leaves the source package in `episodes` as an unpublished
+// row. The row is REMOVED, and these two tables are what make that safe:
+//
+// packageMergeSourceSnapshots - one immutable row per archived merge record
+// holding EVERY column of the removed `episodes` row: all but `content` as
+// canonical JSON (timestamps as the database's own epoch seconds), the text
+// itself byte for byte, the exact id and the exact file handle. Two sha256
+// columns bind it to itself; undo recomputes both before restoring. Nothing
+// in the application ever updates or deletes a snapshot row.
+//
+// packageMergeTransferGrants - the DURABLE right of each buyer of the removed
+// package to read its target: one row per (merge, reader). A transfer right,
+// never a sale - no row is ever written to purchases / episodePurchases /
+// adminGiftEntitlements for it and no money is attached to it. Readers who
+// already held a real entitlement to the target get no row. Undo deletes
+// exactly the rows of its own merge and no other entitlement.
+//
+// Both carry no foreign key, like every entitlement table in this schema: the
+// ids are stable anchors and must never cascade.
+// ============================================================================
+
+export const packageMergeSourceSnapshots = mysqlTable(
+  "packageMergeSourceSnapshots",
+  {
+    // The merge record this snapshot belongs to; one snapshot per record.
+    mergeRecordId: int("mergeRecordId").primaryKey(),
+    // The exact id the removed row had, and must be restored with.
+    sourceEpisodeId: int("sourceEpisodeId").notNull(),
+    novelId: int("novelId").notNull(),
+    sourceTitle: varchar("sourceTitle", { length: 500 }).notNull(),
+    sourceEpisodeNumber: varchar("sourceEpisodeNumber", { length: 100 }).notNull(),
+    // The exact file handle of the package's external file (a private object
+    // reference). The object itself is never touched by a merge.
+    fileUrl: text("fileUrl"),
+    // Every episodes column except `content`, canonical JSON, in table order.
+    metadataJson: mediumtext("metadataJson").notNull(),
+    metadataSha256: varchar("metadataSha256", { length: 64 }).notNull(),
+    // The package text exactly as it was stored.
+    content: mediumtext("content").notNull(),
+    contentSha256: varchar("contentSha256", { length: 64 }).notNull(),
+    contentLength: int("contentLength").notNull(),
+    // Rows removed together with the package (its chapter mappings), complete
+    // with their ids, so undo puts back exactly what was taken out.
+    dependentsJson: mediumtext("dependentsJson").notNull(),
+    dependentsSha256: varchar("dependentsSha256", { length: 64 }).notNull(),
+    // The publication state the row is restored with. True for every archive:
+    // a converted soft merge keeps its row unpublished only because the soft
+    // merge itself set that.
+    restoreIsPublished: boolean("restoreIsPublished").default(true).notNull(),
+    archivedByAdminId: int("archivedByAdminId").notNull(),
+    archivedAt: timestamp("archivedAt").defaultNow().notNull(),
+  },
+  (table) => ({
+    sourceEpisodeIdIdx: index("packageMergeSourceSnapshots_sourceEpisodeId_idx").on(table.sourceEpisodeId),
+  })
+);
+
+export type PackageMergeSourceSnapshot = typeof packageMergeSourceSnapshots.$inferSelect;
+export type InsertPackageMergeSourceSnapshot = typeof packageMergeSourceSnapshots.$inferInsert;
+
+export const packageMergeTransferGrants = mysqlTable(
+  "packageMergeTransferGrants",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    mergeRecordId: int("mergeRecordId").notNull(),
+    userId: int("userId").notNull(),
+    novelId: int("novelId").notNull(),
+    // The package the reader bought (removed from the catalog) ...
+    sourceEpisodeId: int("sourceEpisodeId").notNull(),
+    // ... and the one they read from now on.
+    targetEpisodeId: int("targetEpisodeId").notNull(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => ({
+    mergeRecordIdIdx: index("packageMergeTransferGrants_mergeRecordId_idx").on(table.mergeRecordId),
+    userTargetIdx: index("packageMergeTransferGrants_user_target_idx").on(table.userId, table.targetEpisodeId),
+    targetEpisodeIdIdx: index("packageMergeTransferGrants_targetEpisodeId_idx").on(table.targetEpisodeId),
+    onePerReaderUnique: uniqueIndex("packageMergeTransferGrants_one_per_reader_unique").on(table.mergeRecordId, table.userId),
+  })
+);
+
+export type PackageMergeTransferGrant = typeof packageMergeTransferGrants.$inferSelect;
+export type InsertPackageMergeTransferGrant = typeof packageMergeTransferGrants.$inferInsert;
 
 // AUTHOR-09: application-level append-only reviews, decisions and unique paid claims.
 export const authorPayoutReviews=mysqlTable("authorPayoutReviews",{

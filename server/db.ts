@@ -17,7 +17,9 @@ import { EPISODE_METADATA_COLUMNS, type EpisodeMetadataRow } from "./services/ep
 // IPE-PACK-MERGE-01: the one guard every episode update/delete passes through
 // (see updateEpisode / deleteEpisode below). Function-level use only, so the
 // db <-> packageMergeAccess import cycle is inert.
-import { assertEpisodeChangeAllowed, namesMergeIdentity } from "./services/packageMergeAccess";
+// IPE-PACK-MERGE-03: archivedSourceRowsFor names a source package that was
+// removed from `episodes` by a merge - for receipts, which keep its title.
+import { archivedSourceRowsFor, assertEpisodeChangeAllowed, namesMergeIdentity } from "./services/packageMergeAccess";
 import { drizzle } from "drizzle-orm/mysql2";
 import {
   InsertUser,
@@ -73,6 +75,7 @@ import {
   accountMergeDataReconciliations,
   accountMergeCompensations,
   packageMergeAuditLogs,
+  packageMergeSourceSnapshots,
   accountMergeCompensationReceipts,
   accountMergeCompensationAuditLogs,
   workspaceWorkspaces,
@@ -102,6 +105,8 @@ import {
   adminGiftEntitlements,
   packageUpgrades,
   packageUpgradeCreditItems,
+  // IPE-PACK-MERGE-03: a buyer's durable right to read the target of a merge.
+  packageMergeTransferGrants,
   adminGiftWalletAdjustments,
   adminUserAuditLogs,
   notificationEvents,
@@ -2297,7 +2302,25 @@ export async function getOrderItems(orderId: number, tx?: any) {
       };
     })
   );
-  
+
+  // IPE-PACK-MERGE-03: a line whose package was removed by a merge keeps its
+  // original title, label, price and file handle from the merge's snapshot.
+  // The line itself - its id, its amounts, the order it belongs to - is never
+  // rewritten: this only names what was bought. A package removed in any
+  // other way stays unnamed, as before.
+  const unnamed = enriched.filter((row: any) => row.episode === null);
+  if (unnamed.length > 0) {
+    const archived = await archivedSourceRowsFor(unnamed.map((row: any) => row.episodeId), db);
+    for (const row of unnamed) {
+      const archivedRow = archived.get(row.episodeId);
+      if (!archivedRow || archivedRow.mergeStatus !== "active" ||
+          archivedRow.id !== row.episodeId || archivedRow.novelId !== row.novelId) continue;
+      const novelData = row.novel ?? (await db.select().from(novels).where(eq(novels.id, archivedRow.novelId)).limit(1))[0] ?? null;
+      row.episode = archivedRow;
+      row.novel = novelData;
+    }
+  }
+
   return enriched;
 }
 
@@ -8941,6 +8964,8 @@ const ACCOUNT_RECOVERY_ECONOMIC_DATA_CHECKS: Array<{
   { table: "sportsMatchRewards", check: async (userId, db) => (await db.select({ id: sportsMatchRewards.id }).from(sportsMatchRewards).where(eq(sportsMatchRewards.userId, userId)).limit(1)).length },
   { table: "dailyCheckinRewardGrants", check: async (userId, db) => (await db.select({ id: dailyCheckinRewardGrants.id }).from(dailyCheckinRewardGrants).where(eq(dailyCheckinRewardGrants.userId, userId)).limit(1)).length },
   { table: "adminGiftEntitlements", check: async (userId, db) => (await db.select({ id: adminGiftEntitlements.id }).from(adminGiftEntitlements).where(eq(adminGiftEntitlements.userId, userId)).limit(1)).length },
+  // IPE-PACK-MERGE-03: a buyer's durable right to read the target of a merge.
+  { table: "packageMergeTransferGrants", check: async (userId, db) => (await db.select({ id: packageMergeTransferGrants.id }).from(packageMergeTransferGrants).where(eq(packageMergeTransferGrants.userId, userId)).limit(1)).length },
   { table: "adminGiftWalletAdjustments", check: async (userId, db) => (await db.select({ id: adminGiftWalletAdjustments.id }).from(adminGiftWalletAdjustments).where(eq(adminGiftWalletAdjustments.targetUserId, userId)).limit(1)).length },
   { table: "topupLogs", check: async (userId, db) => (await db.select({ id: topupLogs.id }).from(topupLogs).where(eq(topupLogs.userId, userId)).limit(1)).length },
   // A personal coupon (scope="user") is itself an unredeemed financial
@@ -9337,6 +9362,16 @@ const ACCOUNT_MERGE_TABLE_CHECKS: AccountMergeTableCheck[] = [
     category: "economic",
     userIdColumnName: "targetUserId",
     countFor: plainUserIdCount(adminGiftWalletAdjustments, adminGiftWalletAdjustments.targetUserId),
+  },
+  {
+    // IPE-PACK-MERGE-03 - a buyer's durable right to read the target of a
+    // merge, re-parented with the account like the entitlement it came from.
+    // UNIQUE(mergeRecordId, userId): the merge record is the conflict key.
+    table: "packageMergeTransferGrants",
+    category: "economic",
+    userIdColumnName: "userId",
+    countFor: plainUserIdCount(packageMergeTransferGrants, packageMergeTransferGrants.userId),
+    conflictKeyColumns: ["mergeRecordId"],
   },
 
   // ---- user_owned (direct) ----
@@ -9925,6 +9960,8 @@ export const ADMIN_USER_DELETE_CHECKS: Array<{
   { table: "dailyCheckinRewardGrants", reference: "Daily Check-in Reward Grants", category: "economic", from: dailyCheckinRewardGrants, condition: (id) => eq(dailyCheckinRewardGrants.userId, id) },
   { table: "adminGiftEntitlements", reference: "Admin Gift Entitlements", category: "economic", from: adminGiftEntitlements, condition: (id) => eq(adminGiftEntitlements.userId, id) },
   { table: "adminGiftWalletAdjustments", reference: "Admin Gift Wallet Adjustments", category: "economic", from: adminGiftWalletAdjustments, condition: (id) => eq(adminGiftWalletAdjustments.targetUserId, id) },
+  // IPE-PACK-MERGE-03: a buyer's durable right to read the target of a merge.
+  { table: "packageMergeTransferGrants", reference: "Package Merge Transfer Rights", category: "economic", from: packageMergeTransferGrants, condition: (id) => eq(packageMergeTransferGrants.userId, id) },
 
   { table:"authorAdjustmentEvents", reference:"Author Adjustment Administrator", category:"audit_or_actor", from:authorAdjustmentEvents, condition:id=>eq(authorAdjustmentEvents.actorAdminId,id), coversColumns:["actorAdminId"] },
   { table:"authorPayoutReviews", reference:"Author Payout Review", category:"user_owned", from:authorPayoutReviews, condition:id=>eq(authorPayoutReviews.authorUserId,id), coversColumns:["authorUserId"] },
@@ -10203,6 +10240,7 @@ export const ADMIN_USER_DELETE_CHECKS: Array<{
   { table: "novelCommentModerationAudit", reference: "Comment Moderation Audit", category: "audit_or_actor", coversColumns: ["actorUserId"], from: novelCommentModerationAudit, condition: (id) => eq(novelCommentModerationAudit.actorUserId, id) },
   // IPE-PACK-MERGE-01: who merged or undid a duplicate-package merge must stay
   // attributable - an administrator's identity is protected from hard delete.
+  { table: "packageMergeSourceSnapshots", reference: "Package Archive Audit References", category: "audit_or_actor", coversColumns: ["archivedByAdminId"], from: packageMergeSourceSnapshots, condition: (id) => eq(packageMergeSourceSnapshots.archivedByAdminId, id) },
   { table: "packageMergeAuditLogs", reference: "Package Merge Audit References", category: "audit_or_actor", coversColumns: ["actorAdminId"], from: packageMergeAuditLogs, condition: (id) => eq(packageMergeAuditLogs.actorAdminId, id) },
 ];
 

@@ -470,12 +470,14 @@ describe("buildMergeFingerprint - binds exactly what was confirmed", () => {
       overlap: [2],
     },
     commerce: { pendingOrders: 0, pendingUpgrades: 0, cartLines: 0 },
+    editorial: { stages: 0, publishItems: 0 },
     coverage: sameCoverage(),
   });
 
   it("is stable across input order and 64 hex characters", () => {
     const a = buildMergeFingerprint(base());
     expect(a).toMatch(/^[a-f0-9]{64}$/);
+    expect(buildMergeFingerprint({ ...base(), editorial: { stages: 1, publishItems: 0 } })).not.toBe(a);
     const reordered = base();
     reordered.owners.source.order = [1, 2];
     reordered.owners.target.order = [5, 2];

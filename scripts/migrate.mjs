@@ -147,6 +147,18 @@ export const REQUIRED_TABLES = [
   // fail the deploy here rather than surface inside the reader or the merge.
   "packageMergeRecords",
   "packageMergeAuditLogs",
+  // IPE-PACK-MERGE-03 (migration 0087): the snapshot of every archived source
+  // package and the durable transfer rights of its buyers. A merge removes the
+  // source row from `episodes`; without these tables the row could not be
+  // restored, and a buyer's right to the target would be lost.
+  "packageMergeSourceSnapshots",
+  "packageMergeTransferGrants",
+  // `workspacePublishItems` has existed since migration 0043 - listed here,
+  // like `coupons` above, only so the REQUIRED_INDEXES loop's presence check
+  // below has an entry for it and actually runs the wpi_episode_fk check
+  // (the merge's locking read before it removes an episode row) instead of
+  // silently skipping it.
+  "workspacePublishItems",
 ];
 export const REQUIRED_COLUMNS = [
   ...["id","actorAdminId","kind","policy","requestDigest","planDigest","evidenceSha256","reason","periodStart","recognizedAt","createdAt"].map(column => ({table:"authorAdjustmentEvents",column})),
@@ -185,6 +197,16 @@ export const REQUIRED_COLUMNS = [
   { table: "workspaceEditorialEpisodeStages", column: "saleMode" },
   { table: "workspaceEditorialEpisodeStages", column: "price" },
   { table: "workspaceEditorialEpisodeStages", column: "isFree" },
+  // IPE-PACK-MERGE-03: an archived source is restored from these columns
+  // (undo recomputes both hashes before writing anything), and a buyer's right
+  // to the target is resolved through the grant's target column on every
+  // read and every checkout.
+  ...["mergeRecordId", "sourceEpisodeId", "novelId", "metadataJson", "metadataSha256", "contentSha256", "dependentsJson", "dependentsSha256", "restoreIsPublished"].map(column => ({ table: "packageMergeSourceSnapshots", column })),
+  ...["id", "mergeRecordId", "userId", "novelId", "sourceEpisodeId", "targetEpisodeId"].map(column => ({ table: "packageMergeTransferGrants", column })),
+  // 'converted' is written when an administrator turns a soft merge into a
+  // physical archive; the ENUM must already carry the value.
+  { table: "packageMergeAuditLogs", column: "action" },
+  { table: "packageMergeRecords", column: "status" },
 ];
 
 /**
@@ -257,6 +279,16 @@ export const REQUIRED_INDEXES = [
   // the same package or chain merges - the merge must not run at all.
   { table: "packageMergeRecords", index: "packageMergeRecords_one_active_per_source_unique" },
   { table: "packageMergeRecords", index: "packageMergeRecords_one_active_per_target_unique" },
+  // IPE-PACK-MERGE-03: one transfer right per reader per merge. Without it a
+  // replayed archive could grant the same reader twice, and undo could not
+  // remove exactly the rights the merge created.
+  { table: "packageMergeTransferGrants", index: "packageMergeTransferGrants_one_per_reader_unique" },
+  // The per-reader lookup every read and every checkout makes to answer "may
+  // this reader open the target".
+  { table: "packageMergeTransferGrants", index: "packageMergeTransferGrants_user_target_idx" },
+  { table: "packageMergeSourceSnapshots", index: "PRIMARY" },
+  // The existing Writer Studio foreign key supplies this index on episodeId.
+  { table: "workspacePublishItems", index: "wpi_episode_fk" },
 ];
 
 /**

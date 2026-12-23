@@ -49,6 +49,10 @@ vi.mock("@/lib/trpc", () => {
           packageMerge: { history: { invalidate: invalidate("admin.packageMerge.history") } },
           novels: { managementPage: { invalidate: invalidate("admin.novels.managementPage") } },
         },
+        // IPE-PACK-MERGE-03: a removed package leaves the reader's shelf and
+        // receipts too; the two reader-side keys this tree holds are refreshed.
+        reader: { myLibrary: { invalidate: invalidate("reader.myLibrary") } },
+        orders: { detail: { invalidate: invalidate("orders.detail") } },
       }),
       admin: {
         packageMerge: {
@@ -487,10 +491,51 @@ describe("AdminPackageMergeDialog - confirm", () => {
     expect(state.executeCalls).toStrictEqual([
       { sourceEpisodeId: 10, targetEpisodeId: 20, fingerprint: FINGERPRINT, ...SENT },
     ]);
-    expect(state.invalidated).toEqual(["admin.episodes.list", "admin.packageMerge.history", "admin.novels.managementPage"]);
+    // IPE-PACK-MERGE-03: the three admin lists first, then the reader-side lists the tree holds.
+    expect(state.invalidated).toEqual([
+      "admin.episodes.list",
+      "admin.packageMerge.history",
+      "admin.novels.managementPage",
+      "reader.myLibrary",
+      "orders.detail",
+    ]);
     expect(onMerged).toHaveBeenCalledTimes(1);
     expect(onOpenChange).toHaveBeenCalledWith(false);
     expect(state.toastSuccess).toHaveBeenCalledTimes(1);
+    expect(String(state.toastSuccess.mock.calls[0][0])).toMatch(/แพ็ก #10 ถูกลบออกจากรายการตอน \(เก็บสำเนาไว้กู้คืนได้\) ผู้อ่านยังอ่านแพ็ก #20 ได้ตามสิทธิ์เดิม/);
+  });
+
+  // IPE-PACK-MERGE-03: the source is REMOVED, and the dialog says so before
+  // the acknowledgement can be ticked - never that it is merely hidden.
+  it("states that the source row is removed outright and every column is kept for recovery, before anything can be confirmed", () => {
+    mount();
+    fireEvent.click(chooseButton(20));
+    const consequences = screen.getByRole("list", { name: "ผลของการรวมแพ็ก" }).textContent ?? "";
+    expect(consequences).toMatch(/แพ็กต้นทาง #10 “9451 - 9500” จะถูกลบออกจากรายการตอนทั้งแถว \(ไม่เหลือเป็น Draft\)/);
+    expect(consequences).toMatch(/เก็บสำเนาทุกช่องของแถวไว้เพื่อกู้คืน/);
+    expect(consequences).toMatch(/ผู้อ่านที่ถือสิทธิ์แพ็กต้นทาง 3 คน จะได้สิทธิ์อ่านแพ็กหลัก #20/);
+    expect(consequences).toMatch(/ใบเสร็จและประวัติการสั่งซื้อเดิมยังแสดงชื่อ เลขตอน และยอดเงินของแพ็กต้นทาง/);
+    expect(consequences).not.toMatch(/ไม่ถูกลบ/);
+    expect(consequences).not.toMatch(/ปลดออกจากการขาย/);
+    // The acknowledgement itself names the removal.
+    expect(screen.getByText(/แพ็กต้นทางจะถูกลบออกจากรายการตอน และผู้อ่านที่ถือสิทธิ์แพ็กต้นทางจะได้สิทธิ์อ่านแพ็กหลักแทน/)).toBeTruthy();
+    // The dialog's own introduction says the same.
+    expect(screen.getByText(/อีกแพ็กจะถูกลบออกจากรายการตอนทั้งแถว \(ไม่เหลือเป็น Draft\)/, { selector: "p" })).toBeTruthy();
+  });
+
+  it("names the mappings that go with the row and whether Writer Studio still holds the package", () => {
+    state.previews.set("10:20", { ...KEEP_NEW, archive: { mappingsRemoved: 3, stageRows: 0, publishRunRows: 0 } });
+    mount();
+    fireEvent.click(chooseButton(20));
+    expect(screen.getByText(/การผูกบทเข้าแพ็กของต้นทางที่จะลบไปด้วย: 3 แถว/)).toBeTruthy();
+    expect(screen.getByText(/การผูกบทเข้าแพ็กของต้นทาง 3 แถวถูกลบไปด้วย \(บันทึกไว้และคืนกลับเมื่อยกเลิก\)/)).toBeTruthy();
+    expect(screen.getByText(/Writer Studio ไม่ได้อ้างถึงแพ็กต้นทาง/)).toBeTruthy();
+    cleanup();
+
+    state.previews.set("10:20", { ...KEEP_NEW, archive: { mappingsRemoved: 0, stageRows: 1, publishRunRows: 2 } });
+    mount();
+    fireEvent.click(chooseButton(20));
+    expect(screen.getByText(/รายการเวทีบรรณาธิการ 1 · รายการในรอบเผยแพร่ 2/)).toBeTruthy();
   });
 
   it("choosing the first package sends the ids the other way round, with that direction's fingerprint", async () => {

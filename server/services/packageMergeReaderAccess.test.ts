@@ -143,6 +143,7 @@ describe("a chapter split out of the target", () => {
     // From the merge record on, every read the decision is made on is a locking one.
     expect(db.reads.slice(firstRecord).every((read) => read.lock)).toBe(true);
     // The rows the guard looked up first are about the source the reader may own.
-    expect(db.reads.slice(firstRecord, firstEntitlement)).toHaveLength(1);
+    expect(db.reads.slice(firstRecord, firstEntitlement).map(read => read.table))
+      .toEqual(["packageMergeRecords", "packageMergeTransferGrants"]);
   });
 });

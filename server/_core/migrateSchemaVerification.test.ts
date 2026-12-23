@@ -93,6 +93,11 @@ describe("findMissingSchemaObjects - required object lists", () => {
       "workspaceEditorialReviewCheckpoints",
       "packageMergeRecords",
       "packageMergeAuditLogs",
+      // IPE-PACK-MERGE-03 (migration 0087)
+      "packageMergeSourceSnapshots",
+      "packageMergeTransferGrants",
+      // Listed only so the wpi_episode_fk check runs for it, like `coupons`.
+      "workspacePublishItems",
     ]);
   });
 
@@ -130,6 +135,11 @@ describe("findMissingSchemaObjects - required object lists", () => {
       { table: "workspaceEditorialEpisodeStages", column: "saleMode" },
       { table: "workspaceEditorialEpisodeStages", column: "price" },
       { table: "workspaceEditorialEpisodeStages", column: "isFree" },
+      // IPE-PACK-MERGE-03 (migration 0087)
+      ...["mergeRecordId", "sourceEpisodeId", "novelId", "metadataJson", "metadataSha256", "contentSha256", "dependentsJson", "dependentsSha256", "restoreIsPublished"].map(column => ({table:"packageMergeSourceSnapshots",column})),
+      ...["id", "mergeRecordId", "userId", "novelId", "sourceEpisodeId", "targetEpisodeId"].map(column => ({table:"packageMergeTransferGrants",column})),
+      { table: "packageMergeAuditLogs", column: "action" },
+      { table: "packageMergeRecords", column: "status" },
     ]);
   });
 
@@ -191,7 +201,19 @@ describe("findMissingSchemaObjects - required object lists", () => {
       "werc_novel_key_unique",
       "packageMergeRecords_one_active_per_source_unique",
       "packageMergeRecords_one_active_per_target_unique",
+      // IPE-PACK-MERGE-03 (migration 0087)
+      "packageMergeTransferGrants_one_per_reader_unique",
+      "packageMergeTransferGrants_user_target_idx",
+      "PRIMARY",
+      "wpi_episode_fk",
     ]);
+  });
+
+  it("actually checks wpi_episode_fk instead of silently skipping it (the table is listed in REQUIRED_TABLES for exactly this reason)", async () => {
+    const allButWpiEpisodeFk = REQUIRED_INDEXES.map((i) => i.index).filter((i) => i !== "wpi_episode_fk");
+    const { query } = fakeConn("camel", REQUIRED_TABLES, true, allButWpiEpisodeFk);
+    const missing = await findMissingSchemaObjects({ query });
+    expect(missing).toEqual(["index workspacePublishItems.wpi_episode_fk"]);
   });
 
   it("actually checks coupons_ownerUserId_idx instead of silently skipping it (regression: the index-presence gate only runs for tables listed in REQUIRED_TABLES)", async () => {

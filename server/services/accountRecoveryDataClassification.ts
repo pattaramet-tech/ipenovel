@@ -491,6 +491,12 @@ export const ACCOUNT_RECOVERY_USER_DATA_CLASSIFICATION: AccountRecoveryColumnCla
     reason: "The ADMIN who performed the audited merge action, not the source account's own data.",
   },
   {
+    table: "packageMergeSourceSnapshots",
+    column: "archivedByAdminId",
+    category: "deliberately_ignored",
+    reason: "Preserve the identity of the administrator who archived the source when recovering a buyer account.",
+  },
+  {
     table: "packageMergeAuditLogs",
     column: "actorAdminId",
     category: "deliberately_ignored",
@@ -676,6 +682,12 @@ export const ACCOUNT_RECOVERY_USER_DATA_CLASSIFICATION: AccountRecoveryColumnCla
     column: "userId",
     category: "deliberately_ignored",
     reason: "The per-user execution mutex row of the upgrade pipeline (P3, migration 0069) - pure infrastructure state holding no user data at all; it is never moved by recovery and is re-created on demand, exactly like the deliberately-ignored ephemeral readingLeases pointer.",
+  },
+  {
+    table: "packageMergeTransferGrants",
+    column: "userId",
+    category: "economic_hard_block",
+    reason: "A buyer's durable right to read the target of a package merge (IPE-PACK-MERGE-03, migration 0087) - a content-access right the account holds, materialized when the bought package was removed from the catalog; it is never a sale and carries no money of its own, and it is re-parented with the account like the entitlement it came from.",
   },
 
   // ---- IPE-ENGAGEMENT (P2R3B-R8A): feedback / support tickets / content

@@ -1,7 +1,8 @@
-import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
-import { getDb } from "../db";
+import { and, asc, count, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { assertAccountMergeClassifiedMutationsAllowed, getDb } from "../db";
 import { isDuplicateKeyError } from "../helpers/databaseErrorClassifier";
 import { retryEarningsDeadlock } from "./earningsDeadlockRetry";
+import { EPISODE_METADATA_COLUMNS } from "./episodeColumns";
 import {
   adminGiftEntitlements,
   cartItems,
@@ -13,17 +14,34 @@ import {
   packageChapterMappings,
   packageMergeAuditLogs,
   packageMergeRecords,
+  packageMergeSourceSnapshots,
+  packageMergeTransferGrants,
   packageUpgrades,
   purchases,
   users,
+  workspaceEditorialEpisodeStages,
+  workspacePublishItems,
 } from "../../drizzle/schema";
 import {
+  EPISODE_METADATA_KEYS,
+  EPISODE_TIMESTAMP_KEYS,
   PackageMergeError,
   assertCoverageConfirmations,
   assertMergeAllowed,
+  buildConversionFingerprint,
   buildMergeFingerprint,
+  evaluateConversion,
   evaluatePackageMerge,
+  evaluatePackageTexts,
+  isPackageRow,
+  parseDependents,
+  serializeDependents,
+  serializeEpisodeMetadata,
   sha256Text,
+  snapshotTimestamp,
+  transferRightUserIds,
+  verifySourceSnapshot,
+  type ArchiveDependents,
   type CoverageConfirmations,
   type FingerprintRow,
   type MergeEvaluation,
@@ -34,12 +52,14 @@ import {
   type PackageMergeBlocker,
   type PackageMergeWarning,
   type PackageRowInput,
+  type VerifiedSnapshot,
 } from "./packageMerge.domain";
-import { listActiveMergeParticipation } from "./packageMergeAccess";
+import { isPackageMergeTableMissing, listActiveMergeParticipation } from "./packageMergeAccess";
 import { resolveSaleMode } from "./readerService";
 
 /**
- * IPE-PACK-MERGE-01/02 - admin-only merge of two duplicate published packages.
+ * IPE-PACK-MERGE-01/02/03 - admin-only merge of two duplicate published
+ * packages, where the source is REMOVED from the catalog.
  *
  * preview  - read-only; loads every fact, evaluates the rules of
  *            packageMerge.domain.ts and returns the result - including the
@@ -49,34 +69,53 @@ import { resolveSaleMode } from "./readerService";
  *            records, reload the same facts with LOCKING reads, re-evaluate,
  *            refuse on any blocker, on a fingerprint that moved, or on an
  *            affirmation the coverage calls for that was not given (the
- *            coverage is recomputed here, never taken from the preview);
- *            then insert the record + audit row and retire the source by
- *            setting isPublished = false. Nothing else is written: no order,
- *            purchase, gift, wallet, sale, payout, progress or mapping row is
- *            touched and no notification producer runs.
- * undo     - ONE transaction under the same locks: prove the archived source is
- *            still exactly what was retired, republish it, mark the record
- *            'undone'. The derived rights end with the link; no financial row
- *            ever existed for them, so none is reversed.
+ *            coverage is recomputed here, never taken from the preview); then
+ *            insert the record, the SNAPSHOT of every column of the source
+ *            row, one TRANSFER RIGHT per source owner who lacks the target,
+ *            and remove the source: its chapter mappings (each archived with
+ *            its id) and its row. Nothing else is written: no order,
+ *            purchase, gift, wallet, sale, payout, ledger, progress or
+ *            notification row is touched, and no purchase is ever rewritten as
+ *            the target.
+ * convert  - IPE-PACK-MERGE-03. A merge made before 0087 kept its source as an
+ *            unpublished row (a "soft" merge). An administrator may turn ONE
+ *            SUCH RECORD, by id, into a physical archive: previewConvert
+ *            proves on the rows as they are now - the archived package is
+ *            still exactly what was merged, the chapters still hold, nothing
+ *            destructive would happen - and convert archives it on the
+ *            fingerprint of that preview. Nothing is converted automatically;
+ *            an unconverted soft merge keeps working, and undoing it keeps
+ *            working, exactly as before.
+ * undo     - ONE transaction under the same locks. A soft record is undone as
+ *            it always was. An archived record is restored from its snapshot:
+ *            both hashes are recomputed, the id and the label must be free
+ *            again, the row comes back with its exact id, text, times and file
+ *            handle, its mappings come back with their ids, and exactly the
+ *            transfer rights of this merge are deleted. A direct purchase or
+ *            gift of the target - before or after the merge - is never touched
+ *            and no financial row ever is.
  * history  - read-only list with the audit rows attached.
  *
  * Locking reads everywhere a decision is made: under REPEATABLE READ a plain
  * SELECT answers from the snapshot taken when the transaction started, which
  * could predate a concurrent purchase or a concurrent merge that committed
  * while this transaction waited for a lock. Inside loadFacts the merge records
- * are read BEFORE any entitlement row, the same order every other locking
- * reader of both takes (checkout, upgrade), so none of them can interleave
- * into a deadlock.
+ * are read BEFORE any grant or entitlement row, the same order every other
+ * locking reader of both takes (checkout, upgrade), so none of them can
+ * interleave into a deadlock.
  */
 
 type Handle = any;
 
 export const MERGE_CONFIRMATION = "MERGE_PACKAGE";
 export const UNDO_CONFIRMATION = "UNDO_PACKAGE_MERGE";
+export const CONVERT_CONFIRMATION = "CONVERT_PACKAGE_MERGE";
 const MAX_HISTORY = 100;
 const MAX_OTHER_PACKS = 1000;
 /** Chapter numbers listed by name in the record's summary; the counts beside them are always complete. */
 const MAX_SUMMARY_CHAPTERS = 200;
+/** Transfer rights are written in batches; a merge of a very widely bought package stays one bounded statement per batch. */
+const GRANT_INSERT_CHUNK = 500;
 
 function maybeLock<T>(query: T, lock: boolean): T {
   return lock ? ((query as any).for("update") as T) : query;
@@ -94,6 +133,25 @@ function priceText(price: unknown): string {
 
 function isTrue(value: unknown): boolean {
   return value === true || value === 1;
+}
+
+/** A UNIX_TIMESTAMP the database answered: a whole second, or null. Anything else is refused rather than guessed. */
+function epochOf(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  const epoch = Number(value);
+  return Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : null;
+}
+
+/** InnoDB refusing a row because another table still references it (1451) or a child row with no parent (1452). */
+function isForeignKeyRefusal(error: unknown): boolean {
+  let current: any = error;
+  for (let depth = 0; current != null && typeof current === "object" && depth < 4; depth += 1) {
+    if (current?.errno === 1451 || current?.errno === 1452 || current?.code === "ER_ROW_IS_REFERENCED_2" || current?.code === "ER_NO_REFERENCED_ROW_2") {
+      return true;
+    }
+    current = current?.cause;
+  }
+  return false;
 }
 
 export interface PackageFactsView {
@@ -135,17 +193,32 @@ function fingerprintRow(row: PackageRowInput): FingerprintRow {
   };
 }
 
+/** A chapter-mapping row as the archive reads it: complete, with its epoch. */
+interface MappingRow {
+  id: number;
+  novelId: number;
+  packageEpisodeId: number;
+  chapterEpisodeId: number;
+  sortOrder: number;
+  derivation: string;
+  createdAtEpoch: number | null;
+}
+
 interface MergeFacts {
   latestMergeId: number;
   novelId: number | null;
   source: PackageRowInput | null;
   target: PackageRowInput | null;
-  mappings: { source: number[]; target: number[]; sourceMappedAsChapter: boolean; targetMappedAsChapter: boolean };
+  /** Every mapping row of both packages, complete. */
+  mappingRows: MappingRow[];
+  mappings: { source: number[]; target: number[]; sourceMappedAsChapter: boolean; targetMappedAsChapter: boolean; invalidChapters?: boolean };
   owners: { source: OwnershipChannel; target: OwnershipChannel };
   commerce: { pendingOrders: number; pendingUpgrades: number; cartLines: number };
   merges: { sourceActive: boolean; targetActive: boolean };
+  /** IPE-PACK-MERGE-03 - Writer Studio rows naming the source. */
+  editorial: { stages: number; publishItems: number };
   otherPacks: Array<{ id: number; episodeNumber: string }>;
-  /** How the two packages take part in an active merge. */
+  /** How each of the two packages takes part in an active merge. */
   participation: Map<number, MergeParticipation>;
 }
 
@@ -169,6 +242,25 @@ async function loadEpisodeRows(handle: Handle, ids: number[], lock: boolean): Pr
       .from(episodes)
       .where(inArray(episodes.id, ids))
       .orderBy(asc(episodes.id)),
+    lock
+  );
+}
+
+/** Every column of one episode row - the text included - plus the epoch of each of its timestamps. */
+async function loadFullEpisodeRow(handle: Handle, id: number, lock: boolean) {
+  return maybeLock(
+    handle
+      .select({
+        ...EPISODE_METADATA_COLUMNS,
+        content: episodes.content,
+        publishedAtEpoch: sql<number | null>`unix_timestamp(${episodes.publishedAt})`,
+        firstPublishedAtEpoch: sql<number | null>`unix_timestamp(${episodes.firstPublishedAt})`,
+        createdAtEpoch: sql<number | null>`unix_timestamp(${episodes.createdAt})`,
+        updatedAtEpoch: sql<number | null>`unix_timestamp(${episodes.updatedAt})`,
+      })
+      .from(episodes)
+      .where(eq(episodes.id, id))
+      .limit(1),
     lock
   );
 }
@@ -244,6 +336,28 @@ async function liveCommerceOf(handle: Handle, sourceId: number, targetId: number
   return { pendingOrders: pending.length, pendingUpgrades, cartLines: cartRows.length };
 }
 
+/**
+ * IPE-PACK-MERGE-03 - the Writer Studio rows that name the source. A stage
+ * row holds wees_episode_fk (ON DELETE NO ACTION): the removal would fail. A
+ * publish-run item holds wpi_episode_fk (ON DELETE SET NULL): the removal
+ * would silently detach it. Either is a blocker, read on the index each
+ * table has on the episode id, so a merge locks that range only.
+ */
+async function editorialFlowOf(handle: Handle, sourceId: number, lock: boolean): Promise<{ stages: number; publishItems: number }> {
+  if (sourceId === null || sourceId === undefined) return { stages: 0, publishItems: 0 };
+  const stages: Array<{ id: number }> = await maybeLock(
+    handle.select({ id: workspaceEditorialEpisodeStages.id }).from(workspaceEditorialEpisodeStages)
+      .where(eq(workspaceEditorialEpisodeStages.episodeId, sourceId)).limit(1),
+    lock
+  );
+  const publishItems: Array<{ id: number }> = await maybeLock(
+    handle.select({ id: workspacePublishItems.id }).from(workspacePublishItems)
+      .where(eq(workspacePublishItems.episodeId, sourceId)).limit(1),
+    lock
+  );
+  return { stages: stages.length, publishItems: publishItems.length };
+}
+
 /** Other published packages of the novel - label metadata only, never text. */
 async function otherPackagesOf(handle: Handle, novelId: number, excludeIds: number[]): Promise<Array<{ id: number; episodeNumber: string }>> {
   const candidates: Array<{ id: number; episodeNumber: string; saleMode: string | null; fileUrl: string | null }> = await handle
@@ -261,6 +375,22 @@ async function otherPackagesOf(handle: Handle, novelId: number, excludeIds: numb
     .map((row) => ({ id: row.id, episodeNumber: row.episodeNumber }));
 }
 
+// Mapping rows carry no chapter FK. Two equal sets of dangling ids do not
+// prove that a reader still has the chapters after a merge or an Undo.
+async function validMappingChapters(
+  handle: Handle, novelId: number | null,
+  rows: ReadonlyArray<{novelId: number; chapterEpisodeId: number}>, lock: boolean
+): Promise<boolean> {
+  if (rows.length === 0) return true;
+  if (novelId === null || rows.some(r => r.novelId !== novelId)) return false;
+  const ids = Array.from(new Set(rows.map(r => r.chapterEpisodeId))).sort((a, b) => a - b);
+  const chapters: { id: number; novelId: number; saleMode: string }[] = await maybeLock(
+    handle.select({id: episodes.id, novelId: episodes.novelId, saleMode: episodes.saleMode})
+      .from(episodes).where(inArray(episodes.id, ids)).orderBy(episodes.id), lock
+  );
+  return chapters.length === ids.length && chapters.every(c => c.novelId === novelId && c.saleMode === "chapter");
+}
+
 async function loadFacts(handle: Handle, sourceId: number, targetId: number, options: { lock: boolean }): Promise<MergeFacts> {
   const lock = options.lock;
   const rows = await loadEpisodeRows(handle, [sourceId, targetId], lock);
@@ -269,14 +399,21 @@ async function loadFacts(handle: Handle, sourceId: number, targetId: number, opt
   const target = byId.get(targetId) ?? null;
   const novelId = source?.novelId ?? target?.novelId ?? null;
 
-  // Merge records first, before any entitlement row - see the module comment.
+  // Merge records first, before any grant or entitlement row - see the module comment.
   const participation = await listActiveMergeParticipation([sourceId, targetId], handle, { lock });
 
-  const mappingRows: Array<{ packageEpisodeId: number; chapterEpisodeId: number }> = await maybeLock(
+  // The complete rows: an archive removes the source's mappings by id and
+  // puts them back by id, so nothing less than the whole row is read here.
+  const mappingRows: MappingRow[] = await maybeLock(
     handle
       .select({
+        id: packageChapterMappings.id,
+        novelId: packageChapterMappings.novelId,
         packageEpisodeId: packageChapterMappings.packageEpisodeId,
         chapterEpisodeId: packageChapterMappings.chapterEpisodeId,
+        sortOrder: packageChapterMappings.sortOrder,
+        derivation: packageChapterMappings.derivation,
+        createdAtEpoch: sql<number | null>`unix_timestamp(${packageChapterMappings.createdAt})`,
       })
       .from(packageChapterMappings)
       .where(
@@ -284,6 +421,9 @@ async function loadFacts(handle: Handle, sourceId: number, targetId: number, opt
       ),
     lock
   );
+
+  const invalidChapters = !(await validMappingChapters(handle, novelId, mappingRows, lock));
+  const editorial = source ? await editorialFlowOf(handle, sourceId, lock) : { stages: 0, publishItems: 0 };
 
   // Commerce before the owners: a pending order is a blocker that throws here,
   // and the transaction then never holds an entitlement lock while it waits
@@ -313,9 +453,11 @@ async function loadFacts(handle: Handle, sourceId: number, targetId: number, opt
     novelId,
     source,
     target,
+    mappingRows,
     mappings: {
       source: mappingRows.filter((row) => row.packageEpisodeId === sourceId).map((row) => row.chapterEpisodeId),
       target: mappingRows.filter((row) => row.packageEpisodeId === targetId).map((row) => row.chapterEpisodeId),
+      ...(invalidChapters ? { invalidChapters: true } : {}),
       sourceMappedAsChapter: mappingRows.some((row) => row.chapterEpisodeId === sourceId),
       targetMappedAsChapter: mappingRows.some((row) => row.chapterEpisodeId === targetId),
     },
@@ -325,6 +467,7 @@ async function loadFacts(handle: Handle, sourceId: number, targetId: number, opt
       sourceActive: participation.has(sourceId),
       targetActive: participation.has(targetId),
     },
+    editorial,
     otherPacks,
     latestMergeId: last?.id ?? 0,
     participation,
@@ -342,6 +485,7 @@ function fingerprintOf(actorAdminId: number, facts: MergeFacts, evaluation: Merg
     mappings: facts.mappings,
     owners: { source: facts.owners.source, target: facts.owners.target, overlap: evaluation.effect?.overlapIds ?? [] },
     commerce: facts.commerce,
+    editorial: facts.editorial,
     coverage: evaluation.coverage,
   };
   return buildMergeFingerprint(input);
@@ -362,6 +506,8 @@ export interface PackageMergePreview {
   mappings: MergeFacts["mappings"];
   commerce: MergeFacts["commerce"];
   merges: MergeFacts["merges"];
+  /** IPE-PACK-MERGE-03: what removing the source would take with it. */
+  archive: { mappingsRemoved: number; stageRows: number; publishRunRows: number };
 }
 
 /** Read-only. Safe to call as often as the administrator changes the selection. */
@@ -388,6 +534,11 @@ export async function previewPackageMerge(
     mappings: facts.mappings,
     commerce: facts.commerce,
     merges: facts.merges,
+    archive: {
+      mappingsRemoved: facts.mappingRows.filter((row) => row.packageEpisodeId === input.sourceEpisodeId).length,
+      stageRows: facts.editorial.stages,
+      publishRunRows: facts.editorial.publishItems,
+    },
   };
 }
 
@@ -444,7 +595,7 @@ function coverageSummaryOf(coverage: PackageCoverage | null) {
   };
 }
 
-function executedSummaryOf(facts: MergeFacts, evaluation: MergeEvaluation): string {
+function executedSummaryOf(facts: MergeFacts, evaluation: MergeEvaluation) {
   const coverage = evaluation.coverage;
   return JSON.stringify({
     sourceEpisodeId: facts.source?.id ?? null,
@@ -482,11 +633,19 @@ export interface PackageMergeRecordView {
   targetEpisodeId: number;
   status: "active" | "undone";
   sourceEpisodeNumber: string;
+  /** The original title of the source package, from its snapshot; null for a soft merge, which still has its row. */
+  sourceTitle: string | null;
+  /** IPE-PACK-MERGE-03: true when the source row was removed and is held in a snapshot. */
+  archived: boolean;
+  /** Transfer rights the archive wrote for this merge; 0 once it is undone. */
+  transferGrants: number;
   executedSummary: Record<string, unknown>;
   executedAt: Date | string;
   undoneAt: Date | string | null;
   mergedBy: { actorAdminId: number; reason: string; at: Date | string } | null;
   undoneBy: { actorAdminId: number; reason: string; at: Date | string } | null;
+  /** The administrator who turned a soft merge into a physical archive, and when. */
+  convertedBy: { actorAdminId: number; reason: string; at: Date | string } | null;
 }
 
 const RECORD_COLUMNS = {
@@ -501,12 +660,57 @@ const RECORD_COLUMNS = {
   undoneAt: packageMergeRecords.undoneAt,
 };
 
+/** A read of what migration 0087 added: on a database that predates it, nothing of it can exist. */
+async function readOrAbsentBefore0087<T>(read: () => Promise<T>, absent: T): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    if (isPackageMergeTableMissing(error)) return absent;
+    throw error;
+  }
+}
+
+/**
+ * What IPE-PACK-MERGE-03 added to each record, read by record id after the
+ * records themselves: the title its snapshot keeps - so the history can name
+ * an archived package, whose row is gone - and how many transfer rights it
+ * holds. A title and a count, never a reader id or package text.
+ */
+async function archiveFactsOf(handle: Handle, recordIds: number[]): Promise<{ titles: Map<number, string>; grants: Map<number, number> }> {
+  if (recordIds.length === 0) return { titles: new Map(), grants: new Map() };
+  const snapshots: Array<{ mergeRecordId: number; sourceTitle: string }> = await readOrAbsentBefore0087(
+    () => handle
+      .select({ mergeRecordId: packageMergeSourceSnapshots.mergeRecordId, sourceTitle: packageMergeSourceSnapshots.sourceTitle })
+      .from(packageMergeSourceSnapshots)
+      .where(inArray(packageMergeSourceSnapshots.mergeRecordId, recordIds)),
+    []
+  );
+  const grantCounts: Array<{ mergeRecordId: number; granted: number }> = await readOrAbsentBefore0087(
+    () => handle
+      .select({ mergeRecordId: packageMergeTransferGrants.mergeRecordId, granted: count() })
+      .from(packageMergeTransferGrants)
+      .where(inArray(packageMergeTransferGrants.mergeRecordId, recordIds))
+      .groupBy(packageMergeTransferGrants.mergeRecordId),
+    []
+  );
+  return {
+    titles: new Map(snapshots.map((row) => [row.mergeRecordId, row.sourceTitle])),
+    grants: new Map(grantCounts.map((row) => [row.mergeRecordId, Number(row.granted)])),
+  };
+}
+
 async function readRecords(handle: Handle, where: any, limit: number, lock: boolean): Promise<PackageMergeRecordView[]> {
   const records: Array<any> = await maybeLock(
-    handle.select(RECORD_COLUMNS).from(packageMergeRecords).where(where).orderBy(desc(packageMergeRecords.id)).limit(limit),
+    handle
+      .select(RECORD_COLUMNS)
+      .from(packageMergeRecords)
+      .where(where)
+      .orderBy(desc(packageMergeRecords.id))
+      .limit(limit),
     lock
   );
   if (records.length === 0) return [];
+  const recordIds = records.map((record) => record.id);
   const audits: Array<any> = await handle
     .select({
       mergeRecordId: packageMergeAuditLogs.mergeRecordId,
@@ -516,7 +720,7 @@ async function readRecords(handle: Handle, where: any, limit: number, lock: bool
       createdAt: packageMergeAuditLogs.createdAt,
     })
     .from(packageMergeAuditLogs)
-    .where(inArray(packageMergeAuditLogs.mergeRecordId, records.map((record) => record.id)))
+    .where(inArray(packageMergeAuditLogs.mergeRecordId, recordIds))
     .orderBy(asc(packageMergeAuditLogs.id));
   const auditsByRecord = new Map<number, any[]>();
   for (const audit of audits) {
@@ -524,10 +728,12 @@ async function readRecords(handle: Handle, where: any, limit: number, lock: bool
     list.push(audit);
     auditsByRecord.set(audit.mergeRecordId, list);
   }
+  const archive = await archiveFactsOf(handle, recordIds);
   return records.map((record) => {
     const rows = auditsByRecord.get(record.id) ?? [];
     const merged = rows.find((row) => row.action === "merged") ?? null;
     const undone = rows.find((row) => row.action === "undone") ?? null;
+    const converted = rows.find((row) => row.action === "converted") ?? null;
     return {
       id: record.id,
       novelId: record.novelId,
@@ -535,11 +741,16 @@ async function readRecords(handle: Handle, where: any, limit: number, lock: bool
       targetEpisodeId: record.targetEpisodeId,
       status: record.status,
       sourceEpisodeNumber: record.sourceEpisodeNumber,
+      sourceTitle: archive.titles.get(record.id) ?? null,
+      // Archived means a snapshot row exists for this record - its key, never its text.
+      archived: archive.titles.has(record.id),
+      transferGrants: archive.grants.get(record.id) ?? 0,
       executedSummary: parsedSummary(record),
       executedAt: record.executedAt,
       undoneAt: record.undoneAt,
       mergedBy: merged ? { actorAdminId: merged.actorAdminId, reason: merged.reason, at: merged.createdAt } : null,
       undoneBy: undone ? { actorAdminId: undone.actorAdminId, reason: undone.reason, at: undone.createdAt } : null,
+      convertedBy: converted ? { actorAdminId: converted.actorAdminId, reason: converted.reason, at: converted.createdAt } : null,
     };
   });
 }
@@ -547,6 +758,162 @@ async function readRecords(handle: Handle, where: any, limit: number, lock: bool
 function affectedRowsOf(result: any): number | null {
   const value = result?.[0]?.affectedRows ?? result?.affectedRows;
   return typeof value === "number" ? value : null;
+}
+
+// ---------------------------------------------------------------------------
+// IPE-PACK-MERGE-03: the archive itself
+// ---------------------------------------------------------------------------
+
+/** What is written about the source when it is removed. */
+interface SourceSnapshotValues {
+  sourceEpisodeId: number;
+  novelId: number;
+  sourceTitle: string;
+  sourceEpisodeNumber: string;
+  fileUrl: string | null;
+  metadataJson: string;
+  metadataSha256: string;
+  content: string;
+  contentSha256: string;
+  contentLength: number;
+  dependentsJson: string;
+  dependentsSha256: string;
+  restoreIsPublished: boolean;
+  archivedByAdminId: number;
+  archivedAt: Date;
+}
+
+/**
+ * The snapshot of a source row: every column but the text as canonical JSON
+ * with the database's own epoch for each timestamp, the text itself, and the
+ * rows that are removed with it. `restoreIsPublished` is true for every
+ * archive - the one a converted soft merge keeps is false only because the
+ * soft merge itself set it, and undo gives the package back on sale.
+ */
+function snapshotValuesOf(
+  fullRow: Record<string, any>,
+  mappingRows: MappingRow[],
+  actorAdminId: number
+): SourceSnapshotValues {
+  const metadataRow: Record<string, unknown> = {};
+  for (const key of EPISODE_METADATA_KEYS) metadataRow[key] = fullRow[key];
+  // The database's own epoch for each timestamp, read beside the row.
+  const epochs: Record<string, number | null> = {
+    publishedAt: epochOf(fullRow.publishedAtEpoch),
+    firstPublishedAt: epochOf(fullRow.firstPublishedAtEpoch),
+    createdAt: epochOf(fullRow.createdAtEpoch),
+    updatedAt: epochOf(fullRow.updatedAtEpoch),
+  };
+  // A time the database did not state as a whole second is never stored as
+  // "no time" - that would put the package back without one of its dates. The
+  // archive is refused before anything is written; the four columns are
+  // plain TIMESTAMPs, so this is a guard against a future column type.
+  for (const key of EPISODE_TIMESTAMP_KEYS) {
+    if (fullRow[key] !== null && fullRow[key] !== undefined && epochs[key] === null) {
+      throw new PackageMergeError("SOURCE_SNAPSHOT_UNAVAILABLE");
+    }
+  }
+  const metadataJson = serializeEpisodeMetadata(metadataRow, epochs);
+  const content: string = fullRow.content ?? "";
+  const dependents: ArchiveDependents = {
+    version: 1,
+    mappings: mappingRows.map((row) => ({
+      id: row.id,
+      novelId: row.novelId,
+      packageEpisodeId: row.packageEpisodeId,
+      chapterEpisodeId: row.chapterEpisodeId,
+      sortOrder: row.sortOrder,
+      derivation: row.derivation,
+      createdAt: row.createdAtEpoch === null ? null : { epoch: row.createdAtEpoch, iso: new Date(row.createdAtEpoch * 1000).toISOString() },
+    })),
+  };
+  const dependentsJson = serializeDependents(dependents);
+  return {
+    sourceEpisodeId: fullRow.id,
+    novelId: fullRow.novelId,
+    sourceTitle: fullRow.title,
+    sourceEpisodeNumber: fullRow.episodeNumber,
+    fileUrl: fullRow.fileUrl ?? null,
+    metadataJson,
+    metadataSha256: sha256Text(metadataJson),
+    content,
+    contentSha256: sha256Text(content),
+    contentLength: content.length,
+    dependentsJson,
+    dependentsSha256: sha256Text(dependentsJson),
+    restoreIsPublished: true,
+    archivedByAdminId: actorAdminId,
+    archivedAt: new Date(),
+  };
+}
+
+/** The restored row: every column from the snapshot, timestamps through FROM_UNIXTIME so no time zone is involved. */
+function restoredEpisodeValues(verified: VerifiedSnapshot, restoreIsPublished: boolean): Record<string, unknown> {
+  const values: Record<string, unknown> = {};
+  for (const key of EPISODE_METADATA_KEYS) {
+    if ((EPISODE_TIMESTAMP_KEYS as readonly string[]).includes(key)) {
+      const stamp = snapshotTimestamp(verified.metadata[key]);
+      values[key] = stamp ? sql`from_unixtime(${stamp.epoch})` : null;
+      continue;
+    }
+    const value = verified.metadata[key];
+    values[key] = (EPISODE_METADATA_COLUMNS as Record<string, any>)[key]?.dataType === "boolean" ? value === 1 || value === true : value;
+  }
+  values.isPublished = restoreIsPublished;
+  // A row that comes back on sale gets its first-published marker only if it
+  // never had one - the rule of every publish path, and of the soft undo.
+  if (restoreIsPublished && values.firstPublishedAt === null) values.firstPublishedAt = sql`now()`;
+  values.content = verified.content;
+  return values;
+}
+
+/**
+ * Removes the source in the caller's transaction, after every rule held:
+ * the snapshot is written FIRST (nothing is removed before every column of
+ * the row is recoverable), then one transfer right per source owner who
+ * lacks the target, then the mappings the package held, then the row. Each
+ * statement is checked: a count that is not what was proven rolls the whole
+ * transaction back.
+ */
+async function archiveSource(
+  tx: Handle,
+  recordId: number,
+  targetId: number,
+  snapshot: SourceSnapshotValues,
+  mappingRows: MappingRow[],
+  grantUserIds: number[]
+): Promise<{ grants: number; mappingsRemoved: number }> {
+  if (grantUserIds.length) await assertAccountMergeClassifiedMutationsAllowed(grantUserIds, tx);
+  await tx.insert(packageMergeSourceSnapshots).values({ mergeRecordId: recordId, ...snapshot });
+
+  for (let offset = 0; offset < grantUserIds.length; offset += GRANT_INSERT_CHUNK) {
+    await tx.insert(packageMergeTransferGrants).values(
+      grantUserIds.slice(offset, offset + GRANT_INSERT_CHUNK).map((userId) => ({
+        mergeRecordId: recordId,
+        userId,
+        novelId: snapshot.novelId,
+        sourceEpisodeId: snapshot.sourceEpisodeId,
+        targetEpisodeId: targetId,
+      }))
+    );
+  }
+
+  if (mappingRows.length > 0) {
+    const unmapped = await tx.delete(packageChapterMappings).where(eq(packageChapterMappings.packageEpisodeId, snapshot.sourceEpisodeId));
+    if (affectedRowsOf(unmapped) !== mappingRows.length) throw new PackageMergeError("PREVIEW_STALE");
+  }
+
+  try {
+    const removed = await tx.delete(episodes).where(eq(episodes.id, snapshot.sourceEpisodeId));
+    if (affectedRowsOf(removed) !== 1) throw new PackageMergeError("PREVIEW_STALE");
+  } catch (error) {
+    // The database itself refusing the removal - a Writer Studio row that
+    // named the package between the proof and this statement. Nothing has
+    // been lost: the transaction rolls back whole.
+    if (isForeignKeyRefusal(error)) throw new PackageMergeError("SOURCE_IN_EDITORIAL_FLOW");
+    throw error;
+  }
+  return { grants: grantUserIds.length, mappingsRemoved: mappingRows.length };
 }
 
 export interface ExecutePackageMergeInput {
@@ -562,7 +929,7 @@ export interface ExecutePackageMergeInput {
 }
 
 /**
- * Retires the source package into the target. Idempotent: a request that
+ * Removes the source package into the target. Idempotent: a request that
  * arrives after the merge was done - a retry, a double click, or a concurrent
  * call - finds the active record for this exact pair under the locks and
  * returns it with alreadyMerged = true instead of writing anything. The UNIQUE
@@ -618,6 +985,18 @@ export async function executePackageMerge(
       contentChange: input.confirmContentChange === true,
     });
 
+    // Every column of the row, under the same lock the decision was made on,
+    // and the snapshot built from it - BEFORE the first write, so a row that
+    // cannot be archived whole is refused with nothing written at all.
+    const [fullRow] = await loadFullEpisodeRow(tx, sourceId, true);
+    if (!fullRow || fullRow.id !== sourceId) throw new PackageMergeError("PREVIEW_STALE");
+
+    // The mappings the package holds go with it; they are identical to the
+    // target's (UNSAFE_MAPPINGS otherwise), so every source owner still reads
+    // those chapters - through the target.
+    const sourceMappings = facts.mappingRows.filter((row) => row.packageEpisodeId === sourceId);
+    const snapshot = snapshotValuesOf(fullRow, sourceMappings, actorAdminId);
+
     let recordId: number;
     try {
       const inserted = await tx.insert(packageMergeRecords).values({
@@ -640,13 +1019,7 @@ export async function executePackageMerge(
     }
     if (!Number.isInteger(recordId) || recordId <= 0) throw new PackageMergeError("PREVIEW_STALE");
 
-    // Soft delete of the source: unpublished, nothing else. publishedAt and
-    // firstPublishedAt stay as they were - the row and its history are kept.
-    const retired = await tx
-      .update(episodes)
-      .set({ isPublished: false })
-      .where(and(eq(episodes.id, sourceId), eq(episodes.isPublished, true)));
-    if (affectedRowsOf(retired) !== 1) throw new PackageMergeError("PREVIEW_STALE");
+    const archived = await archiveSource(tx, recordId, targetId, snapshot, sourceMappings, transferRightUserIds(facts.owners.source, facts.owners.target));
 
     await tx.insert(packageMergeAuditLogs).values({
       mergeRecordId: recordId,
@@ -671,11 +1044,302 @@ export async function executePackageMerge(
               contentChange: evaluation.coverage.requiresContentConfirmation,
             }
           : null,
+        // What the archive wrote and removed - counts only, never a reader id or package text.
+        archive: {
+          transferGrants: archived.grants,
+          mappingsRemoved: archived.mappingsRemoved,
+          sourceRowRemoved: true,
+          snapshotSha256: snapshot.metadataSha256,
+        },
       }),
     });
 
     const [record] = await readRecords(tx, eq(packageMergeRecords.id, recordId), 1, false);
     return { record, alreadyMerged: false };
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// IPE-PACK-MERGE-03: conversion of a soft merge into a physical archive
+// ---------------------------------------------------------------------------
+
+/** The merge record a conversion works on, as the service reads it. */
+interface StoredRecord {
+  id: number;
+  novelId: number;
+  sourceEpisodeId: number;
+  targetEpisodeId: number;
+  status: "active" | "undone";
+  sourceEpisodeNumber: string;
+  sourceContentSha256: string;
+  targetContentSha256: string;
+}
+
+async function loadStoredRecord(handle: Handle, recordId: number, lock: boolean): Promise<StoredRecord | null> {
+  const [stored] = await maybeLock(
+    handle
+      .select({
+        id: packageMergeRecords.id,
+        novelId: packageMergeRecords.novelId,
+        sourceEpisodeId: packageMergeRecords.sourceEpisodeId,
+        targetEpisodeId: packageMergeRecords.targetEpisodeId,
+        status: packageMergeRecords.status,
+        sourceEpisodeNumber: packageMergeRecords.sourceEpisodeNumber,
+        sourceContentSha256: packageMergeRecords.sourceContentSha256,
+        targetContentSha256: packageMergeRecords.targetContentSha256,
+      })
+      .from(packageMergeRecords)
+      .where(eq(packageMergeRecords.id, recordId))
+      .limit(1),
+    lock
+  );
+  return stored ?? null;
+}
+
+/** Whether a record holds a snapshot - by its key alone, never the text. */
+async function hasSnapshot(handle: Handle, recordId: number, lock: boolean): Promise<boolean> {
+  const [row] = await maybeLock(
+    handle
+      .select({ mergeRecordId: packageMergeSourceSnapshots.mergeRecordId })
+      .from(packageMergeSourceSnapshots)
+      .where(eq(packageMergeSourceSnapshots.mergeRecordId, recordId))
+      .limit(1),
+    lock
+  );
+  return row !== undefined;
+}
+
+/** The whole snapshot of one record, by record id - for undo, which restores from it. */
+async function loadSnapshot(handle: Handle, recordId: number, lock: boolean) {
+  const [snapshot] = await maybeLock(
+    handle
+      .select({
+        mergeRecordId: packageMergeSourceSnapshots.mergeRecordId,
+        sourceEpisodeId: packageMergeSourceSnapshots.sourceEpisodeId,
+        novelId: packageMergeSourceSnapshots.novelId,
+        metadataJson: packageMergeSourceSnapshots.metadataJson,
+        metadataSha256: packageMergeSourceSnapshots.metadataSha256,
+        content: packageMergeSourceSnapshots.content,
+        contentSha256: packageMergeSourceSnapshots.contentSha256,
+        dependentsJson: packageMergeSourceSnapshots.dependentsJson,
+        dependentsSha256: packageMergeSourceSnapshots.dependentsSha256,
+        restoreIsPublished: packageMergeSourceSnapshots.restoreIsPublished,
+      })
+      .from(packageMergeSourceSnapshots)
+      .where(eq(packageMergeSourceSnapshots.mergeRecordId, recordId))
+      .limit(1),
+    lock
+  );
+  return snapshot ?? null;
+}
+
+export interface PackageConversionPreview {
+  fingerprint: string | null;
+  canConvert: boolean;
+  /** True when the record has already been archived - a replay of a conversion reads this and writes nothing. */
+  alreadyArchived: boolean;
+  confirmation: typeof CONVERT_CONFIRMATION;
+  record: PackageMergeRecordView | null;
+  blockers: PackageMergeBlocker[];
+  warnings: PackageMergeWarning[];
+  source: PackageFactsView | null;
+  target: PackageFactsView | null;
+  coverage: PackageCoverage | null;
+  comparison: ReturnType<typeof evaluatePackageTexts>["comparison"] | null;
+  ownership: MergeEvaluation["effect"];
+  mappings: MergeFacts["mappings"];
+  commerce: MergeFacts["commerce"];
+  archive: { mappingsRemoved: number; stageRows: number; publishRunRows: number };
+}
+
+function conversionFingerprintOf(actorAdminId: number, stored: StoredRecord, facts: MergeFacts, evaluation: ReturnType<typeof evaluateConversion>): string | null {
+  if (!facts.novelId || !facts.source || !facts.target) return null;
+  return buildConversionFingerprint({
+    recordId: stored.id,
+    actorAdminId,
+    novelId: facts.novelId,
+    source: fingerprintRow(facts.source),
+    target: fingerprintRow(facts.target),
+    mappings: facts.mappings,
+    owners: { source: facts.owners.source, target: facts.owners.target, overlap: evaluation.effect?.overlapIds ?? [] },
+    commerce: facts.commerce,
+    editorial: facts.editorial,
+    coverage: evaluation.coverage,
+  });
+}
+
+/**
+ * Read-only. May this soft merge be turned into a physical archive? Proven on
+ * the rows as they are now, with the merge's own rules plus the proof that the
+ * archived package is still exactly what was merged. An already archived
+ * record answers alreadyArchived and needs nothing else.
+ */
+export async function previewConvertPackageMerge(
+  input: { mergeRecordId: number },
+  actorAdminId: number
+): Promise<PackageConversionPreview> {
+  if (!Number.isSafeInteger(input.mergeRecordId) || input.mergeRecordId <= 0) throw new PackageMergeError("RECORD_NOT_FOUND");
+  const database = await getDb();
+  if (!database) throw new PackageMergeError("DATABASE_UNAVAILABLE");
+
+  const [record] = await readRecords(database, eq(packageMergeRecords.id, input.mergeRecordId), 1, false);
+  if (!record) throw new PackageMergeError("RECORD_NOT_FOUND");
+  if (record.status !== "active") throw new PackageMergeError("RECORD_NOT_ACTIVE");
+  const stored = await loadStoredRecord(database, input.mergeRecordId, false);
+  if (!stored) throw new PackageMergeError("RECORD_NOT_FOUND");
+
+  const empty = {
+    record,
+    confirmation: CONVERT_CONFIRMATION as typeof CONVERT_CONFIRMATION,
+    blockers: [] as PackageMergeBlocker[],
+    warnings: [] as PackageMergeWarning[],
+    coverage: null,
+    comparison: null,
+    ownership: null,
+    archive: { mappingsRemoved: 0, stageRows: 0, publishRunRows: 0 },
+  };
+  if (record.archived) {
+    return { ...empty, fingerprint: null, canConvert: false, alreadyArchived: true, source: null, target: null, mappings: { source: [], target: [], sourceMappedAsChapter: false, targetMappedAsChapter: false }, commerce: { pendingOrders: 0, pendingUpgrades: 0, cartLines: 0 } };
+  }
+
+  const facts = await loadFacts(database, stored.sourceEpisodeId, stored.targetEpisodeId, { lock: false });
+  const evaluation = evaluateConversion({
+    record: stored,
+    source: facts.source,
+    target: facts.target,
+    mappings: facts.mappings,
+    owners: facts.owners,
+    commerce: facts.commerce,
+    editorial: facts.editorial,
+    chained: Array.from(facts.participation.values()).some((entry) => entry.recordId !== stored.id),
+  });
+  return {
+    ...empty,
+    fingerprint: conversionFingerprintOf(actorAdminId, stored, facts, evaluation),
+    canConvert: evaluation.blockers.length === 0,
+    alreadyArchived: false,
+    blockers: evaluation.blockers,
+    warnings: evaluation.warnings,
+    source: factsView(facts.source),
+    target: factsView(facts.target),
+    coverage: evaluation.coverage,
+    comparison: evaluation.comparison,
+    ownership: evaluation.effect,
+    mappings: facts.mappings,
+    commerce: facts.commerce,
+    archive: {
+      mappingsRemoved: facts.mappingRows.filter((row) => row.packageEpisodeId === stored.sourceEpisodeId).length,
+      stageRows: facts.editorial.stages,
+      publishRunRows: facts.editorial.publishItems,
+    },
+  };
+}
+
+export interface ConvertPackageMergeInput {
+  mergeRecordId: number;
+  fingerprint: string;
+  reason: string;
+  confirmation: string;
+  confirmExpansion?: boolean;
+  confirmContentChange?: boolean;
+}
+
+/**
+ * Turns ONE soft merge, by id and on its preview's fingerprint, into a
+ * physical archive - inside one transaction, under the same locks as a merge.
+ * Idempotent: a replay finds the snapshot and returns alreadyConverted.
+ *
+ * Nothing is converted by a migration or in bulk. The record keeps its id and
+ * its summary; a 'converted' audit row is added beside its 'merged' row.
+ */
+export async function convertPackageMerge(
+  input: ConvertPackageMergeInput,
+  actorAdminId: number
+): Promise<{ record: PackageMergeRecordView; alreadyConverted: boolean }> {
+  if (input.confirmation !== CONVERT_CONFIRMATION) throw new PackageMergeError("CONFIRMATION_REQUIRED");
+  if (!Number.isSafeInteger(input.mergeRecordId) || input.mergeRecordId <= 0) throw new PackageMergeError("RECORD_NOT_FOUND");
+  if (!/^[a-f0-9]{64}$/.test(input.fingerprint)) throw new PackageMergeError("PREVIEW_STALE");
+
+  const database = await getDb();
+  if (!database) throw new PackageMergeError("DATABASE_UNAVAILABLE");
+
+  // Only to learn which rows to lock; everything below is re-read under lock.
+  const located = await loadStoredRecord(database, input.mergeRecordId, false);
+  if (!located) throw new PackageMergeError("RECORD_NOT_FOUND");
+
+  return retryEarningsDeadlock(() => database.transaction(async (tx: Handle) => {
+    await lockMergeScope(tx, actorAdminId, [located.sourceEpisodeId, located.targetEpisodeId]);
+
+    const facts = await loadFacts(tx, located.sourceEpisodeId, located.targetEpisodeId, { lock: true });
+    const stored = await loadStoredRecord(tx, input.mergeRecordId, true);
+    if (!stored) throw new PackageMergeError("RECORD_NOT_FOUND");
+    if (stored.status !== "active") throw new PackageMergeError("RECORD_NOT_ACTIVE");
+
+    // Replay: the record was archived already, by this request or another.
+    if (await hasSnapshot(tx, stored.id, true)) {
+      const [record] = await readRecords(tx, eq(packageMergeRecords.id, stored.id), 1, false);
+      if (record) return { record, alreadyConverted: true };
+    }
+
+    const evaluation = evaluateConversion({
+      record: stored,
+      source: facts.source,
+      target: facts.target,
+      mappings: facts.mappings,
+      owners: facts.owners,
+      commerce: facts.commerce,
+      editorial: facts.editorial,
+      chained: Array.from(facts.participation.values()).some((entry) => entry.recordId !== stored.id),
+    });
+    if (evaluation.blockers.length > 0) throw new PackageMergeError(evaluation.blockers[0].code);
+
+    const fingerprint = conversionFingerprintOf(actorAdminId, stored, facts, evaluation);
+    if (!fingerprint || fingerprint !== input.fingerprint) throw new PackageMergeError("PREVIEW_STALE");
+    assertCoverageConfirmations(evaluation.coverage, {
+      expansion: input.confirmExpansion === true,
+      contentChange: input.confirmContentChange === true,
+    });
+
+    // Every column of the row, under the same lock the decision was made on,
+    // and the snapshot built from it - before the archive's first write, so a
+    // row that cannot be archived whole is refused with nothing written.
+    const [fullRow] = await loadFullEpisodeRow(tx, stored.sourceEpisodeId, true);
+    if (!fullRow || fullRow.id !== stored.sourceEpisodeId) throw new PackageMergeError("PREVIEW_STALE");
+
+    const sourceMappings = facts.mappingRows.filter((row) => row.packageEpisodeId === stored.sourceEpisodeId);
+    const snapshot = snapshotValuesOf(fullRow, sourceMappings, actorAdminId);
+    const archived = await archiveSource(tx, stored.id, stored.targetEpisodeId, snapshot, sourceMappings, transferRightUserIds(facts.owners.source, facts.owners.target));
+
+    await tx.insert(packageMergeAuditLogs).values({
+      mergeRecordId: stored.id,
+      action: "converted",
+      actorAdminId,
+      reason: input.reason,
+      safeMetadata: JSON.stringify({
+        novelId: stored.novelId,
+        sourceEpisodeId: stored.sourceEpisodeId,
+        targetEpisodeId: stored.targetEpisodeId,
+        previewFingerprint: fingerprint,
+        coverage: {
+          mode: evaluation.coverage?.mode ?? null,
+          pairedChapters: evaluation.coverage?.matches.length ?? 0,
+          extraChapters: evaluation.coverage?.extra.length ?? 0,
+          changedChapters: evaluation.coverage?.matches.filter((match) => !match.bodyEqual).length ?? 0,
+        },
+        confirmations: evaluation.coverage
+          ? { expansion: evaluation.coverage.requiresExpansionConfirmation, contentChange: evaluation.coverage.requiresContentConfirmation }
+          : null,
+        archive: {
+          transferGrants: archived.grants,
+          mappingsRemoved: archived.mappingsRemoved,
+          sourceRowRemoved: true,
+          snapshotSha256: snapshot.metadataSha256,
+        },
+      }),
+    });
+
+    const [record] = await readRecords(tx, eq(packageMergeRecords.id, stored.id), 1, false);
+    return { record, alreadyConverted: false };
   }));
 }
 
@@ -686,12 +1350,17 @@ export interface UndoPackageMergeInput {
 }
 
 /**
- * Restores the source package and ends the derived rights. Safe by proof, not
- * by assumption: the record is active, no OTHER active merge involves either
- * package, and the archived source is still unpublished with the label and the
- * exact text it had when it was retired. Anything else - a source that was
- * edited, relabelled or republished behind the guard - is refused, because
- * republishing it would put something other than what was merged back on sale.
+ * Restores the source package and ends the transfer rights. Safe by proof, not
+ * by assumption: the record is active and no OTHER active merge involves
+ * either package. A soft record must still find its row unpublished with the
+ * label and the exact text it had when it was retired - exactly the proof undo
+ * has always made. An archived record must find its snapshot whole (both
+ * hashes recomputed, ids, novel, label and text agreeing with the record) and
+ * the exact id and label free again; the row then returns with its exact id,
+ * text, times and file handle, and the transfer rights of this merge alone
+ * are deleted. Anything else - a snapshot edited behind the application, an
+ * id or label taken since - is refused, because republishing would put
+ * something other than what was merged back on sale.
  */
 export async function undoPackageMerge(
   input: UndoPackageMergeInput,
@@ -704,7 +1373,7 @@ export async function undoPackageMerge(
   if (!database) throw new PackageMergeError("DATABASE_UNAVAILABLE");
 
   // Only to learn which rows to lock; everything below is re-read under lock.
-  const [located] = await readRecords(database, eq(packageMergeRecords.id, input.mergeRecordId), 1, false);
+  const located = await loadStoredRecord(database, input.mergeRecordId, false);
   if (!located) throw new PackageMergeError("RECORD_NOT_FOUND");
 
   // Retried on a deadlock victim for the same reason as execute: nothing is
@@ -715,20 +1384,7 @@ export async function undoPackageMerge(
     // Record before any entitlement row, like every other locking reader.
     const participation = await listActiveMergeParticipation([located.sourceEpisodeId, located.targetEpisodeId], tx);
 
-    const [stored] = await tx
-      .select({
-        id: packageMergeRecords.id,
-        novelId: packageMergeRecords.novelId,
-        sourceEpisodeId: packageMergeRecords.sourceEpisodeId,
-        targetEpisodeId: packageMergeRecords.targetEpisodeId,
-        status: packageMergeRecords.status,
-        sourceEpisodeNumber: packageMergeRecords.sourceEpisodeNumber,
-        sourceContentSha256: packageMergeRecords.sourceContentSha256,
-      })
-      .from(packageMergeRecords)
-      .where(eq(packageMergeRecords.id, input.mergeRecordId))
-      .limit(1)
-      .for("update");
+    const stored = await loadStoredRecord(tx, input.mergeRecordId, true);
     if (!stored) throw new PackageMergeError("RECORD_NOT_FOUND");
     if (stored.status !== "active") throw new PackageMergeError("RECORD_NOT_ACTIVE");
 
@@ -737,28 +1393,35 @@ export async function undoPackageMerge(
       if (entry.recordId !== stored.id) throw new PackageMergeError("UNDO_UNSAFE");
     }
 
-    const [source] = await loadEpisodeRows(tx, [stored.sourceEpisodeId], true);
-    if (
-      !source ||
-      source.novelId !== stored.novelId ||
-      source.isPublished !== false ||
-      source.episodeNumber !== stored.sourceEpisodeNumber ||
-      sha256Text(source.content ?? "") !== stored.sourceContentSha256
-    ) {
-      throw new PackageMergeError("UNDO_UNSAFE");
-    }
+    const snapshot = await loadSnapshot(tx, stored.id, true);
+    let grantsRemoved = 0;
+    if (snapshot) {
+      grantsRemoved = await restoreArchivedSource(tx, stored, snapshot);
+    } else {
+      // A soft merge: the row is still there, unpublished. Restore it as before.
+      const [source] = await loadEpisodeRows(tx, [stored.sourceEpisodeId], true);
+      if (
+        !source ||
+        source.novelId !== stored.novelId ||
+        source.isPublished !== false ||
+        source.episodeNumber !== stored.sourceEpisodeNumber ||
+        sha256Text(source.content ?? "") !== stored.sourceContentSha256
+      ) {
+        throw new PackageMergeError("UNDO_UNSAFE");
+      }
 
-    // Republish the retired package exactly as it was. publishedAt was never
-    // cleared by the merge; the first-published marker is kept (and stamped
-    // only if a legacy row never got one), the same rule as every publish path.
-    const restored = await tx
-      .update(episodes)
-      .set({
-        isPublished: true,
-        firstPublishedAt: sql`coalesce(${episodes.firstPublishedAt}, NOW())`,
-      })
-      .where(and(eq(episodes.id, stored.sourceEpisodeId), eq(episodes.isPublished, false)));
-    if (affectedRowsOf(restored) !== 1) throw new PackageMergeError("UNDO_UNSAFE");
+      // Republish the retired package exactly as it was. publishedAt was never
+      // cleared by the merge; the first-published marker is kept (and stamped
+      // only if a legacy row never got one), the same rule as every publish path.
+      const restored = await tx
+        .update(episodes)
+        .set({
+          isPublished: true,
+          firstPublishedAt: sql`coalesce(${episodes.firstPublishedAt}, NOW())`,
+        })
+        .where(and(eq(episodes.id, stored.sourceEpisodeId), eq(episodes.isPublished, false)));
+      if (affectedRowsOf(restored) !== 1) throw new PackageMergeError("UNDO_UNSAFE");
+    }
 
     const closed = await tx
       .update(packageMergeRecords)
@@ -775,12 +1438,96 @@ export async function undoPackageMerge(
         novelId: stored.novelId,
         sourceEpisodeId: stored.sourceEpisodeId,
         targetEpisodeId: stored.targetEpisodeId,
+        // How the source came back, and exactly what the undo withdrew.
+        archive: { restoredFromSnapshot: snapshot !== null, transferGrantsRemoved: grantsRemoved, mappingsRestored: snapshot ? parseDependents(snapshot).mappings.length : 0 },
       }),
     });
 
     const [record] = await readRecords(tx, eq(packageMergeRecords.id, stored.id), 1, false);
     return { record };
   }));
+}
+
+/**
+ * IPE-PACK-MERGE-03 - the undo of an archived record. In the caller's
+ * transaction, in this order: the snapshot is proven whole, the id and the
+ * label are proven free, the target is proven to still be the package every
+ * reader was sent to, the row and its mappings are put back exactly, and only
+ * then are this merge's transfer rights deleted. Returns how many were.
+ */
+async function restoreArchivedSource(tx: Handle, stored: StoredRecord, snapshot: any): Promise<number> {
+  const verified = verifySourceSnapshot(snapshot, stored);
+  const dependents = parseDependents(snapshot);
+
+  // The exact id must be free: another row may have taken it since.
+  const [idTaken] = await tx.select({ id: episodes.id }).from(episodes).where(eq(episodes.id, stored.sourceEpisodeId)).limit(1).for("update");
+  if (idTaken) throw new PackageMergeError("UNDO_ID_REUSED");
+  // So must the label inside the novel (unique_novel_episode).
+  const [labelTaken] = await tx
+    .select({ id: episodes.id })
+    .from(episodes)
+    .where(and(eq(episodes.novelId, stored.novelId), eq(episodes.episodeNumber, stored.sourceEpisodeNumber)))
+    .limit(1)
+    .for("update");
+  if (labelTaken) throw new PackageMergeError("UNDO_LABEL_REUSED");
+  // And no mapping the archive removed may have been recreated meanwhile.
+  if (dependents.mappings.length > 0) {
+    const [mappingTaken] = await tx
+      .select({ id: packageChapterMappings.id })
+      .from(packageChapterMappings)
+      .where(inArray(packageChapterMappings.id, dependents.mappings.map((row) => row.id)))
+      .limit(1)
+      .for("update");
+    if (mappingTaken) throw new PackageMergeError("UNDO_DEPENDENTS_REUSED");
+    if (dependents.mappings.some(row => row.packageEpisodeId !== stored.sourceEpisodeId) ||
+        !(await validMappingChapters(tx, stored.novelId, dependents.mappings, true))) {
+      throw new PackageMergeError("UNDO_UNSAFE");
+    }
+  }
+
+  // The target is what every source reader was sent to; it must still be there,
+  // published, the same package of the same novel.
+  const [target] = await loadEpisodeRows(tx, [stored.targetEpisodeId], true);
+  if (!target || target.novelId !== stored.novelId || target.isPublished !== true || !isPackageRow(target)) {
+    throw new PackageMergeError("UNDO_UNSAFE");
+  }
+
+  // New merges and converted 0086 merges both restore a published source.
+  // A damaged flag must not silently revoke the transferred reading rights.
+  if (snapshot.restoreIsPublished !== true) throw new PackageMergeError("UNDO_SNAPSHOT_DAMAGED");
+  const restored = true;
+  try {
+    await tx.insert(episodes).values(restoredEpisodeValues(verified, restored) as any);
+  } catch (error) {
+    // The database itself refusing the row - the novel of the package is gone.
+    // Nothing is put back and nothing is withdrawn; the transaction rolls back whole.
+    if (isForeignKeyRefusal(error)) throw new PackageMergeError("UNDO_UNSAFE");
+    throw error;
+  }
+  if (dependents.mappings.length > 0) {
+    await tx.insert(packageChapterMappings).values(
+      dependents.mappings.map((row) => ({
+        id: row.id,
+        novelId: row.novelId,
+        packageEpisodeId: row.packageEpisodeId,
+        chapterEpisodeId: row.chapterEpisodeId,
+        sortOrder: row.sortOrder,
+        derivation: row.derivation,
+        createdAt: row.createdAt ? sql`from_unixtime(${row.createdAt.epoch})` : sql`now()`,
+      }))
+    );
+  }
+
+  // Exactly this merge's transfer rights - by the merge's own id. A direct
+  // purchase or gift of the target carries no mergeRecordId and is untouched.
+  const recipients: Array<{userId: number}> = await tx
+    .select({userId: packageMergeTransferGrants.userId})
+    .from(packageMergeTransferGrants)
+    .where(eq(packageMergeTransferGrants.mergeRecordId, stored.id)).for("update");
+  const recipientIds = recipients.map(r => r.userId);
+  if (recipientIds.length) await assertAccountMergeClassifiedMutationsAllowed(recipientIds, tx);
+  const grants = await tx.delete(packageMergeTransferGrants).where(eq(packageMergeTransferGrants.mergeRecordId, stored.id));
+  return affectedRowsOf(grants) ?? 0;
 }
 
 /** Newest first. Filter by novel, or by either package of the merge. */

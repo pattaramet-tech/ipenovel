@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 /**
  * IPE-PACK-MERGE-01 - the derived right of a merged package, and the guard
  * that protects merged packages from later catalog writes.
+ * IPE-PACK-MERGE-03 - the durable transfer grant beside that right, and the
+ * rows of source packages a merge removed, resolved from their snapshots.
  *
  * No database: ../db is replaced by a scripted Drizzle handle
  * (test-helpers/scriptedDb.ts) that renders every query through Drizzle's own
@@ -17,6 +19,7 @@ vi.mock("../db", () => ({
 }));
 
 import {
+  archivedSourceRowsFor,
   assertEpisodeChangeAllowed,
   derivedOwnedEpisodeIds,
   getDerivedOwnedEpisodeIdsForNovel,
@@ -133,6 +136,187 @@ describe("derivedOwnedEpisodeIds - only a real owner of the source gains the tar
   });
 });
 
+// IPE-PACK-MERGE-03 - the durable transfer right of a buyer whose package was removed.
+describe("derivedOwnedEpisodeIds - a transfer grant is a right of its own", () => {
+  /** Links plus the grants the archive wrote: [userId, targetEpisodeId]. */
+  function archivedWorld(grants: Array<[number, number]>, rows: EntitlementRows = {}) {
+    return scriptedDb({
+      tables: {
+        packageMergeRecords: mergeRecordTable([{ id: 1, sourceEpisodeId: SOURCE, targetEpisodeId: TARGET }]),
+        packageMergeTransferGrants: ({ params }) =>
+          grants.filter(([userId, targetEpisodeId]) => params[0] === userId && params.includes(targetEpisodeId)).map(([, targetEpisodeId]) => ({ targetEpisodeId })),
+        ...entitlementTables(rows),
+      },
+    });
+  }
+
+  it("lets a grant holder read the target with no entitlement row of any kind for the source", async () => {
+    state.db = archivedWorld([[BUYER, TARGET]]);
+    expect(await derivedOwnedEpisodeIds(BUYER, [TARGET])).toEqual(new Set([TARGET]));
+    // The right is the reader's own.
+    expect(await derivedOwnedEpisodeIds(OUTSIDER, [TARGET])).toEqual(new Set());
+    // And it is read with the reader's id bound, after the merge record.
+    const read = readsOf(state.db, "packageMergeTransferGrants")[0];
+    expect(read.params.slice(0, 2)).toEqual([BUYER, TARGET]);
+  });
+
+  it("reads the merge record before the grant, and locks both only when a write is being decided", async () => {
+    const plain = archivedWorld([[BUYER, TARGET]]);
+    state.db = plain;
+    await derivedOwnedEpisodeIds(BUYER, [TARGET]);
+    expect(plain.reads.map((read) => read.table)).toEqual(["packageMergeRecords", "packageMergeTransferGrants", "episodePurchases", "purchases", "adminGiftEntitlements"]);
+    expect(plain.reads.every((read) => !read.lock)).toBe(true);
+
+    const locked = archivedWorld([[BUYER, TARGET]]);
+    state.db = locked;
+    await derivedOwnedEpisodeIds(BUYER, [TARGET], { lock: true });
+    expect(locked.reads.every((read) => read.lock)).toBe(true);
+  });
+
+  it("grants nothing once the merge is no longer active - a grant counts only behind an active link", async () => {
+    state.db = scriptedDb({
+      tables: {
+        packageMergeRecords: mergeRecordTable([]),
+        packageMergeTransferGrants: () => [{ targetEpisodeId: TARGET }],
+      },
+    });
+    expect(await derivedOwnedEpisodeIds(BUYER, [TARGET])).toEqual(new Set());
+    // One indexed read, as before: no link, nothing else is even looked at.
+    expect(state.db.reads).toHaveLength(1);
+  });
+
+  it("a grant and a real source entitlement are one right, not two", async () => {
+    state.db = archivedWorld([[BUYER, TARGET]], { order: [[BUYER, SOURCE]] });
+    expect(await derivedOwnedEpisodeIds(BUYER, [TARGET])).toEqual(new Set([TARGET]));
+  });
+
+  it("a missing grant table (0087 not applied) means no grant; any other failure propagates", async () => {
+    state.db = scriptedDb({
+      tables: {
+        packageMergeRecords: mergeRecordTable([{ id: 1, sourceEpisodeId: SOURCE, targetEpisodeId: TARGET }]),
+      },
+      fail: ({ table }) => (table === "packageMergeTransferGrants" ? Object.assign(new Error("no table"), { code: "ER_NO_SUCH_TABLE", errno: 1146 }) : undefined),
+    });
+    expect(await derivedOwnedEpisodeIds(BUYER, [TARGET])).toEqual(new Set());
+
+    state.db = scriptedDb({
+      tables: {
+        packageMergeRecords: mergeRecordTable([{ id: 1, sourceEpisodeId: SOURCE, targetEpisodeId: TARGET }]),
+      },
+      fail: ({ table }) => (table === "packageMergeTransferGrants" ? Object.assign(new Error("gone away"), { code: "ER_SERVER_SHUTDOWN" }) : undefined),
+    });
+    await expect(derivedOwnedEpisodeIds(BUYER, [TARGET])).rejects.toMatchObject({ code: "ER_SERVER_SHUTDOWN" });
+  });
+
+  it("resolves a grant per novel like a link, for the listing batch", async () => {
+    state.db = archivedWorld([[WALLET, TARGET]]);
+    expect(await getDerivedOwnedEpisodeIdsForNovel(WALLET, NOVEL)).toEqual(new Set([TARGET]));
+    expect(await getDerivedOwnedEpisodeIdsForNovel(BUYER, NOVEL)).toEqual(new Set());
+  });
+});
+
+// IPE-PACK-MERGE-03 - naming a package that a merge removed.
+describe("archivedSourceRowsFor - the original row of a removed package, from its snapshot", () => {
+  const EPOCH = 1795000000;
+  const metadataJson = JSON.stringify({
+    id: SOURCE,
+    novelId: NOVEL,
+    episodeNumber: "9451 - 9500",
+    title: "แพ็กเก่า",
+    description: "รายละเอียด",
+    isFree: 0,
+    price: "9999.00",
+    fileUrl: "r2p:episodes/10/old.pdf",
+    fileSize: 2048,
+    fileMimeType: "application/pdf",
+    contentFormat: "plain_text",
+    saleMode: "package",
+    isPublished: 1,
+    publishedAt: { epoch: EPOCH, iso: new Date(EPOCH * 1000).toISOString() },
+    firstPublishedAt: null,
+    draftProvenance: "untracked",
+    wordCount: 5000,
+    sortOrder: 3,
+    createdAt: { epoch: EPOCH, iso: new Date(EPOCH * 1000).toISOString() },
+    updatedAt: { epoch: EPOCH, iso: new Date(EPOCH * 1000).toISOString() },
+  });
+
+  /** A snapshot joined to its record, as the resolver reads it. */
+  function snapshotWorld(
+    rows: Array<{ sourceEpisodeId: number; metadataJson: string; mergeRecordId: number; status: "active" | "undone"; targetEpisodeId: number }>,
+    fail?: (read: { table: string }) => unknown
+  ) {
+    return scriptedDb({ fail, tables: { packageMergeSourceSnapshots: () => rows } });
+  }
+
+  it("resolves the original title, label, price and file handle, and where the package reads now", async () => {
+    const db = snapshotWorld([{ sourceEpisodeId: SOURCE, metadataJson, mergeRecordId: 900, status: "active", targetEpisodeId: TARGET }]);
+    state.db = db;
+    const archived = await archivedSourceRowsFor([SOURCE, 999]);
+    expect(archived.has(999)).toBe(false);
+    expect(archived.get(SOURCE)).toMatchObject({
+      id: SOURCE,
+      novelId: NOVEL,
+      episodeNumber: "9451 - 9500",
+      title: "แพ็กเก่า",
+      price: "9999.00",
+      fileUrl: "r2p:episodes/10/old.pdf",
+      fileSize: 2048,
+      isFree: false,
+      saleMode: "package",
+      // It is not in the catalog.
+      isPublished: false,
+      publishedAt: new Date(EPOCH * 1000),
+      firstPublishedAt: null,
+      mergeRecordId: 900,
+      mergeStatus: "active",
+      readEpisodeId: TARGET,
+    });
+    // It reads only the snapshot and its record - never `episodes`, never the text.
+    expect(db.reads.map((read) => read.table)).toEqual(["packageMergeSourceSnapshots"]);
+    expect(db.reads[0].columns).not.toContain("content");
+    expect(db.reads[0].params).toEqual([SOURCE, 999]);
+  });
+
+  it("names no read target once the record is undone", async () => {
+    state.db = snapshotWorld([{ sourceEpisodeId: SOURCE, metadataJson, mergeRecordId: 900, status: "undone", targetEpisodeId: TARGET }]);
+    expect((await archivedSourceRowsFor([SOURCE])).get(SOURCE)).toMatchObject({ mergeStatus: "undone", readEpisodeId: null });
+  });
+
+  it("keeps the newest snapshot of an id: a package merged, restored and merged again", async () => {
+    const older = JSON.stringify({ ...JSON.parse(metadataJson), title: "ฉบับก่อนหน้า" });
+    state.db = snapshotWorld([
+      { sourceEpisodeId: SOURCE, metadataJson: older, mergeRecordId: 500, status: "undone", targetEpisodeId: 30 },
+      { sourceEpisodeId: SOURCE, metadataJson, mergeRecordId: 900, status: "active", targetEpisodeId: TARGET },
+    ]);
+    expect((await archivedSourceRowsFor([SOURCE])).get(SOURCE)).toMatchObject({ mergeRecordId: 900, title: "แพ็กเก่า" });
+  });
+
+  it("resolves nothing from a snapshot that is not a row - not JSON, not an object, or short of a column", async () => {
+    for (const broken of ["{", "[]", JSON.stringify({ id: SOURCE }), JSON.stringify({ ...JSON.parse(metadataJson), createdAt: "yesterday" })]) {
+      state.db = snapshotWorld([{ sourceEpisodeId: SOURCE, metadataJson: broken, mergeRecordId: 900, status: "active", targetEpisodeId: TARGET }]);
+      expect(await archivedSourceRowsFor([SOURCE])).toEqual(new Map());
+    }
+  });
+
+  it("a missing snapshot table (0087 not applied) means no archived row; any other failure propagates", async () => {
+    state.db = snapshotWorld([], ({ table }) => (table === "packageMergeSourceSnapshots" ? Object.assign(new Error("no table"), { code: "ER_NO_SUCH_TABLE", errno: 1146 }) : undefined));
+    expect(await archivedSourceRowsFor([SOURCE])).toEqual(new Map());
+
+    state.db = snapshotWorld([], ({ table }) => (table === "packageMergeSourceSnapshots" ? Object.assign(new Error("gone away"), { code: "ER_SERVER_SHUTDOWN" }) : undefined));
+    await expect(archivedSourceRowsFor([SOURCE])).rejects.toMatchObject({ code: "ER_SERVER_SHUTDOWN" });
+  });
+
+  it("asks nothing of the database for no ids, and answers nothing with no handle", async () => {
+    const db = snapshotWorld([{ sourceEpisodeId: SOURCE, metadataJson, mergeRecordId: 900, status: "active", targetEpisodeId: TARGET }]);
+    state.db = db;
+    expect(await archivedSourceRowsFor([])).toEqual(new Map());
+    expect(db.reads).toHaveLength(0);
+    state.db = null;
+    expect(await archivedSourceRowsFor([SOURCE])).toEqual(new Map());
+  });
+});
+
 describe("hasDerivedPackageAccess and the per-novel batch", () => {
   it("answers one episode", async () => {
     state.db = mergedWorld({ wallet: [[WALLET, SOURCE]] });
@@ -170,10 +354,19 @@ describe("hasDerivedPackageAccess and the per-novel batch", () => {
     });
     expect(readsOf(db, "packageMergeRecords")).toHaveLength(2);
     // The other reader's lookup is plain end to end; the one that decides a
-    // write locks every read it makes.
-    const firstLookup = db.reads.slice(0, 4);
-    const secondLookup = db.reads.slice(4);
-    expect(firstLookup).toHaveLength(4);
+    // write locks every read it makes. One lookup is five reads: the merge
+    // record, the transfer grants (IPE-PACK-MERGE-03), then the three
+    // entitlement tables.
+    const firstLookup = db.reads.slice(0, 5);
+    const secondLookup = db.reads.slice(5);
+    expect(firstLookup).toHaveLength(5);
+    expect(firstLookup.map((read) => read.table)).toEqual([
+      "packageMergeRecords",
+      "packageMergeTransferGrants",
+      "episodePurchases",
+      "purchases",
+      "adminGiftEntitlements",
+    ]);
     expect(firstLookup.every((read) => !read.lock)).toBe(true);
     expect(secondLookup.length).toBeGreaterThan(0);
     expect(secondLookup.every((read) => read.lock)).toBe(true);

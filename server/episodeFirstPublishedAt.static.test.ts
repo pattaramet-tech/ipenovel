@@ -53,6 +53,8 @@ const DIRECT_EPISODE_WRITERS = [
   "services/packageChapterSplit.service.ts",
   // IPE-PACK-MERGE-01: retires a merged package with isPublished: false and
   // republishes it on undo with the marker kept (coalesce(firstPublishedAt, NOW())).
+  // IPE-PACK-MERGE-03: an archived package is removed and, on undo, inserted
+  // back with the marker its snapshot holds (from_unixtime of the stored epoch).
   "services/packageMergeService.ts",
   "workspace/editorialApproval.service.ts",
   "workspace/editorialHistoricalPackRepair.service.ts",
@@ -238,9 +240,10 @@ describe("episodes.draftProvenance is decided at birth, by the writers that stam
     return db.slice(start, end);
   };
 
-  it("only the reviewed birth writers, mutation guard and read-only Wishlist check name the column", () => {
+  it("only reviewed birth writers, the mutation guard and read-only projections name the column", () => {
     const naming = sources.filter(entry => entry.source.includes("draftProvenance")).map(entry => relative(entry.file)).sort();
-    expect(naming).toEqual(["db.ts", "notifications/wishlistPublication.ts", "plugin/catalogDraftWrite.ts", "services/episodeDraftMutationGuard.ts"]);
+    expect(naming).toEqual(["db.ts", "notifications/wishlistPublication.ts", "plugin/catalogDraftWrite.ts", "services/episodeDraftMutationGuard.ts", "services/packageMergeAccess.ts"]);
+    expect(source("services/packageMergeAccess.ts")).not.toMatch(DIRECT_EPISODE_WRITE);
     const wishlist = source("notifications/wishlistPublication.ts");
     expect(wishlist).not.toMatch(DIRECT_EPISODE_WRITE);
     expect(wishlist).toContain('row.draftProvenance === "tracked"');

@@ -8,26 +8,42 @@ import { describe, expect, it } from "vitest";
  */
 
 import {
+  CONVERT_CONFIRMATION,
   COVERAGE_MODE_TEXT,
   COVERAGE_UNVERIFIED,
   MATCH_STATUS_TEXT,
+  MERGE_CONFIRMATION,
+  MERGE_DIALOG_CACHE_KEYS,
+  MERGE_HISTORY_CACHE_KEYS,
+  MERGE_READER_CACHE_KEYS,
+  NO_ARCHIVE,
   ARCHIVED_SOURCE_EDIT_HINT,
   MERGE_TARGET_DELETE_HINT,
+  archiveOf,
+  archiveSummaryLines,
   buildMergeIndex,
+  canConfirmConvert,
   canConfirmMerge,
   compactList,
+  conversionNeeds,
   coverageMatchKind,
   coverageOf,
   headingRangeLabel,
+  invalidateMergeCaches,
   isLegacyPrice,
   judgeCoverage,
   judgeDirection,
+  mergeArchiveConsequences,
+  mergeArchiveMode,
+  mergeArchiveText,
   mergeBadgeText,
   mergeCoverageSummaryOf,
   mergeCoverageSummaryText,
   mergeErrorMessage,
   mergeParticipationOf,
   mergeSelectionError,
+  mergeStatusBadgeText,
+  mergeUndoConsequence,
   oldPackSignals,
   parseEpisodeId,
   priceLabel,
@@ -36,14 +52,26 @@ import {
   blockerSuggestion,
   confirmationNeeds,
   unmetConfirmRequirements,
+  unmetConvertRequirements,
+  type ConfirmConvertGate,
   type ConfirmMergeGate,
   type MergeCoverageSummaryView,
+  type PackageConversionPreviewView,
   type PackageCoverageMatchView,
   type PackageCoverageView,
   type PackageFactsView,
   type PackageMergePreviewView,
   type PackageMergeRecordView,
 } from "./adminPackageMergePresentation";
+
+/**
+ * IPE-PACK-MERGE-01/02 - the decisions of the admin merge UI, outside React:
+ * the two ids are explicit, which package is kept is an explicit choice, the
+ * confirm is gated on the direction and preview on screen plus every
+ * affirmation the chapter coverage calls for, and every server code has Thai text.
+ * IPE-PACK-MERGE-03 - what removing the source says it does, how a soft merge
+ * is converted, and what every completed action refreshes.
+ */
 
 const FINGERPRINT = "a".repeat(64);
 
@@ -514,5 +542,244 @@ describe("labels", () => {
   it("prices as the episodes table does", () => {
     expect(priceLabel("30.00", false)).toBe("฿30.00");
     expect(priceLabel("30.00", true)).toBe("ฟรี");
+  });
+});
+
+/**
+ * IPE-PACK-MERGE-03 - the physical archive: what the dialog must say before it
+ * may be confirmed, how a soft merge is converted, and what is refreshed.
+ */
+describe("IPE-PACK-MERGE-03 - what confirming a merge says it does", () => {
+  const consequences = (overrides: Partial<Parameters<typeof mergeArchiveConsequences>[0]> = {}) =>
+    mergeArchiveConsequences({
+      sourceId: 10,
+      targetId: 20,
+      sourceEpisodeNumber: "9451 - 9500",
+      targetEpisodeNumber: "451 - 500",
+      archive: NO_ARCHIVE,
+      newRights: 3,
+      overlap: 1,
+      expansion: null,
+      content: null,
+      ...overrides,
+    });
+
+  it("says the source row is removed - not hidden, not left as a Draft - and that every column is kept for recovery", () => {
+    const lines = consequences();
+    expect(lines[0]).toMatch(/แพ็กต้นทาง #10 “9451 - 9500” จะถูกลบออกจากรายการตอนทั้งแถว \(ไม่เหลือเป็น Draft\)/);
+    expect(lines[0]).toMatch(/เก็บสำเนาทุกช่อง/);
+    expect(lines.join("\n")).not.toMatch(/ไม่ถูกลบ/);
+    expect(lines.join("\n")).not.toMatch(/ปลดออกจากการขาย/);
+  });
+
+  it("counts who gains the right, says the overlap gains nothing, and promises the receipts keep the original item", () => {
+    const lines = consequences();
+    expect(lines[1]).toMatch(/ผู้อ่านที่ถือสิทธิ์แพ็กต้นทาง 3 คน จะได้สิทธิ์อ่านแพ็กหลัก #20 “451 - 500” เป็นสิทธิ์ถาวร/);
+    expect(lines[1]).toMatch(/ไม่ถูกตัดเงินซ้ำ/);
+    expect(lines[2]).toBe("ผู้อ่านที่ถือสิทธิ์ทั้งสองแพ็กอยู่แล้ว 1 คน ไม่ได้สิทธิ์เพิ่ม");
+    expect(lines[3]).toMatch(/ใบเสร็จและประวัติการสั่งซื้อเดิมยังแสดงชื่อ เลขตอน และยอดเงินของแพ็กต้นทาง/);
+    expect(lines[4]).toMatch(/ไม่มีการขายใหม่/);
+    expect(lines[4]).toMatch(/รายได้ผู้เขียน/);
+    // A merge with nothing extra to state ends on how to get back.
+    expect(lines).toHaveLength(6);
+    expect(lines[5]).toMatch(/ย้อนกลับได้จากประวัติการรวมแพ็ก/);
+  });
+
+  it("adds a line only for what is true of this merge: mappings removed, extra chapters, edited prose", () => {
+    const lines = consequences({
+      archive: { mappingsRemoved: 12, stageRows: 0, publishRunRows: 0 },
+      expansion: { chapters: 15 },
+      content: { chapters: 2 },
+    });
+    expect(lines).toHaveLength(9);
+    expect(lines[5]).toMatch(/การผูกบทเข้าแพ็กของต้นทาง 12 แถวถูกลบไปด้วย/);
+    expect(lines[6]).toMatch(/แพ็กหลักมีบทเพิ่ม 15 บท/);
+    expect(lines[7]).toMatch(/2 บทมีเนื้อหาต่างจากที่ผู้อ่านเคยอ่าน/);
+    expect(lines[8]).toMatch(/ย้อนกลับได้จากประวัติการรวมแพ็ก/);
+  });
+
+  it("reads the archive facts off a preview, and none off a preview that carries none", () => {
+    expect(archiveOf(preview())).toEqual(NO_ARCHIVE);
+    expect(archiveOf(preview({ archive: { mappingsRemoved: 2, stageRows: 1, publishRunRows: 0 } }))).toEqual({ mappingsRemoved: 2, stageRows: 1, publishRunRows: 0 });
+    expect(archiveOf(preview({ archive: null }))).toEqual(NO_ARCHIVE);
+    expect(archiveOf(null)).toEqual(NO_ARCHIVE);
+  });
+
+  it("states the mappings that go with the row, and whether Writer Studio still names the package", () => {
+    expect(archiveSummaryLines(NO_ARCHIVE)).toEqual([
+      "การผูกบทเข้าแพ็กของต้นทางที่จะลบไปด้วย: 0 แถว (บันทึกไว้ และคืนกลับเมื่อยกเลิก)",
+      "Writer Studio ไม่ได้อ้างถึงแพ็กต้นทาง (ไม่มีรายการเวทีบรรณาธิการหรือรายการในรอบเผยแพร่)",
+    ]);
+    const [mappings, studio] = archiveSummaryLines({ mappingsRemoved: 4, stageRows: 2, publishRunRows: 1 });
+    expect(mappings).toMatch(/4 แถว/);
+    expect(studio).toMatch(/รายการเวทีบรรณาธิการ 2 · รายการในรอบเผยแพร่ 1/);
+    expect(studio).toMatch(/ลบแถวไม่ได้จนกว่าจะไม่มีการอ้างถึง/);
+  });
+
+  it("names the new blocker and every new refusal, and says what to do about it", () => {
+    expect(blockerSuggestion("SOURCE_IN_EDITORIAL_FLOW")).toMatch(/Writer Studio/);
+    expect(blockerSuggestion("SOURCE_CHANGED_SINCE_MERGE")).toMatch(/ยกเลิกการรวมเดิม/);
+    expect(mergeErrorMessage(new Error("SOURCE_IN_EDITORIAL_FLOW"))).toMatch(/ลบแถวออกจากรายการตอนไม่ได้/);
+    expect(mergeErrorMessage(new Error("UNDO_SNAPSHOT_DAMAGED"))).toMatch(/กู้คืนแพ็กไม่ได้/);
+    expect(mergeErrorMessage(new Error("UNDO_ID_REUSED"))).toMatch(/เลข ID เดิม/);
+    expect(mergeErrorMessage(new Error("UNDO_LABEL_REUSED"))).toMatch(/เลขตอนเดิม/);
+    expect(mergeErrorMessage(new Error("UNDO_DEPENDENTS_REUSED"))).toMatch(/ผูกบทเข้าแพ็ก/);
+    expect(mergeErrorMessage(new Error("SOURCE_SNAPSHOT_UNAVAILABLE"))).toMatch(/ไม่มีการลบอะไร/);
+    // The two confirmations are different actions with different literals.
+    expect(CONVERT_CONFIRMATION).not.toBe(MERGE_CONFIRMATION);
+    expect(CONVERT_CONFIRMATION).toBe("CONVERT_PACKAGE_MERGE");
+  });
+});
+
+describe("IPE-PACK-MERGE-03 - how a record reads", () => {
+  const record = (overrides: Partial<PackageMergeRecordView> = {}): PackageMergeRecordView => ({
+    id: 1,
+    novelId: 7,
+    sourceEpisodeId: 10,
+    targetEpisodeId: 20,
+    status: "active",
+    sourceEpisodeNumber: "9451 - 9500",
+    executedAt: "2026-12-22T10:00:00.000Z",
+    undoneAt: null,
+    mergedBy: { actorAdminId: 3, reason: "ซ้ำ", at: "2026-12-22T10:00:00.000Z" },
+    undoneBy: null,
+    ...overrides,
+  });
+
+  it("an archived record is named as removed, with its rights counted; a soft one reads as before", () => {
+    expect(mergeArchiveMode(record())).toBe("soft");
+    expect(mergeArchiveMode(record({ archived: false }))).toBe("soft");
+    expect(mergeArchiveMode(record({ archived: true }))).toBe("archived");
+    expect(mergeStatusBadgeText(record())).toBe("กำลังใช้งาน");
+    expect(mergeStatusBadgeText(record({ archived: true }))).toBe("เก็บถาวรแล้ว");
+    expect(mergeStatusBadgeText(record({ archived: true, status: "undone" }))).toBe("ยกเลิกแล้ว");
+    expect(mergeArchiveText(record({ archived: true, transferGrants: 12 }))).toBe("เก็บถาวรแล้ว (ลบออกจากรายการตอน · สิทธิ์ถ่ายโอน 12 รายการ)");
+    expect(mergeArchiveText(record({ archived: true }))).toMatch(/สิทธิ์ถ่ายโอน 0 รายการ/);
+    expect(mergeArchiveText(record())).toBe("กำลังใช้งาน");
+    expect(mergeArchiveText(record({ status: "undone" }))).toBe("ยกเลิกแล้ว");
+  });
+
+  it("undo states the same consequence for both, and adds where an archived package comes back from", () => {
+    const base = "แพ็ก #10 จะกลับมาขายได้อีกครั้ง และผู้อ่านที่ได้สิทธิ์แพ็ก #20 จากการรวมนี้จะเสียสิทธิ์นั้น";
+    expect(mergeUndoConsequence(record())).toBe(base);
+    const archived = mergeUndoConsequence(record({ archived: true, sourceTitle: "ฉบับเก่า" }));
+    expect(archived.startsWith(base)).toBe(true);
+    expect(archived).toMatch(/กลับมาจากสำเนาที่เก็บไว้ในชื่อ “ฉบับเก่า” ด้วยเลขตอนและไฟล์เดิม/);
+    expect(archived).toMatch(/ผู้ที่ซื้อแพ็กปลายทางเองจะยังอ่านได้ตามเดิม/);
+    // Without a title, the label stands in - never an empty name.
+    expect(mergeUndoConsequence(record({ archived: true }))).toMatch(/ชื่อ “9451 - 9500”/);
+  });
+
+  it("a target's badge says whether its source was removed or only taken off sale", () => {
+    const index = buildMergeIndex([record({ archived: true })]);
+    expect(mergeBadgeText(mergeParticipationOf(index, 10)!)).toBe("รวมเข้า #20 แล้ว (ลบออกจากรายการตอน)");
+    expect(mergeBadgeText(mergeParticipationOf(buildMergeIndex([record()]), 10)!)).toBe("รวมเข้า #20 แล้ว (ปลดจากการขาย)");
+  });
+});
+
+describe("IPE-PACK-MERGE-03 - the conversion gate", () => {
+  const softSource: PackageFactsView = { ...OLD, isPublished: false };
+  const conversion = (overrides: Partial<PackageConversionPreviewView> = {}): PackageConversionPreviewView => ({
+    fingerprint: FINGERPRINT,
+    canConvert: true,
+    alreadyArchived: false,
+    confirmation: "CONVERT_PACKAGE_MERGE",
+    blockers: [],
+    warnings: [],
+    source: softSource,
+    target: NEW,
+    coverage: SAME,
+    ownership: { source: { orders: 2, wallet: 1, gifts: 1, totalOwners: 4 }, target: { orders: 2, wallet: 0, gifts: 0, totalOwners: 2 }, overlap: 1, newRights: 3 },
+    mappings: { source: [], target: [], sourceMappedAsChapter: false, targetMappedAsChapter: false },
+    commerce: { pendingOrders: 0, pendingUpgrades: 0, cartLines: 0 },
+    archive: NO_ARCHIVE,
+    ...overrides,
+  });
+  const gate = (overrides: Partial<ConfirmConvertGate> = {}): ConfirmConvertGate => ({
+    preview: conversion(),
+    previewMatchesRecord: true,
+    reason: "ลบ Draft ที่ค้าง",
+    acknowledged: true,
+    confirmExpansion: false,
+    confirmContentChange: false,
+    pending: false,
+    ...overrides,
+  });
+
+  it("is open only for a convertible preview of the record on screen, with a reason and the acknowledgement", () => {
+    expect(canConfirmConvert(gate())).toBe(true);
+    expect(unmetConvertRequirements(gate())).toEqual([]);
+    expect(unmetConvertRequirements(gate({ preview: null }))).toEqual(["ยังไม่มีผลการตรวจการเก็บถาวร"]);
+    expect(unmetConvertRequirements(gate({ previewMatchesRecord: false }))).toContain("ผลการตรวจยังไม่ตรงกับรายการที่เลือก");
+    expect(unmetConvertRequirements(gate({ acknowledged: false }))).toContain("ยังไม่ติ๊กยืนยันว่าเข้าใจผลของการเก็บถาวร");
+    expect(unmetConvertRequirements(gate({ reason: "  " }))).toContain("ยังไม่ได้กรอกเหตุผล");
+    expect(unmetConvertRequirements(gate({ pending: true }))).toContain("กำลังดำเนินการ…");
+  });
+
+  it("stays closed for a refused, stale-looking or already archived preview", () => {
+    expect(unmetConvertRequirements(gate({ preview: conversion({ canConvert: false, blockers: [{ code: "SOURCE_IN_EDITORIAL_FLOW", message: "…" }] }) }))).toContain("ยังมีเหตุที่เก็บถาวรไม่ได้ (ดูด้านบน)");
+    expect(unmetConvertRequirements(gate({ preview: conversion({ fingerprint: "short" }) }))).toContain("ผลการตรวจไม่สมบูรณ์ กรุณาตรวจใหม่");
+    expect(unmetConvertRequirements(gate({ preview: conversion({ fingerprint: null }) }))).toContain("ผลการตรวจไม่สมบูรณ์ กรุณาตรวจใหม่");
+    expect(unmetConvertRequirements(gate({ preview: conversion({ alreadyArchived: true, canConvert: false, fingerprint: null }) }))).toContain("รายการนี้ถูกเก็บถาวรไปแล้ว");
+    for (const broken of [
+      conversion({ coverage: null }),
+      conversion({ coverage: coverage({ mode: "unverified" }) }),
+      conversion({ coverage: coverage({ missing: ["500"] }) }),
+    ]) {
+      expect(canConfirmConvert(gate({ preview: broken }))).toBe(false);
+    }
+  });
+
+  it("asks for the affirmations the coverage calls for - the chapters are proven again, never on the merge's old proof", () => {
+    const expansion = coverage({ mode: "expanded", requiresExpansionConfirmation: true, extra: ["501"] });
+    const edited = coverage({ requiresContentConfirmation: true, matches: SAME.matches.map((match, index) => (index === 0 ? { ...match, bodyEqual: false } : match)) });
+    expect(conversionNeeds(conversion())).toEqual({ expansion: false, content: false });
+    expect(conversionNeeds(conversion({ coverage: expansion }))).toEqual({ expansion: true, content: false });
+    expect(conversionNeeds(conversion({ coverage: edited }))).toEqual({ expansion: false, content: true });
+    expect(unmetConvertRequirements(gate({ preview: conversion({ coverage: expansion }) }))).toEqual(["ยังไม่ได้ยืนยันสิทธิ์อ่านบทเพิ่ม"]);
+    expect(unmetConvertRequirements(gate({ preview: conversion({ coverage: edited }) }))).toEqual(["ยังไม่ยืนยันว่าทราบว่าเนื้อหาบทถูกแก้ไข"]);
+    expect(canConfirmConvert(gate({ preview: conversion({ coverage: expansion }), confirmExpansion: true }))).toBe(true);
+    // One affirmation never stands in for the other.
+    expect(canConfirmConvert(gate({ preview: conversion({ coverage: expansion }), confirmContentChange: true }))).toBe(false);
+    expect(conversionNeeds(null)).toEqual({ expansion: false, content: false });
+  });
+});
+
+describe("IPE-PACK-MERGE-03 - what a completed merge refreshes", () => {
+  function utils(keys: string[]) {
+    const refreshed: string[] = [];
+    const root: any = {};
+    for (const key of keys) {
+      const parts = key.split(".");
+      let node = root;
+      parts.slice(0, -1).forEach((part) => { node[part] ??= {}; node = node[part]; });
+      node[parts.at(-1)!] = { invalidate: async () => { refreshed.push(key); } };
+    }
+    return { root, refreshed };
+  }
+
+  it("refreshes the episode list, the merge history and the novel counts, then every reader-side list, in order", async () => {
+    const { root, refreshed } = utils([...MERGE_DIALOG_CACHE_KEYS, ...MERGE_READER_CACHE_KEYS]);
+    await invalidateMergeCaches(root, [...MERGE_DIALOG_CACHE_KEYS, ...MERGE_READER_CACHE_KEYS]);
+    expect(refreshed[0]).toBe("admin.episodes.list");
+    expect(refreshed.indexOf("admin.packageMerge.history")).toBeGreaterThan(refreshed.indexOf("admin.episodes.list"));
+    expect(refreshed.indexOf("admin.novels.managementPage")).toBeGreaterThan(refreshed.indexOf("admin.packageMerge.history"));
+    expect(refreshed.slice(3)).toEqual([...MERGE_READER_CACHE_KEYS]);
+    expect(refreshed).toContain("reader.myLibrary");
+    expect(refreshed).toContain("orders.detail");
+    expect(refreshed).toContain("novels.episodes");
+  });
+
+  it("from the history list, the merge history is refreshed first", () => {
+    expect(MERGE_HISTORY_CACHE_KEYS[0]).toBe("admin.packageMerge.history");
+    expect([...MERGE_HISTORY_CACHE_KEYS].sort()).toEqual([...MERGE_DIALOG_CACHE_KEYS].sort());
+  });
+
+  it("skips a procedure a caller's tree does not hold, and never throws on it", async () => {
+    const { root, refreshed } = utils(["admin.episodes.list"]);
+    await expect(invalidateMergeCaches(root, [...MERGE_DIALOG_CACHE_KEYS, ...MERGE_READER_CACHE_KEYS])).resolves.toBeUndefined();
+    expect(refreshed).toEqual(["admin.episodes.list"]);
+    await expect(invalidateMergeCaches(undefined, ["admin.episodes.list"])).resolves.toBeUndefined();
+    await expect(invalidateMergeCaches({ admin: { episodes: {} } }, ["admin.episodes.list"])).resolves.toBeUndefined();
   });
 });
