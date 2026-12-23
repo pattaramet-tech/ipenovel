@@ -120,6 +120,8 @@ export const ADMIN_USER_DELETION_CLASSIFICATION: AdminUserDeletionColumnClassifi
   { table: "dailyCheckinRewardGrants", column: "userId", category: "economic", reference: "Daily Check-in Reward Grants", reason: "A granted points/coupon reward - a financial right, distinct from the check-in event itself." },
   { table: "adminGiftEntitlements", column: "userId", category: "economic", reference: "Admin Gift Entitlements", reason: "An admin-granted content entitlement is a durable access right owned by this account." },
   { table: "adminGiftWalletAdjustments", column: "targetUserId", category: "economic", reference: "Admin Gift Wallet Adjustments", reason: "A durable wallet credit/clawback receipt is financial history tied to this target account." },
+  // IPE-PACK-MERGE-03 (migration 0087)
+  { table: "packageMergeTransferGrants", column: "userId", category: "economic", reference: "Package Merge Transfer Rights", reason: "A buyer's durable right to read the target of a package merge - a content-access right this account holds because the package it bought was removed from the catalog; deleting it would silently take away paid access." },
 
   // ---- user_owned: cart/library/reading progress/check-ins ----
   { table: "novels", column: "authorUserId", category: "user_owned", reference: "Novel Author Ownership", reason: "This account is the stable Author owner of one or more novels. Hard deletion must not silently erase authorship attribution; the database SET NULL action is defense-in-depth for out-of-band deletion, not permission to bypass this application safety check." },
@@ -153,6 +155,7 @@ export const ADMIN_USER_DELETION_CLASSIFICATION: AdminUserDeletionColumnClassifi
   { table: "accountMergeAuditLogs", column: "actorAdminId", category: "audit_or_actor", reference: "Account Merge Audit References", reason: "This account performed an audited merge action." },
   { table: "accountMergeAuditLogs", column: "sourceUserId", category: "audit_or_actor", reference: "Account Merge Audit References", reason: "This account was the source in a merge audit entry." },
   { table: "accountMergeAuditLogs", column: "targetUserId", category: "audit_or_actor", reference: "Account Merge Audit References", reason: "This account was the target in a merge audit entry." },
+  { table: "packageMergeSourceSnapshots", column: "archivedByAdminId", category: "audit_or_actor", reference: "Package Archive Audit References", reason: "Preserve the administrator who removed a purchased source package from the catalog." },
   { table: "packageMergeAuditLogs", column: "actorAdminId", category: "audit_or_actor", reference: "Package Merge Audit References", reason: "This account (an admin) merged or undid a duplicate-package merge - append-only attribution that decides who retired content readers had bought." },
   { table: "accountMergeFinancialReconciliations", column: "actorAdminId", category: "audit_or_actor", reference: "Account Merge Financial Receipts", reason: "This account performed an IPE-006 financial reconciliation whose attribution must remain durable." },
   { table: "accountMergeFinancialReconciliations", column: "sourceUserId", category: "audit_or_actor", reference: "Account Merge Financial Receipts", reason: "This account was the Source recorded in an immutable financial reconciliation receipt." },

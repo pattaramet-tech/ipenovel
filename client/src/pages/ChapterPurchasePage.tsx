@@ -62,7 +62,7 @@ function ChapterHistorySession({ scope, purchaseId }: { scope: NotificationAccou
         <p className="text-xs text-muted-foreground">ซื้อเมื่อ {formatPurchaseTime(item.purchasedAt)} · Wallet</p>
         <div className="flex flex-wrap gap-2">
           {item.canOpenNovel && <Button variant="outline" size="sm" asChild><Link href={`/novels/${item.novelId}`}>ดูนิยาย</Link></Button>}
-          {item.canOpenReader && <Button size="sm" asChild><Link href={`/read/${item.episodeId}`}><BookOpen className="w-4 h-4 mr-1" aria-hidden />อ่านตอนนี้</Link></Button>}
+          {item.canOpenReader && <Button size="sm" asChild><Link href={`/read/${item.readEpisodeId ?? item.episodeId}`}><BookOpen className="w-4 h-4 mr-1" aria-hidden />อ่านตอนนี้</Link></Button>}
           {!item.canOpenReader && <p className="text-xs text-muted-foreground">ตอนนี้ไม่เปิดให้เข้าถึงจากประวัติ แต่ยังคงบันทึกรายการซื้อไว้</p>}
         </div>
       </CardContent>

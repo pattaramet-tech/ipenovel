@@ -3,7 +3,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // IPE-PACK-MERGE-01 - Workspace Export keeps an archived (merged) package out
 // of validation and download. The DB layer is mocked entirely, as in
 // novelExport.service.test.ts; what changes between the two halves is only
-// the source package's isPublished flag - exactly what the merge writes.
+// the source package's isPublished flag - which is what a merge wrote up to
+// IPE-PACK-MERGE-01, and what a soft merge that was never converted still
+// leaves behind. Since IPE-PACK-MERGE-03 a new merge removes the row
+// altogether, so there is nothing left for an export to pick up either way.
 
 vi.mock("../db", () => ({
   getNovelById: vi.fn(),

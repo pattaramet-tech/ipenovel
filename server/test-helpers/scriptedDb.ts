@@ -251,24 +251,51 @@ export function ownersByEpisodeTables(rows: EntitlementRows = {}): Record<string
 }
 
 /**
- * Script for packageMergeRecords holding exactly these ACTIVE links. It
- * answers the three shapes the code reads: the link projection
- * (`targetEpisodeId IN (...)`, or `novelId = ?` for a whole novel) and the
- * participation projection (source or target among ids).
+ * Scripts for packageMergeRecords holding exactly these ACTIVE links. It
+ * answers the shapes the code reads: the link projection
+ * (`targetEpisodeId IN (...)`, or `novelId = ?` for a whole novel), the
+ * participation projection (source or target among ids), and - through
+ * `extra` - any other projection (a record by id, the latest record of a
+ * source) for tests that hold a record of their own.
  */
-export function mergeRecordTable(links: MergeLink[]): TableScript {
-  return ({ columns, sql, params }) => {
-    if (params[0] !== "active") return [];
+export function mergeRecordTable(links: MergeLink[], extra?: (context: ScriptContext) => Rows): TableScript {
+  return (context) => {
+    const { columns, sql, params } = context;
     if (columns === "sourceEpisodeId,targetEpisodeId") {
+      if (params[0] !== "active") return [];
       if (sql.includes("`novelId` = ?")) return links;
       return links.filter((link) => params.includes(link.targetEpisodeId));
     }
     if (columns === "id,sourceEpisodeId,targetEpisodeId") {
+      if (params[0] !== "active") return [];
       return links.filter((link) => params.includes(link.sourceEpisodeId) || params.includes(link.targetEpisodeId));
     }
-    return [];
+    return extra ? extra(context) : [];
   };
 }
+
+/** A driver-shaped "no such table" error, as mysql2 reports a missing table before its migration ran. */
+export function missingTableError(): Error {
+  return Object.assign(new Error("Table doesn't exist"), { code: "ER_NO_SUCH_TABLE", errno: 1146 });
+}
+
+/** What mysql2 reports when InnoDB refuses a row because another table still references it (a real foreign key). */
+export function foreignKeyRefusal(): Error {
+  return Object.assign(new Error("Cannot delete or update a parent row: a foreign key constraint fails"), {
+    code: "ER_ROW_IS_REFERENCED_2",
+    errno: 1451,
+  });
+}
+
+/** Everything a merge may write: its own record and audit, the snapshot and the transfer rights, and the catalog rows it removes or restores. */
+export const MERGE_OWN_TABLES = [
+  "packageMergeRecords",
+  "packageMergeAuditLogs",
+  "packageMergeSourceSnapshots",
+  "packageMergeTransferGrants",
+  "episodes",
+  "packageChapterMappings",
+];
 
 export const FINANCIAL_AND_OWNERSHIP_TABLES = [
   "orders",

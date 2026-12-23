@@ -2,7 +2,8 @@ import { undoPackageMerge, previewPackageMerge, executePackageMerge, MERGE_CONFI
 import { beforeAll, describe, expect, it } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
 import AdmZip from "adm-zip";
-import { packageMergeAuditLogs, packageMergeRecords, packageUpgrades, adminGiftEntitlements, episodePurchases, episodes, novels, orderItems, orders, payments, purchases, walletAccounts, walletTransactions } from "../../drizzle/schema";
+import { packageMergeAuditLogs, packageMergeRecords, packageMergeSourceSnapshots, packageMergeTransferGrants, packageUpgrades, adminGiftEntitlements, episodePurchases, episodes, novels, orderItems, orders, payments, purchases, walletAccounts, walletTransactions } from "../../drizzle/schema";
+import { sha256Text } from "./packageMerge.domain";
 import { appRouter } from "../routers";
 import type { TrpcContext } from "../_core/context";
 import { getTestDb, requireTestDb } from "../test-helpers/testDb";
@@ -139,8 +140,22 @@ describe("Package merge, buyer and sales acceptance",()=>{
     expect(await canReadEpisode(outsider,target)).toBe(false);
     await expect(getEpisodeDownloadUrl(outsider,target)).rejects.toThrow();
     await expect(caller(outsider).cart.add({episodeId:source})).rejects.toThrow();
-    const [archived] = await db.select().from(episodes).where(and(eq(episodes.id,source),eq(episodes.novelId,novelId)));
-    expect(archived).toMatchObject({isPublished:false,content,price:"9999.00"});
+    // IPE-PACK-MERGE-03 changed what a merge leaves behind. The source is no
+    // longer retired as an unpublished row (isPublished: false) - the row is
+    // REMOVED, every column of it is kept in a snapshot, and each source owner
+    // who lacked the target holds one transfer right (never a purchase).
+    expect(await db.select({ id: episodes.id }).from(episodes).where(eq(episodes.id, source))).toHaveLength(0);
+    const [snapshot] = await db.select().from(packageMergeSourceSnapshots).where(eq(packageMergeSourceSnapshots.mergeRecordId, result.record.id));
+    expect(snapshot).toMatchObject({
+      sourceEpisodeId: source, novelId, sourceTitle: "9451 - 9500", sourceEpisodeNumber: "9451 - 9500",
+      content, contentSha256: sha256Text(content), contentLength: content.length,
+      restoreIsPublished: true, archivedByAdminId: adminId,
+    });
+    expect(JSON.parse(snapshot.metadataJson)).toMatchObject({ id: source, novelId, price: "9999.00", isFree: 0, isPublished: 1, saleMode: "package" });
+    const granted = await db.select().from(packageMergeTransferGrants).where(eq(packageMergeTransferGrants.mergeRecordId, result.record.id));
+    // 'both' already owns the target. There must be no duplicate grant.
+    expect(granted.map(grant => grant.userId).sort((a, b) => a - b)).toEqual([buyer, wallet, gift].sort((a, b) => a - b));
+    for (const grant of granted) expect(grant).toMatchObject({ novelId, sourceEpisodeId: source, targetEpisodeId: target });
     const previewZip = await buildThaiNovelExportPreview(selection);
     expect(previewZip.validationError).toBeNull();
     expect(previewZip.entries).toHaveLength(50);
@@ -151,6 +166,9 @@ describe("Package merge, buyer and sales acceptance",()=>{
       .toEqual(Array.from({length:50},(_,i)=>451+i));
     expect(await financialState()).toEqual(original);
     await api.undo({mergeRecordId:result.record.id,confirmation:UNDO_CONFIRMATION,reason:"Undo acceptance test"});
+    // The row is back with its exact id, and only this merge's transfer rights are gone.
+    expect(await db.select().from(episodes).where(eq(episodes.id, source))).toMatchObject([{ id: source, episodeNumber: "9451 - 9500", isPublished: true, content }]);
+    expect(await db.select().from(packageMergeTransferGrants).where(eq(packageMergeTransferGrants.mergeRecordId, result.record.id))).toHaveLength(0);
     for (const id of [buyer,wallet,gift,both,targetOnly,outsider]) {
       expect(await canReadEpisode(id,source)).toBe([buyer,wallet,gift,both].includes(id));
       expect(await canReadEpisode(id,target)).toBe([targetOnly,both].includes(id));
@@ -423,6 +441,43 @@ describe("Package merge, buyer and sales acceptance",()=>{
   });
 
 
+  it("PM03 receipt continuity across archive and Undo for both payment methods", async () => {
+    const { db, adminId, source, target, wallet, buyer, outsider, financialState } = await fixture();
+    const { readOwnedChapterReceipts, readOwnedChapterWalletReceipts,
+      readOwnedOrderReceipts, listOwnedChapterPurchases } = await import("./purchaseHistory");
+    const api = serviceAs(adminId);
+    const before = await financialState();
+    const order = before.purchases.find(p => p.userId === buyer)!.orderId!;
+    const paid = before.wallet.find(p => p.userId === wallet)!;
+    const receipts = async () => ({
+      order: (await readOwnedOrderReceipts(db, buyer, [order])).get(order),
+      purchase: (await readOwnedChapterReceipts(db, wallet, [paid.id])).get(paid.id),
+      payment: (await readOwnedChapterWalletReceipts(db, wallet, [paid.walletTransactionId!])).get(paid.walletTransactionId!),
+      list: (await listOwnedChapterPurchases(db, wallet, {limit: 5})).items,
+    });
+    const original = await receipts();
+    for (const receipt of [original.order, original.purchase, original.payment, original.list[0]]) {
+      expect(receipt?.episodeTitle).toBeTruthy();
+      expect(receipt?.episodeNumber).toBeTruthy();
+    }
+    const pair = { sourceEpisodeId: source, targetEpisodeId: target };
+    const plan = await api.preview(pair);
+    const { record } = await api.execute({ ...pair, confirmation: MERGE_CONFIRMATION,
+      reason: "Preserve original receipts", fingerprint: plan.fingerprint! });
+    const transferred = await receipts();
+    expect(transferred.order).toEqual(original.order);
+    const redirected = { ...original.purchase, readEpisodeId: target, canOpenReader: true };
+    expect(transferred.purchase).toEqual(redirected);
+    expect(transferred.payment).toEqual(redirected);
+    expect(transferred.list).toEqual([redirected]);
+    expect((await readOwnedOrderReceipts(db, outsider, [order])).size).toBe(0);
+    expect((await readOwnedChapterWalletReceipts(db, outsider, [paid.walletTransactionId!])).size).toBe(0);
+    expect((await readOwnedChapterReceipts(db, outsider, [paid.id])).size).toBe(0);
+    await api.undo({ mergeRecordId: record.id, confirmation: UNDO_CONFIRMATION, reason: "Restore receipts" });
+    expect(await receipts()).toEqual(original);
+    expect(await financialState()).toEqual(before);
+  });
+
   it("keeps the receipt identity, redirects reading and skips duplicate novel gifts until undo", async()=>{
     const {buyer,adminId,novelId,source,target,financialState}=await fixture();
     const api=serviceAs(adminId);
@@ -536,8 +591,13 @@ describe("Legacy package coverage and purchase history", () => {
       reason:"Checked identical text and all 50 numbered chapters"});
     expect(await canReadEpisode(buyer,target)).toBe(true);
     expect(await canReadEpisode(outsider,target)).toBe(false);
+    // IPE-PACK-MERGE-03: only the target keeps live text; the source's text,
+    // marker included, is kept byte for byte in its snapshot.
     const stored = await db.select({content:episodes.content}).from(episodes).where(inArray(episodes.id,[source,target]));
-    expect(stored.map(s => s.content)).toEqual([withMarker,withMarker]);
+    expect(stored.map(s => s.content)).toEqual([withMarker]);
+    const [snapshot] = await db.select({content:packageMergeSourceSnapshots.content}).from(packageMergeSourceSnapshots)
+      .where(eq(packageMergeSourceSnapshots.mergeRecordId,record.id));
+    expect(snapshot.content).toBe(withMarker);
     await api.undo({mergeRecordId:record.id,confirmation:"UNDO_PACKAGE_MERGE",reason:"Restore duplicate to test adjacent anomalies"});
     expect(await canReadEpisode(buyer,source)).toBe(true);
     expect(await canReadEpisode(buyer,target)).toBe(false);

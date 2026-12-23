@@ -7,12 +7,15 @@ import { PackageMergeError, type PackageMergeErrorCode } from "./services/packag
 import type { TrpcContext } from "./_core/context";
 
 /**
- * IPE-PACK-MERGE-02 - what routers.ts adds around the package merge service:
+ * IPE-PACK-MERGE-02/03 - what routers.ts adds around the package merge service:
  * who may call it, what shape an execute request may have, and how the
  * service's own error codes leave as tRPC errors. The service is mocked
  * entirely - what the affirmations decide is covered in
  * server/services/packageMergeService.test.ts - so these tests are only about
  * the boundary itself. Same pattern as server/accountMergeRouter.test.ts.
+ *
+ * IPE-PACK-MERGE-03 adds the conversion boundary: previewConvert / convert of
+ * one soft merge record, admin only, bound to the preview's fingerprint.
  */
 
 vi.mock("./db", async () => {
@@ -25,6 +28,8 @@ vi.mock("./services/packageMergeService", () => ({
   previewPackageMerge: vi.fn(),
   undoPackageMerge: vi.fn(),
   listPackageMergeHistory: vi.fn(),
+  previewConvertPackageMerge: vi.fn(),
+  convertPackageMerge: vi.fn(),
 }));
 
 type AuthenticatedUser = NonNullable<TrpcContext["user"]>;
@@ -157,6 +162,19 @@ describe("admin.packageMerge.execute - how a refusal leaves", () => {
       ["CONFIRMATION_REQUIRED", "BAD_REQUEST", "CONFIRMATION_REQUIRED"],
       ["HEADING_MISMATCH", "BAD_REQUEST", "HEADING_MISMATCH"],
       ["EMPTY_SOURCE_CHAPTER", "BAD_REQUEST", "EMPTY_SOURCE_CHAPTER"],
+      // IPE-PACK-MERGE-03: the source cannot be removed while Writer Studio
+      // names it; a snapshot that is not whole, or an id / label taken since
+      // the archive, is a precondition failure like every other unsafe undo.
+      ["SOURCE_IN_EDITORIAL_FLOW", "CONFLICT", "SOURCE_IN_EDITORIAL_FLOW"],
+      ["SOURCE_CHANGED_SINCE_MERGE", "CONFLICT", "SOURCE_CHANGED_SINCE_MERGE"],
+      // A source row holding a time the snapshot could not keep is refused
+      // whole: nothing is removed, so it is a conflict about the source, not a
+      // failed precondition of a restore.
+      ["SOURCE_SNAPSHOT_UNAVAILABLE", "CONFLICT", "SOURCE_SNAPSHOT_UNAVAILABLE"],
+      ["UNDO_SNAPSHOT_DAMAGED", "PRECONDITION_FAILED", "UNDO_SNAPSHOT_DAMAGED"],
+      ["UNDO_ID_REUSED", "PRECONDITION_FAILED", "UNDO_ID_REUSED"],
+      ["UNDO_LABEL_REUSED", "PRECONDITION_FAILED", "UNDO_LABEL_REUSED"],
+      ["UNDO_DEPENDENTS_REUSED", "PRECONDITION_FAILED", "UNDO_DEPENDENTS_REUSED"],
     ];
     for (const [code, tRpcCode, message] of cases) {
       execute.mockRejectedValueOnce(new PackageMergeError(code));
@@ -192,5 +210,78 @@ describe("admin.packageMerge.preview - the coverage travels through unchanged", 
       appRouter.createCaller(contextFor({ ...adminUser(), role: "user" })).admin.packageMerge.preview({ sourceEpisodeId: 10, targetEpisodeId: 20 })
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
     expect(preview).toHaveBeenCalledTimes(1);
+  });
+});
+
+// IPE-PACK-MERGE-03: one soft merge record is converted into a physical
+// archive only through its own preview, by an administrator.
+describe("admin.packageMerge.previewConvert / convert - the conversion boundary", () => {
+  const previewConvert = vi.mocked(packageMergeService.previewConvertPackageMerge);
+  const convert = vi.mocked(packageMergeService.convertPackageMerge);
+  const admin = () => appRouter.createCaller(contextFor(adminUser()));
+  const request = () => ({
+    mergeRecordId: 77,
+    fingerprint: FINGERPRINT,
+    reason: "แปลงการรวมเดิมเป็นเก็บถาวร",
+    confirmation: "CONVERT_PACKAGE_MERGE" as const,
+  });
+
+  beforeEach(() => {
+    previewConvert.mockReset();
+    convert.mockReset();
+    convert.mockResolvedValue({ record: {} as never, alreadyConverted: false });
+  });
+
+  it("previews one record, for the session's administrator, and nobody else", async () => {
+    previewConvert.mockResolvedValueOnce({ canConvert: true } as never);
+    await admin().admin.packageMerge.previewConvert({ mergeRecordId: 77 });
+    expect(previewConvert).toHaveBeenCalledWith({ mergeRecordId: 77 }, 99);
+
+    await expect(
+      appRouter.createCaller(contextFor({ ...adminUser(), role: "user" })).admin.packageMerge.previewConvert({ mergeRecordId: 77 })
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(appRouter.createCaller(contextFor(null)).admin.packageMerge.previewConvert({ mergeRecordId: 77 })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    expect(previewConvert).toHaveBeenCalledTimes(1);
+  });
+
+  it("converts only on the record's own fingerprint, a reason and the conversion literal", async () => {
+    await admin().admin.packageMerge.convert(request());
+    expect(convert.mock.calls[0]).toEqual([request(), 99]);
+
+    const caller = admin();
+    await expect(caller.admin.packageMerge.convert({ ...request(), confirmation: "MERGE_PACKAGE" as never })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    // The merge's own literal is not the conversion's: converting is a different, destructive step.
+    await expect(caller.admin.packageMerge.convert({ ...request(), confirmation: "UNDO_PACKAGE_MERGE" as never })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(caller.admin.packageMerge.convert({ ...request(), fingerprint: "short" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(caller.admin.packageMerge.convert({ ...request(), reason: " " })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(caller.admin.packageMerge.convert({ ...request(), mergeRecordId: 0 })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(convert).toHaveBeenCalledTimes(1);
+  });
+
+  it("carries each re-affirmation to the service exactly as it was given", async () => {
+    await admin().admin.packageMerge.convert({ ...request(), confirmExpansion: true });
+    expect(convert.mock.calls[0][0]).toEqual({ ...request(), confirmExpansion: true });
+    await admin().admin.packageMerge.convert({ ...request(), confirmContentChange: true });
+    expect(convert.mock.calls[1][0]).toEqual({ ...request(), confirmContentChange: true });
+    await expect(admin().admin.packageMerge.convert({ ...request(), confirmExpansion: "true" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(convert).toHaveBeenCalledTimes(2);
+  });
+
+  it("a signed-in non-admin is FORBIDDEN and the service is never invoked", async () => {
+    await expect(
+      appRouter.createCaller(contextFor({ ...adminUser(), role: "user" })).admin.packageMerge.convert(request())
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(convert).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["SOURCE_IN_EDITORIAL_FLOW", "CONFLICT"],
+    ["SOURCE_CHANGED_SINCE_MERGE", "CONFLICT"],
+    ["RECORD_NOT_ACTIVE", "CONFLICT"],
+    ["UNDO_SNAPSHOT_DAMAGED", "PRECONDITION_FAILED"],
+  ] as const)("a refusal leaves as the code the conversion reason maps to (%s)", async (code, tRpcCode) => {
+    convert.mockRejectedValueOnce(new PackageMergeError(code));
+    const error = await admin().admin.packageMerge.convert(request()).catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: tRpcCode, message: code });
   });
 });

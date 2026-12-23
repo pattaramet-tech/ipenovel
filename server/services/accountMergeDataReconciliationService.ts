@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import {
   accountMergeAuditLogs,
   accountMergeCases,
@@ -12,6 +12,7 @@ import {
   dailyCheckinRewardGrants,
   dailyCheckins,
   episodePurchases,
+  packageMergeTransferGrants,
   orders,
   purchases,
   readingProgress,
@@ -33,6 +34,7 @@ export const IPE007_HANDLED_DIRECT_TABLES = [
   "orders",
   "purchases",
   "episodePurchases",
+  "packageMergeTransferGrants",
   "couponUsages",
   "coupons",
   "sportsMatchVotes",
@@ -291,6 +293,8 @@ type Summary = {
   purchasesDeduped: number;
   episodePurchasesMoved: number;
   episodePurchasesDeduped: number;
+  transferGrantsMoved: number;
+  transferGrantsDeduped: number;
   couponUsagesMoved: number;
   personalCouponsMoved: number;
   sportsVotesMoved: number;
@@ -316,6 +320,8 @@ function createEmptySummary(): Summary {
     purchasesDeduped: 0,
     episodePurchasesMoved: 0,
     episodePurchasesDeduped: 0,
+    transferGrantsMoved: 0,
+    transferGrantsDeduped: 0,
     couponUsagesMoved: 0,
     personalCouponsMoved: 0,
     sportsVotesMoved: 0,
@@ -597,6 +603,37 @@ async function reconcileEntitlementRows(
     });
     await tx.delete(episodePurchases).where(eq(episodePurchases.id, row.id));
     summary.episodePurchasesDeduped += 1;
+  }
+
+  // Transfer rights have no sale or balance attached. Retain the merge id
+  // so a future Undo still revokes precisely the transferred rights.
+  const grants = await tx.select().from(packageMergeTransferGrants)
+    .where(inArray(packageMergeTransferGrants.userId, [sourceUserId, targetUserId]))
+    .orderBy(packageMergeTransferGrants.id).for("update");
+  const survivors = new Map<number, typeof packageMergeTransferGrants.$inferSelect>();
+  for (const grant of grants) {
+    if (grant.userId === targetUserId) survivors.set(grant.mergeRecordId, grant);
+  }
+  for (const grant of grants) {
+    if (grant.userId !== sourceUserId) continue;
+    const kept = survivors.get(grant.mergeRecordId);
+    if (!kept) {
+      await tx.update(packageMergeTransferGrants).set({ userId: targetUserId })
+        .where(eq(packageMergeTransferGrants.id, grant.id));
+      summary.transferGrantsMoved++;
+      continue;
+    }
+    if (kept.novelId !== grant.novelId || kept.sourceEpisodeId !== grant.sourceEpisodeId ||
+        kept.targetEpisodeId !== grant.targetEpisodeId) {
+      throw new Error("Inconsistent package transfer grant identity");
+    }
+    dedupes.push({
+      mergeCaseId: caseId, domain: "packageMergeTransferGrants",
+      sourceRowId: grant.id, targetRowId: kept.id,
+      keySummary: "merge:" + grant.mergeRecordId,
+    });
+    await tx.delete(packageMergeTransferGrants).where(eq(packageMergeTransferGrants.id, grant.id));
+    summary.transferGrantsDeduped++;
   }
 
   const sourceOrders = await tx

@@ -610,6 +610,13 @@
       "when": 1795000015000,
       "tag": "0086_package_merge",
       "breakpoints": true
+    },
+    {
+      "idx": 87,
+      "version": "5",
+      "when": 1795000016000,
+      "tag": "0087_package_merge_archive",
+      "breakpoints": true
     }
   ]
 }

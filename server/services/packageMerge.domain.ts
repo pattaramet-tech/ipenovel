@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { EPISODE_METADATA_COLUMNS } from "./episodeColumns";
 import { identicalPackMarkerLines } from "./packageMergeMarkers";
 import { projectPackageToc } from "./packageTocProjectionService";
 import { normalizeEpisodeRange } from "./readerService";
@@ -42,6 +43,13 @@ import { normalizeEpisodeRange } from "./readerService";
  * Nothing here reads or writes a database. The service
  * (packageMergeService.ts) loads facts under lock and hands them in, so every
  * rule below is unit-testable and identical between preview and execute.
+ *
+ * IPE-PACK-MERGE-03 - the source is REMOVED from `episodes`, not hidden. What
+ * makes that safe is decided here too: the source must not be named by Writer
+ * Studio (SOURCE_IN_EDITORIAL_FLOW - two real foreign keys point at it), every
+ * column of the row is archived in a snapshot whose hashes undo recomputes
+ * (verifySourceSnapshot), and a soft merge made before is converted into a
+ * physical archive only on a fresh proof (evaluateConversion).
  */
 
 export type PackageMergeBlockerCode =
@@ -68,7 +76,16 @@ export type PackageMergeBlockerCode =
   | "PENDING_ORDERS"
   | "PENDING_UPGRADES"
   | "SOURCE_ALREADY_MERGED"
-  | "TARGET_ALREADY_MERGED";
+  | "TARGET_ALREADY_MERGED"
+  /**
+   * IPE-PACK-MERGE-03 - Writer Studio still names the source: an editorial
+   * stage row or a publish-run item holds a real foreign key onto it
+   * (wees_episode_fk ON DELETE NO ACTION would refuse the removal outright;
+   * wpi_episode_fk ON DELETE SET NULL would silently orphan the link).
+   */
+  | "SOURCE_IN_EDITORIAL_FLOW"
+  /** IPE-PACK-MERGE-03 conversion - the soft-merged source row is no longer exactly what its record says was merged. */
+  | "SOURCE_CHANGED_SINCE_MERGE";
 
 export type PackageMergeWarningCode =
   | "SOURCE_LABEL_MISMATCH"
@@ -98,6 +115,16 @@ export type PackageMergeErrorCode =
   | "RECORD_NOT_FOUND"
   | "RECORD_NOT_ACTIVE"
   | "UNDO_UNSAFE"
+  /** IPE-PACK-MERGE-03 - the stored snapshot of the removed source no longer hashes to itself, or no longer describes the record it belongs to. */
+  | "UNDO_SNAPSHOT_DAMAGED"
+  /** IPE-PACK-MERGE-03 - another episodes row has taken the removed source's exact id; restoring would collide. */
+  | "UNDO_ID_REUSED"
+  /** IPE-PACK-MERGE-03 - another episode of the novel now carries the removed source's label; unique_novel_episode would refuse the restore. */
+  | "UNDO_LABEL_REUSED"
+  /** IPE-PACK-MERGE-03 - a chapter mapping the archive removed has been recreated in the meantime. */
+  | "UNDO_DEPENDENTS_REUSED"
+  /** IPE-PACK-MERGE-03 - the source row holds a time the database could not state as a whole second. Archiving it would store "no time" and lose that date, so nothing is removed. */
+  | "SOURCE_SNAPSHOT_UNAVAILABLE"
   | "CONFIRMATION_REQUIRED"
   /** The target holds chapters beyond the source and the administrator did not affirm that. */
   | "EXPANSION_CONFIRMATION_REQUIRED"
@@ -640,14 +667,146 @@ function unverifiedMessage(failure: CoverageUnverified, missing: string[]): stri
   }
 }
 
+/**
+ * Everything that depends on the two TEXTS: the chapter comparison, the
+ * coverage proof and the rules about headings, labels and empty chapters.
+ * Shared by the merge (IPE-PACK-MERGE-02) and by the conversion of a soft
+ * merge into a physical archive (IPE-PACK-MERGE-03), so a source is never
+ * removed on a weaker proof than the one that let it be merged.
+ *
+ * Both rows are present and neither text is empty - the callers see to that.
+ */
+export function evaluatePackageTexts(source: PackageRowInput, target: PackageRowInput): {
+  blockers: PackageMergeBlocker[];
+  warnings: PackageMergeWarning[];
+  comparison: PackageComparison;
+  coverage: PackageCoverage;
+} {
+  const blockers: PackageMergeBlocker[] = [];
+  const warnings: PackageMergeWarning[] = [];
+  const block = (code: PackageMergeBlockerCode, message: string, detail: Record<string, unknown> = {}) => {
+    if (!blockers.some((existing) => existing.code === code)) blockers.push({ code, message, detail });
+  };
+  const warn = (code: PackageMergeWarningCode, message: string, detail: Record<string, unknown> = {}) => {
+    warnings.push({ code, message, detail });
+  };
+
+  const sourceText = contentOf(source);
+  const targetText = contentOf(target);
+  // The reader's TOC reads a line like "#26" between two chapters as a
+  // heading. This merge reads it as prose, and only where that cannot hide
+  // anything: between two texts that are the same to the byte, over the range
+  // the surviving package's label announces (packageMergeMarkers.ts).
+  const markerLines = identicalPackMarkerLines(sourceText, targetText, labelBounds(target.episodeNumber));
+  const sourcePack = readChapters(sourceText, markerLines);
+  const targetPack = readChapters(targetText, markerLines);
+  const comparison = comparePackagesWithHeadings(source, target, sourcePack.headings, targetPack.headings);
+  const judged = judgeCoverage(sourcePack.chapters, targetPack.chapters);
+  const coverage = judged.coverage;
+
+  if (markerLines.size > 0) {
+    warn("INLINE_HASH_MARKER", "เนื้อหาของสองแพ็กมีบรรทัดที่ขึ้นต้นด้วย \"#\" อยู่ระหว่างบท (เช่น \"#26\") ซึ่งไม่ใช่หัวบท - การตรวจนี้อ่านบรรทัดนั้นเป็นส่วนหนึ่งของบท และไม่ได้แก้ไขเนื้อหาของแพ็ก", {
+      count: markerLines.size,
+      lines: Array.from(markerLines).sort((a, b) => a - b),
+    });
+  }
+
+  if (sourcePack.headings.numbers.length === 0) {
+    block("SOURCE_NO_HEADINGS", "ไม่พบหัวบท (เช่น \"บทที่ 451\") ในเนื้อหาของแพ็กต้นทาง จึงพิสูจน์ว่าเป็นบทเดียวกันไม่ได้", { episodeId: source.id });
+  }
+  if (targetPack.headings.numbers.length === 0) {
+    block("TARGET_NO_HEADINGS", "ไม่พบหัวบท (เช่น \"บทที่ 451\") ในเนื้อหาของแพ็กปลายทาง จึงพิสูจน์ว่าเป็นบทเดียวกันไม่ได้", { episodeId: target.id });
+  }
+  // A source with no chapters at all has none to miss: its NO_HEADINGS
+  // blocker above is the whole of it, and would only be repeated here.
+  const nothingToMiss = judged.unverified?.reason === "missing" && coverage.missing.length === 0;
+  if (judged.unverified && !nothingToMiss) {
+    block("HEADING_MISMATCH", unverifiedMessage(judged.unverified, coverage.missing), {
+      ...judged.unverified,
+      sourceCount: comparison.headingCount.source,
+      targetCount: comparison.headingCount.target,
+      missingInTarget: coverage.missing,
+      extraInTarget: coverage.extra,
+    });
+  }
+  if (source.isFree && !target.isFree) {
+    block("FREE_ACCESS_LOST", "แพ็กต้นทางเปิดให้อ่านฟรี เลือกปลายทางที่เปิดให้อ่านฟรีด้วย");
+  }
+
+  // "Consecutive distinct heads" on both sides: every chapter number once, in
+  // order, with no gap. A duplicate, a gap or a reorder is never paired around.
+  const sourceSequence = consecutive(sourcePack.headings);
+  const targetSequence = consecutive(targetPack.headings);
+  if (!sourceSequence || !targetSequence) {
+    const side = sourceSequence ? "แพ็กปลายทาง" : targetSequence ? "แพ็กต้นทาง" : "ทั้งสองแพ็ก";
+    block("INVALID_SEQUENCE", `พบเลขบทซ้ำ ขาด หรือเรียงผิดในเนื้อหาของ${side} กรุณาตรวจลำดับหัวบทก่อนรวมแพ็ก`, {
+      source: !sourceSequence,
+      target: !targetSequence,
+      episodeIds: [sourceSequence ? null : source.id, targetSequence ? null : target.id].filter((id): id is number => id !== null),
+    });
+  }
+
+  // A heading alone cannot replace the chapter a reader paid for - on either side.
+  const emptySourceChapter = firstEmptyChapter(sourcePack.chapters);
+  if (emptySourceChapter !== null) {
+    block("EMPTY_SOURCE_CHAPTER", `แพ็กต้นทางมีหัวบทแต่ไม่มีเนื้อหาในบทที่ ${emptySourceChapter} - บทว่างพิสูจน์ว่าเป็นบทเดียวกับปลายทางไม่ได้`, {
+      chapter: emptySourceChapter,
+    });
+  }
+  const emptyTargetChapter = firstEmptyChapter(targetPack.chapters);
+  if (emptyTargetChapter !== null) {
+    block("EMPTY_TARGET_CHAPTER", `ปลายทางมีหัวบทแต่ไม่มีเนื้อหาในบทที่ ${emptyTargetChapter}`, { chapter: emptyTargetChapter });
+  }
+  if (!comparison.targetLabelMatchesHeadings) {
+    block("TARGET_LABEL_MISMATCH", "เลขตอนของแพ็กปลายทางไม่ตรงกับหัวบทจริงในเนื้อหา - แพ็กที่จะเหลือไว้ต้องมีเลขตอนถูกต้องก่อน", {
+      label: target.episodeNumber,
+      firstHeading: comparison.targetHeadings[0] ?? null,
+      lastHeading: targetPack.headings.last,
+      headingCount: comparison.headingCount.target,
+    });
+  }
+
+  // The retired duplicate's label is exactly what this feature tolerates: the
+  // real headings and bodies decide, and nothing on the way out has to be fixed.
+  if (!comparison.sourceLabelMatchesHeadings) {
+    warn("SOURCE_LABEL_MISMATCH", "เลขตอนของแพ็กต้นทางไม่ตรงกับหัวบทจริงในเนื้อหา - อาการปกติของแพ็กซ้ำที่กำลังจะปลด การเทียบใช้หัวบทและเนื้อหาจริง ไม่ต้องแก้ไขเลขตอนนี้", {
+      label: source.episodeNumber,
+      firstHeading: comparison.sourceHeadings[0] ?? null,
+      lastHeading: sourcePack.headings.last,
+      headingCount: comparison.headingCount.source,
+    });
+  }
+
+  // Only a difference of PROSE is reported here, and only where the
+  // administrator can do something about it. A text that merely reflows its
+  // whitespace is the same content and is not called different.
+  if (coverage?.requiresContentConfirmation) {
+    warn("CONTENT_DIFFERS", `เนื้อหาของบทที่ ${chapterList(judged.edited)} ในแพ็กปลายทางแตกต่างจากต้นทาง (เลขบทเดียวกัน) - ผู้ซื้อต้นทางจะอ่านเนื้อหาของแพ็กปลายทางแทน ต้องยืนยันว่าทราบข้อแตกต่างนี้ก่อนรวม`, {
+      chapters: judged.edited,
+      count: judged.edited.length,
+      identicalIgnoringWhitespace: comparison.contentIdenticalIgnoringWhitespace,
+      sourceLength: comparison.contentLength.source,
+      targetLength: comparison.contentLength.target,
+    });
+  }
+
+  return { blockers, warnings, comparison, coverage };
+}
+
 export interface MergeEvaluationInput {
   source: PackageRowInput | null;
   target: PackageRowInput | null;
   /** chapterEpisodeIds mapped into each package (packageChapterMappings). */
-  mappings: { source: number[]; target: number[]; sourceMappedAsChapter: boolean; targetMappedAsChapter: boolean };
+  mappings: { source: number[]; target: number[]; sourceMappedAsChapter: boolean; targetMappedAsChapter: boolean; invalidChapters?: boolean };
   owners: { source: OwnershipChannel; target: OwnershipChannel };
   commerce: { pendingOrders: number; pendingUpgrades: number; cartLines: number };
   merges: { sourceActive: boolean; targetActive: boolean };
+  /**
+   * IPE-PACK-MERGE-03 - Writer Studio rows that name the SOURCE: editorial
+   * stage rows and publish-run items. Either one holds a real foreign key
+   * onto the episode row the archive removes.
+   */
+  editorial?: { stages: number; publishItems: number };
   /** Other packages of the novel whose LABEL range overlaps the target's label - ids and labels only. */
   otherPacks: Array<{ id: number; episodeNumber: string }>;
 }
@@ -724,10 +883,23 @@ export function evaluatePackageMerge(input: MergeEvaluationInput): MergeEvaluati
   const sourceMapping = Array.from(new Set(input.mappings.source)).sort((a, b) => a - b);
   const targetMapping = Array.from(new Set(input.mappings.target)).sort((a, b) => a - b);
   const mappingsIdentical = sourceMapping.join(",") === targetMapping.join(",");
-  if (!mappingsIdentical || input.mappings.sourceMappedAsChapter || input.mappings.targetMappedAsChapter) {
-    block("UNSAFE_MAPPINGS", "การผูกบทเข้ากับแพ็ก (chapter mapping) ของสองแพ็กไม่ตรงกัน - ผู้ซื้อต้นทางอาจสูญเสียสิทธิ์อ่านบทที่แยกไว้", {
+  if (!mappingsIdentical || input.mappings.sourceMappedAsChapter || input.mappings.targetMappedAsChapter || input.mappings.invalidChapters) {
+    block("UNSAFE_MAPPINGS", "การผูกบทของสองแพ็กไม่ตรงกัน หรือมีบทที่หายไปหรืออยู่ผิดเรื่อง - ผู้ซื้อต้นทางอาจสูญเสียสิทธิ์อ่านบทที่แยกไว้", {
       sourceMappedChapters: sourceMapping.length,
       targetMappedChapters: targetMapping.length,
+    });
+  }
+
+  // IPE-PACK-MERGE-03: the source row is REMOVED, and two tables hold real
+  // foreign keys onto it. A stage row would make the removal fail (NO
+  // ACTION); a publish-run item would lose its episode (SET NULL). Neither
+  // is ever let to fire: Writer Studio owns the episode, exactly as the draft
+  // mutation guard decides (EPISODE_IN_EDITORIAL_FLOW).
+  const editorial = input.editorial ?? { stages: 0, publishItems: 0 };
+  if (editorial.stages > 0 || editorial.publishItems > 0) {
+    block("SOURCE_IN_EDITORIAL_FLOW", "แพ็กต้นทางยังถูกอ้างถึงโดย Writer Studio (รายการเวทีบรรณาธิการหรือรายการในรอบเผยแพร่) - การรวมจะลบแถวแพ็กนี้ออกจากรายการตอน ซึ่งทำไม่ได้ขณะที่ Writer Studio ยังอ้างถึงอยู่", {
+      stages: editorial.stages,
+      publishItems: editorial.publishItems,
     });
   }
 
@@ -751,104 +923,11 @@ export function evaluatePackageMerge(input: MergeEvaluationInput): MergeEvaluati
     source && target && source.id !== target.id &&
     !blockers.some((b) => b.code === "SOURCE_MISSING_CONTENT" || b.code === "TARGET_MISSING_CONTENT");
   if (source && target && textComparable) {
-    const sourceText = contentOf(source);
-    const targetText = contentOf(target);
-    // The reader's TOC reads a line like "#26" between two chapters as a
-    // heading. This merge reads it as prose, and only where that cannot hide
-    // anything: between two texts that are the same to the byte, over the range
-    // the surviving package's label announces (packageMergeMarkers.ts).
-    const markerLines = identicalPackMarkerLines(sourceText, targetText, labelBounds(target.episodeNumber));
-    const sourcePack = readChapters(sourceText, markerLines);
-    const targetPack = readChapters(targetText, markerLines);
-    comparison = comparePackagesWithHeadings(source, target, sourcePack.headings, targetPack.headings);
-    const judged = judgeCoverage(sourcePack.chapters, targetPack.chapters);
-    coverage = judged.coverage;
-
-    if (markerLines.size > 0) {
-      warn("INLINE_HASH_MARKER", "เนื้อหาของสองแพ็กมีบรรทัดที่ขึ้นต้นด้วย \"#\" อยู่ระหว่างบท (เช่น \"#26\") ซึ่งไม่ใช่หัวบท - การตรวจนี้อ่านบรรทัดนั้นเป็นส่วนหนึ่งของบท และไม่ได้แก้ไขเนื้อหาของแพ็ก", {
-        count: markerLines.size,
-        lines: Array.from(markerLines).sort((a, b) => a - b),
-      });
-    }
-
-    if (sourcePack.headings.numbers.length === 0) {
-      block("SOURCE_NO_HEADINGS", "ไม่พบหัวบท (เช่น \"บทที่ 451\") ในเนื้อหาของแพ็กต้นทาง จึงพิสูจน์ว่าเป็นบทเดียวกันไม่ได้", { episodeId: source.id });
-    }
-    if (targetPack.headings.numbers.length === 0) {
-      block("TARGET_NO_HEADINGS", "ไม่พบหัวบท (เช่น \"บทที่ 451\") ในเนื้อหาของแพ็กปลายทาง จึงพิสูจน์ว่าเป็นบทเดียวกันไม่ได้", { episodeId: target.id });
-    }
-    // A source with no chapters at all has none to miss: its NO_HEADINGS
-    // blocker above is the whole of it, and would only be repeated here.
-    const nothingToMiss = judged.unverified?.reason === "missing" && coverage.missing.length === 0;
-    if (judged.unverified && !nothingToMiss) {
-      block("HEADING_MISMATCH", unverifiedMessage(judged.unverified, coverage.missing), {
-        ...judged.unverified,
-        sourceCount: comparison.headingCount.source,
-        targetCount: comparison.headingCount.target,
-        missingInTarget: coverage.missing,
-        extraInTarget: coverage.extra,
-      });
-    }
-    if (source.isFree && !target.isFree) {
-      block("FREE_ACCESS_LOST", "แพ็กต้นทางเปิดให้อ่านฟรี เลือกปลายทางที่เปิดให้อ่านฟรีด้วย");
-    }
-
-    // "Consecutive distinct heads" on both sides: every chapter number once, in
-    // order, with no gap. A duplicate, a gap or a reorder is never paired around.
-    const sourceSequence = consecutive(sourcePack.headings);
-    const targetSequence = consecutive(targetPack.headings);
-    if (!sourceSequence || !targetSequence) {
-      const side = sourceSequence ? "แพ็กปลายทาง" : targetSequence ? "แพ็กต้นทาง" : "ทั้งสองแพ็ก";
-      block("INVALID_SEQUENCE", `พบเลขบทซ้ำ ขาด หรือเรียงผิดในเนื้อหาของ${side} กรุณาตรวจลำดับหัวบทก่อนรวมแพ็ก`, {
-        source: !sourceSequence,
-        target: !targetSequence,
-        episodeIds: [sourceSequence ? null : source.id, targetSequence ? null : target.id].filter((id): id is number => id !== null),
-      });
-    }
-
-    // A heading alone cannot replace the chapter a reader paid for - on either side.
-    const emptySourceChapter = firstEmptyChapter(sourcePack.chapters);
-    if (emptySourceChapter !== null) {
-      block("EMPTY_SOURCE_CHAPTER", `แพ็กต้นทางมีหัวบทแต่ไม่มีเนื้อหาในบทที่ ${emptySourceChapter} - บทว่างพิสูจน์ว่าเป็นบทเดียวกับปลายทางไม่ได้`, {
-        chapter: emptySourceChapter,
-      });
-    }
-    const emptyTargetChapter = firstEmptyChapter(targetPack.chapters);
-    if (emptyTargetChapter !== null) {
-      block("EMPTY_TARGET_CHAPTER", `ปลายทางมีหัวบทแต่ไม่มีเนื้อหาในบทที่ ${emptyTargetChapter}`, { chapter: emptyTargetChapter });
-    }
-    if (!comparison.targetLabelMatchesHeadings) {
-      block("TARGET_LABEL_MISMATCH", "เลขตอนของแพ็กปลายทางไม่ตรงกับหัวบทจริงในเนื้อหา - แพ็กที่จะเหลือไว้ต้องมีเลขตอนถูกต้องก่อน", {
-        label: target.episodeNumber,
-        firstHeading: comparison.targetHeadings[0] ?? null,
-        lastHeading: targetPack.headings.last,
-        headingCount: comparison.headingCount.target,
-      });
-    }
-
-    // The retired duplicate's label is exactly what this feature tolerates: the
-    // real headings and bodies decide, and nothing on the way out has to be fixed.
-    if (!comparison.sourceLabelMatchesHeadings) {
-      warn("SOURCE_LABEL_MISMATCH", "เลขตอนของแพ็กต้นทางไม่ตรงกับหัวบทจริงในเนื้อหา - อาการปกติของแพ็กซ้ำที่กำลังจะปลด การเทียบใช้หัวบทและเนื้อหาจริง ไม่ต้องแก้ไขเลขตอนนี้", {
-        label: source.episodeNumber,
-        firstHeading: comparison.sourceHeadings[0] ?? null,
-        lastHeading: sourcePack.headings.last,
-        headingCount: comparison.headingCount.source,
-      });
-    }
-
-    // Only a difference of PROSE is reported here, and only where the
-    // administrator can do something about it. A text that merely reflows its
-    // whitespace is the same content and is not called different.
-    if (coverage?.requiresContentConfirmation) {
-      warn("CONTENT_DIFFERS", `เนื้อหาของบทที่ ${chapterList(judged.edited)} ในแพ็กปลายทางแตกต่างจากต้นทาง (เลขบทเดียวกัน) - ผู้ซื้อต้นทางจะอ่านเนื้อหาของแพ็กปลายทางแทน ต้องยืนยันว่าทราบข้อแตกต่างนี้ก่อนรวม`, {
-        chapters: judged.edited,
-        count: judged.edited.length,
-        identicalIgnoringWhitespace: comparison.contentIdenticalIgnoringWhitespace,
-        sourceLength: comparison.contentLength.source,
-        targetLength: comparison.contentLength.target,
-      });
-    }
+    const texts = evaluatePackageTexts(source, target);
+    for (const blocker of texts.blockers) block(blocker.code, blocker.message, blocker.detail);
+    warnings.push(...texts.warnings);
+    comparison = texts.comparison;
+    coverage = texts.coverage;
   }
 
   if (source && target && source.id !== target.id && priceText(source.price) !== priceText(target.price)) {
@@ -905,11 +984,13 @@ export interface MergeFingerprintInput {
   source: FingerprintRow;
   target: FingerprintRow;
   mappings: { source: number[]; target: number[] };
-  /** Who holds the source (who gains a derived right), the target, and the overlap (who must not gain twice). */
+  /** Who holds the source (who gains a transfer right), the target, and the overlap (who must not be granted twice). */
   owners: { source: OwnershipChannel; target: OwnershipChannel; overlap: number[] };
   commerce: { pendingOrders: number; pendingUpgrades: number; cartLines: number };
   /** The coverage the administrator was shown and may have affirmed; null when the texts could not be compared. */
   coverage: PackageCoverage | null;
+  /** IPE-PACK-MERGE-03 - Writer Studio rows naming the source; a merge is refused while any exists. */
+  editorial: { stages: number; publishItems: number };
 }
 
 /**
@@ -924,11 +1005,15 @@ export interface MergeFingerprintInput {
  * of one coverage is never executed against another. Both texts' hashes are
  * bound as well; the coverage is spelled out so the binding does not depend
  * on the proof being recomputed the same way by an older build.
+ *
+ * v4 (IPE-PACK-MERGE-03) binds the Writer Studio rows naming the source with
+ * everything else: a stage row or publish-run item that appears after the
+ * preview makes the archive impossible, so it makes the preview stale too.
  */
 export function buildMergeFingerprint(input: MergeFingerprintInput): string {
   const { coverage } = input;
   const canonical = {
-    v: 3,
+    v: 4,
     latestMergeId: input.latestMergeId ?? 0,
     actorAdminId: input.actorAdminId,
     novelId: input.novelId,
@@ -948,6 +1033,7 @@ export function buildMergeFingerprint(input: MergeFingerprintInput): string {
       overlap: Array.from(new Set(input.owners.overlap)).sort((a, b) => a - b),
     },
     commerce: input.commerce,
+    editorial: { stages: input.editorial.stages, publishItems: input.editorial.publishItems },
     coverage: coverage === null
       ? null
       : {
@@ -965,6 +1051,378 @@ export function buildMergeFingerprint(input: MergeFingerprintInput): string {
 /** Throws the first blocker; execute calls it only after the fingerprint matched. */
 export function assertMergeAllowed(evaluation: MergeEvaluation): void {
   if (evaluation.blockers.length > 0) throw new PackageMergeError(evaluation.blockers[0].code);
+}
+
+// ---------------------------------------------------------------------------
+// IPE-PACK-MERGE-03: the snapshot of a removed source row
+// ---------------------------------------------------------------------------
+
+/**
+ * The `episodes` columns a snapshot keeps as JSON, in table order - every
+ * column of the row except `content`, which is kept as the text itself. The
+ * list is read off the table, so a column added to `episodes` later is
+ * archived and restored with the row without this being touched.
+ */
+export const EPISODE_METADATA_KEYS: readonly string[] = Object.keys(EPISODE_METADATA_COLUMNS);
+
+/** The TIMESTAMP columns of `episodes`. They are archived as the database's own epoch seconds, never as a wall-clock string. */
+export const EPISODE_TIMESTAMP_KEYS = ["publishedAt", "firstPublishedAt", "createdAt", "updatedAt"] as const;
+
+/** One timestamp as the snapshot stores it: the database's epoch seconds, with the ISO instant beside it to be read by a person. */
+export interface SnapshotTimestamp {
+  epoch: number;
+  iso: string;
+}
+
+/** The row without its text, as the snapshot's JSON holds it: timestamps as SnapshotTimestamp, everything else as the driver returned it. */
+export type SnapshotMetadata = Record<string, unknown>;
+
+function isEpoch(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Canonical JSON of a source row's metadata. The keys are written in table
+ * order and nowhere else, so the same row always serializes to the same
+ * bytes and sha256 over it is a real integrity check. `epochs` carries, per
+ * timestamp column, the UNIX_TIMESTAMP the database itself answered for the
+ * locked row - a restore writes it back with FROM_UNIXTIME and so does not
+ * depend on the time zone of the process or session performing it.
+ */
+export function serializeEpisodeMetadata(row: Record<string, unknown>, epochs: Record<string, number | null>): string {
+  const metadata: SnapshotMetadata = {};
+  for (const key of EPISODE_METADATA_KEYS) {
+    if (EPISODE_TIMESTAMP_KEYS.some((timestamp) => timestamp === key)) {
+      const epoch = epochs[key] ?? null;
+      metadata[key] = epoch === null ? null : { epoch, iso: new Date(epoch * 1000).toISOString() };
+      continue;
+    }
+    const value = row[key];
+    // The driver maps TINYINT(1) to a boolean; the snapshot keeps the number
+    // the row holds so nothing depends on how a future driver maps it.
+    metadata[key] = typeof value === "boolean" ? (value ? 1 : 0) : (value instanceof Date ? value.toISOString() : value);
+  }
+  return JSON.stringify(metadata);
+}
+
+/** A timestamp of a snapshot as { epoch, iso }; null for NULL, for anything else. */
+export function snapshotTimestamp(value: unknown): SnapshotTimestamp | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "object") return null;
+  const epoch = (value as Record<string, unknown>).epoch;
+  const iso = (value as Record<string, unknown>).iso;
+  if (!isEpoch(epoch) || typeof iso !== "string") return null;
+  return { epoch, iso };
+}
+
+/** What a verified snapshot lets undo put back: the id, the label, the text and the metadata. */
+export interface VerifiedSnapshot {
+  sourceEpisodeId: number;
+  novelId: number;
+  episodeNumber: string;
+  metadata: SnapshotMetadata;
+  content: string;
+}
+
+/** The facts of the merge record a snapshot must agree with. */
+export interface SnapshotRecordFacts {
+  id: number;
+  novelId: number;
+  sourceEpisodeId: number;
+  sourceEpisodeNumber: string;
+  sourceContentSha256: string;
+}
+
+/**
+ * Proof that a stored snapshot is exactly what was archived, and that it is
+ * the snapshot of THIS record. Every check recomputes from the stored bytes:
+ *
+ *   UNDO_SNAPSHOT_DAMAGED  metadataJson no longer hashes to metadataSha256,
+ *                          content no longer hashes to contentSha256, a
+ *                          timestamp is not a whole epoch, or the row's id,
+ *                          novel, label or text disagrees with the record.
+ *
+ * The proof fails closed: a snapshot that cannot be parsed, or that is short
+ * of a column the table has today, is damaged too. Nothing is restored from a
+ * snapshot that did not pass all of this.
+ */
+export function verifySourceSnapshot(
+  snapshot: {
+    sourceEpisodeId: number;
+    metadataJson: string;
+    metadataSha256: string;
+    content: string;
+    contentSha256: string;
+    dependentsJson: string;
+    dependentsSha256: string;
+  },
+  record: SnapshotRecordFacts
+): VerifiedSnapshot {
+  const damaged = () => new PackageMergeError("UNDO_SNAPSHOT_DAMAGED");
+  if (sha256Text(snapshot.metadataJson) !== snapshot.metadataSha256) throw damaged();
+  if (sha256Text(snapshot.content) !== snapshot.contentSha256) throw damaged();
+  if (sha256Text(snapshot.dependentsJson) !== snapshot.dependentsSha256) throw damaged();
+  if (sha256Text(snapshot.content) !== record.sourceContentSha256) throw damaged();
+
+  let metadata: unknown;
+  try {
+    metadata = JSON.parse(snapshot.metadataJson);
+  } catch {
+    throw damaged();
+  }
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) throw damaged();
+  const row = metadata as SnapshotMetadata;
+  for (const key of EPISODE_METADATA_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(row, key)) throw damaged();
+  }
+  for (const key of EPISODE_TIMESTAMP_KEYS) {
+    const value = row[key];
+    if (value !== null && snapshotTimestamp(value) === null) throw damaged();
+  }
+  if (
+    row.id !== record.sourceEpisodeId ||
+    snapshot.sourceEpisodeId !== record.sourceEpisodeId ||
+    row.novelId !== record.novelId ||
+    row.episodeNumber !== record.sourceEpisodeNumber
+  ) {
+    throw damaged();
+  }
+  return {
+    sourceEpisodeId: record.sourceEpisodeId,
+    novelId: record.novelId,
+    episodeNumber: record.sourceEpisodeNumber,
+    metadata: row,
+    content: snapshot.content,
+  };
+}
+
+/** One chapter-mapping row removed with the package, as the snapshot keeps it for undo. */
+export interface ArchivedMappingRow {
+  id: number;
+  novelId: number;
+  packageEpisodeId: number;
+  chapterEpisodeId: number;
+  sortOrder: number;
+  derivation: string;
+  createdAt: SnapshotTimestamp | null;
+}
+
+/** What the archive removed besides the row itself. Only chapter mappings today; the shape allows more. */
+export interface ArchiveDependents {
+  version: 1;
+  mappings: ArchivedMappingRow[];
+}
+
+export const EMPTY_DEPENDENTS: ArchiveDependents = { version: 1, mappings: [] };
+
+export function serializeDependents(dependents: ArchiveDependents): string {
+  return JSON.stringify({
+    version: 1,
+    mappings: dependents.mappings
+      .map((row) => [row.id, row.novelId, row.packageEpisodeId, row.chapterEpisodeId, row.sortOrder, row.derivation, row.createdAt?.epoch ?? null] as const)
+      .sort((a, b) => a[0] - b[0]),
+  });
+}
+
+/** The dependents of a snapshot, or UNDO_SNAPSHOT_DAMAGED when they are not what was written. */
+export function parseDependents(snapshot: { dependentsJson: string; dependentsSha256: string }): ArchiveDependents {
+  const damaged = () => new PackageMergeError("UNDO_SNAPSHOT_DAMAGED");
+  if (sha256Text(snapshot.dependentsJson) !== snapshot.dependentsSha256) throw damaged();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(snapshot.dependentsJson);
+  } catch {
+    throw damaged();
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw damaged();
+  const value = parsed as { version?: unknown; mappings?: unknown };
+  if (value.version !== 1 || !Array.isArray(value.mappings)) throw damaged();
+  const mappings = value.mappings.map((entry): ArchivedMappingRow => {
+    if (!Array.isArray(entry) || entry.length !== 7) throw damaged();
+    const [id, novelId, packageEpisodeId, chapterEpisodeId, sortOrder, derivation, epoch] = entry as unknown[];
+    if (
+      !isEpoch(id) || !isEpoch(novelId) || !isEpoch(packageEpisodeId) || !isEpoch(chapterEpisodeId) ||
+      !isEpoch(sortOrder) || typeof derivation !== "string" || (epoch !== null && !isEpoch(epoch))
+    ) {
+      throw damaged();
+    }
+    return {
+      id, novelId, packageEpisodeId, chapterEpisodeId, sortOrder, derivation,
+      createdAt: epoch === null ? null : { epoch, iso: new Date(epoch * 1000).toISOString() },
+    };
+  });
+  return { version: 1, mappings };
+}
+
+// ---------------------------------------------------------------------------
+// IPE-PACK-MERGE-03: conversion of a soft merge into a physical archive
+// ---------------------------------------------------------------------------
+
+export interface ConversionFingerprintInput {
+  recordId: number;
+  actorAdminId: number;
+  novelId: number;
+  source: FingerprintRow;
+  target: FingerprintRow;
+  mappings: { source: number[]; target: number[] };
+  owners: { source: OwnershipChannel; target: OwnershipChannel; overlap: number[] };
+  commerce: { pendingOrders: number; pendingUpgrades: number; cartLines: number };
+  editorial: { stages: number; publishItems: number };
+  coverage: PackageCoverage | null;
+}
+
+/**
+ * sha256 over everything the conversion preview showed, bound to the record
+ * and the administrator who saw it. The same rule as the merge fingerprint: a
+ * source edited, a reader who bought the target, a stage row that appeared -
+ * any of it makes the conversion preview stale.
+ */
+export function buildConversionFingerprint(input: ConversionFingerprintInput): string {
+  const merge = buildMergeFingerprint({
+    latestMergeId: input.recordId,
+    actorAdminId: input.actorAdminId,
+    novelId: input.novelId,
+    source: input.source,
+    target: input.target,
+    mappings: input.mappings,
+    owners: input.owners,
+    commerce: input.commerce,
+    editorial: input.editorial,
+    coverage: input.coverage,
+  });
+  return createHash("sha256").update(`convert:${input.recordId}:${merge}`, "utf8").digest("hex");
+}
+
+export interface ConversionEvaluationInput {
+  /** The soft-merge record being converted. */
+  record: SnapshotRecordFacts & { targetEpisodeId: number };
+  /** The soft-merged source row as it is now: unpublished, still in `episodes`. */
+  source: PackageRowInput | null;
+  target: PackageRowInput | null;
+  mappings: { source: number[]; target: number[]; sourceMappedAsChapter: boolean; targetMappedAsChapter: boolean; invalidChapters?: boolean };
+  owners: { source: OwnershipChannel; target: OwnershipChannel };
+  commerce: { pendingOrders: number; pendingUpgrades: number; cartLines: number };
+  editorial: { stages: number; publishItems: number };
+  /** Another ACTIVE merge record involves the source or the target besides the one being converted. */
+  chained: boolean;
+}
+
+export interface ConversionEvaluation {
+  blockers: PackageMergeBlocker[];
+  warnings: PackageMergeWarning[];
+  comparison: PackageComparison | null;
+  coverage: PackageCoverage | null;
+  effect: ReturnType<typeof ownershipEffect> | null;
+}
+
+/**
+ * IPE-PACK-MERGE-03 - may this soft merge be converted into a physical
+ * archive? The same rules as a merge, on the rows as they are NOW, plus the
+ * proof that the archived package is still what was merged (the proof undo
+ * has always made): same id, novel, label and text as the record says, and
+ * still unpublished. The chapters are proven again between the two texts -
+ * the target may have been corrected since the merge - and a difference that
+ * needs an affirmation is asked for again, never inherited.
+ *
+ * Fail closed like the merge: a row that cannot be compared is not converted.
+ */
+export function evaluateConversion(input: ConversionEvaluationInput): ConversionEvaluation {
+  const { record, source, target } = input;
+  const blockers: PackageMergeBlocker[] = [];
+  const warnings: PackageMergeWarning[] = [];
+  const warn = (code: PackageMergeWarningCode, message: string, detail: Record<string, unknown> = {}) => {
+    warnings.push({ code, message, detail });
+  };
+  const block = (code: PackageMergeBlockerCode, message: string, detail: Record<string, unknown> = {}) => {
+    if (!blockers.some((existing) => existing.code === code)) blockers.push({ code, message, detail });
+  };
+
+  if (!source) {
+    block("SOURCE_MISSING", "แถวของแพ็กต้นทางไม่มีอยู่แล้ว - การรวมนี้ถูกเก็บถาวรไปแล้ว หรือแพ็กถูกลบนอกระบบ จึงแปลงไม่ได้", { episodeId: record.sourceEpisodeId });
+  }
+  if (!target) block("TARGET_MISSING", "ไม่พบแพ็กปลายทางของการรวมนี้", { episodeId: record.targetEpisodeId });
+  if (source) {
+    if (
+      source.id !== record.sourceEpisodeId ||
+      source.novelId !== record.novelId ||
+      source.episodeNumber !== record.sourceEpisodeNumber ||
+      sha256Text(source.content ?? "") !== record.sourceContentSha256 ||
+      source.isPublished !== false
+    ) {
+      block("SOURCE_CHANGED_SINCE_MERGE", "แพ็กต้นทางเปลี่ยนไปจากตอนที่รวม (ถูกแก้ไข เปลี่ยนเลขตอน หรือเผยแพร่ใหม่) - ต้องยกเลิกการรวมนี้แล้วรวมใหม่ จึงจะเก็บถาวรได้", {
+        episodeId: source.id,
+      });
+    }
+    if (!isPackageRow(source)) block("SOURCE_NOT_PACKAGE", "ตอนที่เป็นต้นทางไม่ใช่แพ็ก", { episodeId: source.id });
+    if ((source.content ?? "").trim().length === 0) block("SOURCE_MISSING_CONTENT", "แพ็กต้นทางไม่มีเนื้อหา จึงพิสูจน์ว่าเป็นแพ็กเดียวกันไม่ได้", { episodeId: source.id });
+  }
+  if (target) {
+    if (target.id !== record.targetEpisodeId || target.novelId !== record.novelId) {
+      block("NOVEL_MISMATCH", "แพ็กปลายทางของการรวมนี้ไม่ตรงกับบันทึก หรืออยู่คนละนิยาย", { episodeId: target.id });
+    }
+    if (!isPackageRow(target)) block("TARGET_NOT_PACKAGE", "ตอนที่เป็นปลายทางไม่ใช่แพ็ก", { episodeId: target.id });
+    if (target.isPublished !== true) {
+      block("TARGET_NOT_PUBLISHED", "แพ็กปลายทางไม่ได้เผยแพร่อยู่ (Draft) - ผู้อ่านต้องมีแพ็กปลายทางที่อ่านได้ก่อนเก็บถาวร", { episodeId: target.id });
+    }
+    if ((target.content ?? "").trim().length === 0) block("TARGET_MISSING_CONTENT", "แพ็กปลายทางไม่มีเนื้อหา", { episodeId: target.id });
+  }
+  if (input.chained) {
+    block("SOURCE_ALREADY_MERGED", "แพ็กใดแพ็กหนึ่งของการรวมนี้อยู่ในการรวมอื่นที่ยังมีผลอยู่ - ต้องยกเลิกการรวมนั้นก่อน");
+  }
+
+  const sourceMapping = Array.from(new Set(input.mappings.source)).sort((a, b) => a - b);
+  const targetMapping = Array.from(new Set(input.mappings.target)).sort((a, b) => a - b);
+  if (sourceMapping.join(",") !== targetMapping.join(",") || input.mappings.sourceMappedAsChapter || input.mappings.targetMappedAsChapter || input.mappings.invalidChapters) {
+    block("UNSAFE_MAPPINGS", "การผูกบทของสองแพ็กไม่ตรงกัน หรือมีบทที่หายไปหรืออยู่ผิดเรื่อง - ผู้ซื้อต้นทางอาจสูญเสียสิทธิ์อ่านบทที่แยกไว้", {
+      sourceMappedChapters: sourceMapping.length,
+      targetMappedChapters: targetMapping.length,
+    });
+  }
+  if (input.editorial.stages > 0 || input.editorial.publishItems > 0) {
+    block("SOURCE_IN_EDITORIAL_FLOW", "แพ็กต้นทางยังถูกอ้างถึงโดย Writer Studio (รายการเวทีบรรณาธิการหรือรายการในรอบเผยแพร่) - การเก็บถาวรจะลบแถวแพ็กนี้ออกจากรายการตอน ซึ่งทำไม่ได้ขณะที่ Writer Studio ยังอ้างถึงอยู่", {
+      stages: input.editorial.stages,
+      publishItems: input.editorial.publishItems,
+    });
+  }
+  if (input.commerce.pendingOrders > 0) {
+    block("PENDING_ORDERS", "มีคำสั่งซื้อของแพ็กที่เลือกยังรอชำระหรือรอตรวจสอบ - ต้องอนุมัติหรือยกเลิกให้เสร็จก่อน", { count: input.commerce.pendingOrders });
+  }
+  if (input.commerce.pendingUpgrades > 0) {
+    block("PENDING_UPGRADES", "มีรายการอัปเกรดแพ็กที่อ้างถึงแพ็กที่เลือกและยังไม่เสร็จ - ต้องให้รายการนั้นปิดหรือหมดอายุก่อน", { count: input.commerce.pendingUpgrades });
+  }
+
+  let comparison: PackageComparison | null = null;
+  let coverage: PackageCoverage | null = null;
+  if (
+    source && target && source.id !== target.id &&
+    !blockers.some((b) => b.code === "SOURCE_MISSING_CONTENT" || b.code === "TARGET_MISSING_CONTENT")
+  ) {
+    const texts = evaluatePackageTexts(source, target);
+    for (const blocker of texts.blockers) block(blocker.code, blocker.message, blocker.detail);
+    warnings.push(...texts.warnings);
+    comparison = texts.comparison;
+    coverage = texts.coverage;
+  }
+
+  if (source && target && source.id !== target.id && priceText(source.price) !== priceText(target.price)) {
+    warn("PRICE_DIFFERS", "ราคาของสองแพ็กต่างกัน - แพ็กปลายทางคือราคาที่จะใช้ขายต่อไป", {
+      sourcePrice: priceText(source.price),
+      targetPrice: priceText(target.price),
+    });
+  }
+  if (input.commerce.cartLines > 0) {
+    warn("CART_LINES", "มีสินค้าในตะกร้าที่อ้างถึงแพ็กต้นทาง - ตะกร้าเหล่านั้นจะชำระเงินไม่ได้ ผู้ที่ยังไม่ได้ซื้อต้องเลือกแพ็กปลายทางแทน ส่วนผู้ที่ซื้อต้นทางแล้วอ่านแพ็กปลายทางได้ทันที ไม่ต้องซื้อซ้ำ", {
+      count: input.commerce.cartLines,
+    });
+  }
+
+  return { blockers, warnings, comparison, coverage, effect: ownershipEffect(input.owners.source, input.owners.target) };
+}
+
+/** Who must be written a transfer right: the source owners who hold no real entitlement to the target. */
+export function transferRightUserIds(source: OwnershipChannel, target: OwnershipChannel): number[] {
+  const targetOwners = distinctOwners(target);
+  return Array.from(distinctOwners(source)).filter((id) => !targetOwners.has(id)).sort((a, b) => a - b);
 }
 
 // ---------------------------------------------------------------------------

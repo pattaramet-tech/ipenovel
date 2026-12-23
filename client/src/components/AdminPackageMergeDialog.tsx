@@ -11,9 +11,15 @@ import { Textarea } from "@/components/ui/textarea";
 import { trpc } from "@/lib/trpc";
 import { cn } from "@/lib/utils";
 import {
+  archiveOf,
+  archiveSummaryLines,
   COVERAGE_MODE_TEXT,
+  invalidateMergeCaches,
   MATCH_STATUS_TEXT,
+  MERGE_ACKNOWLEDGEMENT_TEXT,
   MERGE_CONFIRMATION,
+  MERGE_DIALOG_CACHE_KEYS,
+  MERGE_READER_CACHE_KEYS,
   REASON_MAX_LENGTH,
   blockerSuggestion,
   canConfirmMerge,
@@ -24,6 +30,7 @@ import {
   isLegacyPrice,
   judgeCoverage,
   judgeDirection,
+  mergeArchiveConsequences,
   mergeErrorMessage,
   mergeSelectionError,
   parseEpisodeId,
@@ -52,6 +59,12 @@ import {
  * one of exactly that direction, and every affirmation is bound to it and
  * to the preview's fingerprint - the server re-derives everything under
  * lock and refuses with PREVIEW_STALE on any drift.
+ *
+ * IPE-PACK-MERGE-03 - the source is REMOVED from the episode list, not left
+ * as a Draft. The dialog says exactly what that takes before the
+ * acknowledgement can be ticked, states what Writer Studio still names (a
+ * blocker the server enforces), and refreshes every list a removed package
+ * appears in once the merge is done.
  */
 
 const PREVIEW_DEBOUNCE_MS = 350;
@@ -258,11 +271,12 @@ export function AdminPackageMergeDialog({
       toast.success(
         result.alreadyMerged
           ? "แพ็กคู่นี้ถูกรวมไว้แล้ว ไม่มีการเปลี่ยนแปลงเพิ่ม"
-          : `รวมแพ็กสำเร็จ: แพ็ก #${sourceId} ปลดออกจากการขาย ผู้อ่านยังอ่านแพ็ก #${targetId} ได้ตามสิทธิ์เดิม`
+          : `รวมแพ็กสำเร็จ: แพ็ก #${sourceId} ถูกลบออกจากรายการตอน (เก็บสำเนาไว้กู้คืนได้) ผู้อ่านยังอ่านแพ็ก #${targetId} ได้ตามสิทธิ์เดิม`
       );
-      await utils.admin.episodes.list.invalidate();
-      await utils.admin.packageMerge.history.invalidate();
-      await utils.admin.novels.managementPage.invalidate();
+      // The episode list, the merge history and the novel's counts first; then
+      // every reader-side list a removed package was on.
+      await invalidateMergeCaches(utils, MERGE_DIALOG_CACHE_KEYS);
+      await invalidateMergeCaches(utils, MERGE_READER_CACHE_KEYS);
       onMerged?.();
       onOpenChange(false);
     } catch (error) {
@@ -317,8 +331,8 @@ export function AdminPackageMergeDialog({
           <DialogTitle>รวมแพ็กซ้ำ</DialogTitle>
           <DialogDescription id="package-merge-description">
             เลือกสองแพ็กของนิยายเดียวกัน ระบบจะตรวจทั้งสองทิศทางและเทียบบทให้ แล้วเลือกแพ็กที่จะเก็บไว้เป็นแพ็กหลัก
-            อีกแพ็กจะถูกปลดออกจากการขาย และผู้อ่านที่ถือสิทธิ์แพ็กนั้นจะอ่านแพ็กหลักแทน
-            ไม่มีการลบเนื้อหา ไม่มีการขายใหม่ และไม่มีการแก้ไขประวัติการซื้อ ย้อนกลับได้จากประวัติการรวม
+            อีกแพ็กจะถูกลบออกจากรายการตอนทั้งแถว (ไม่เหลือเป็น Draft) โดยเก็บสำเนาทุกช่องไว้เพื่อกู้คืน และผู้อ่านที่ถือสิทธิ์แพ็กนั้นจะได้สิทธิ์อ่านแพ็กหลักเป็นสิทธิ์ถาวร
+            ไม่มีการขายใหม่ ไม่มีการแก้ไขประวัติการซื้อ และใบเสร็จเดิมยังแสดงชื่อแพ็กเดิมได้ ย้อนกลับได้จากประวัติการรวม
           </DialogDescription>
         </DialogHeader>
 
@@ -430,25 +444,20 @@ export function AdminPackageMergeDialog({
                   <section className="space-y-3 rounded-md border p-3" aria-label="ยืนยันการรวมแพ็ก">
                     <div className="text-sm">
                       <p className="font-medium">สิ่งที่จะเกิดขึ้นเมื่อยืนยัน</p>
-                      <ul className="mt-1 list-disc space-y-1 pl-5">
-                        <li>
-                          แพ็กต้นทาง #{sourceId} “{active.source?.episodeNumber}” ปลดออกจากการขายและแก้ไขไม่ได้อีก (ไม่ถูกลบ)
-                        </li>
-                        <li>
-                          ผู้อ่านที่ถือสิทธิ์แพ็กต้นทางจะอ่านแพ็กหลัก #{targetId} “{active.target?.episodeNumber}” และบทที่แยกจากแพ็กนี้ได้แทน
-                          ไม่ถูกตัดเงินซ้ำ
-                        </li>
-                        {needs.expansion && (
-                          <li className="font-medium">
-                            แพ็กหลักมีบทเพิ่ม {verdict.extra.length} บท ผู้อ่านเหล่านี้จะได้สิทธิ์อ่านบทเพิ่มด้วย
-                          </li>
-                        )}
-                        {needs.content && (
-                          <li className="font-medium">
-                            {verdict.edited.length} บทมีเนื้อหาต่างจากที่ผู้อ่านเคยอ่าน พวกเขาจะอ่านเนื้อหาของแพ็กหลักแทน
-                          </li>
-                        )}
-                        <li>ไม่มีการขายใหม่ ไม่มีการแจ้งเตือน ไม่มีการแก้ไขประวัติการสั่งซื้อ กระเป๋าเงิน หรือของขวัญ</li>
+                      <ul className="mt-1 list-disc space-y-1 pl-5" aria-label="ผลของการรวมแพ็ก">
+                        {mergeArchiveConsequences({
+                          sourceId,
+                          targetId,
+                          sourceEpisodeNumber: active.source?.episodeNumber ?? "",
+                          targetEpisodeNumber: active.target?.episodeNumber ?? "",
+                          archive: archiveOf(active),
+                          newRights: active.ownership?.newRights ?? 0,
+                          overlap: active.ownership?.overlap ?? 0,
+                          expansion: needs.expansion ? { chapters: verdict.extra.length } : null,
+                          content: needs.content ? { chapters: verdict.edited.length } : null,
+                        }).map((line) => (
+                          <li key={line}>{line}</li>
+                        ))}
                       </ul>
                     </div>
 
@@ -472,10 +481,7 @@ export function AdminPackageMergeDialog({
                           checked={live?.acknowledged === true}
                           onCheckedChange={(checked) => toggle("acknowledged", checked === true)}
                         />
-                        <span>
-                          ฉันตรวจการเทียบบทข้างต้นแล้ว และเข้าใจว่าแพ็กต้นทาง #{sourceId} จะปลดออกจากการขาย แก้ไขไม่ได้อีก
-                          และผู้อ่านที่ถือสิทธิ์แพ็กต้นทางจะได้สิทธิ์อ่านแพ็กหลัก #{targetId} แทน
-                        </span>
+                        <span>{MERGE_ACKNOWLEDGEMENT_TEXT}</span>
                       </label>
                       {needs.expansion && (
                         <label className="flex items-start gap-2 text-sm">
@@ -800,7 +806,7 @@ function MergePreviewBody({
 
       {ownership && (
         <div className="rounded-md border p-3">
-          <p className="mb-2 font-medium">สิทธิ์ของผู้อ่าน (นับจากสิทธิ์จริง ไม่มีการออกสิทธิ์ใหม่)</p>
+          <p className="mb-2 font-medium">สิทธิ์ของผู้อ่าน (นับจากสิทธิ์จริง ไม่มีการขายใหม่ ไม่มีการแก้ไขใบเสร็จ)</p>
           <div className="overflow-x-auto">
             <table className="w-full table-fixed text-xs sm:table-auto sm:text-sm">
               <thead>
@@ -855,6 +861,9 @@ function MergePreviewBody({
           <li>รายการในตะกร้าที่อ้างถึงแพ็กต้นทาง: {preview.commerce.cartLines} รายการ (ชำระเงินไม่ได้ ต้องเลือกแพ็กปลายทางใหม่)</li>
           <li>บทที่แมปเข้าแพ็ก: ต้นทาง {preview.mappings.source.length} บท · ปลายทาง {preview.mappings.target.length} บท</li>
           <li>อยู่ในการรวมอื่นอยู่แล้ว: ต้นทาง {preview.merges.sourceActive ? "ใช่" : "ไม่"} · ปลายทาง {preview.merges.targetActive ? "ใช่" : "ไม่"}</li>
+          {archiveSummaryLines(archiveOf(preview)).map((line) => (
+            <li key={line}>{line}</li>
+          ))}
         </ul>
       </div>
 

@@ -48,18 +48,21 @@ import {
   getDerivedOwnedEpisodeIdsForNovel,
   listActiveMergeParticipation,
   PackageMergeProtectionError,
+  archivedSourceRowsFor,
   withDerivedAccessBatch,
 } from "./services/packageMergeAccess";
 import {
   executePackageMerge,
   listPackageMergeHistory,
+  previewConvertPackageMerge,
+  convertPackageMerge,
   previewPackageMerge,
   undoPackageMerge,
 } from "./services/packageMergeService";
 import { PackageMergeError } from "./services/packageMerge.domain";
 
 /**
- * IPE-PACK-MERGE-01/02: the merge service's own error codes as tRPC errors. The
+ * IPE-PACK-MERGE-01/02/03: the merge service's own error codes as tRPC errors. The
  * code travels in the message - it is a fixed vocabulary written here, never
  * a forwarded database message - so the admin UI can name the exact reason.
  */
@@ -71,10 +74,23 @@ function mapPackageMergeError(error: unknown): TRPCError {
     return new TRPCError({ code: "NOT_FOUND", message: code });
   }
   if (code === "DATABASE_UNAVAILABLE") return new TRPCError({ code: "SERVICE_UNAVAILABLE", message: code });
-  if (code === "PREVIEW_STALE" || code === "RECORD_NOT_ACTIVE" || code === "SOURCE_ALREADY_MERGED" || code === "TARGET_ALREADY_MERGED") {
+  if (
+    code === "PREVIEW_STALE" || code === "RECORD_NOT_ACTIVE" || code === "SOURCE_ALREADY_MERGED" || code === "TARGET_ALREADY_MERGED" ||
+    // IPE-PACK-MERGE-03: the source cannot be removed while Writer Studio names it,
+    // a soft merge whose source changed underneath it is not convertible, and a
+    // source whose times cannot be stored whole is never removed.
+    code === "SOURCE_IN_EDITORIAL_FLOW" || code === "SOURCE_CHANGED_SINCE_MERGE" || code === "SOURCE_SNAPSHOT_UNAVAILABLE"
+  ) {
     return new TRPCError({ code: "CONFLICT", message: code });
   }
-  if (code === "UNDO_UNSAFE") return new TRPCError({ code: "PRECONDITION_FAILED", message: code });
+  if (
+    code === "UNDO_UNSAFE" ||
+    // IPE-PACK-MERGE-03: the snapshot is damaged, or the id / label / mapping the
+    // restore needs has been taken since the archive.
+    code === "UNDO_SNAPSHOT_DAMAGED" || code === "UNDO_ID_REUSED" || code === "UNDO_LABEL_REUSED" || code === "UNDO_DEPENDENTS_REUSED"
+  ) {
+    return new TRPCError({ code: "PRECONDITION_FAILED", message: code });
+  }
   return new TRPCError({ code: "BAD_REQUEST", message: code });
 }
 
@@ -1684,6 +1700,14 @@ export const appRouter = router({
       const mergedTargets = new Map(
         (mergedTargetIds.length > 0 ? await db.getEpisodesByIdsLite(mergedTargetIds) : []).map((e: any) => [e.id, e])
       );
+      // IPE-PACK-MERGE-03: a source package that was REMOVED by a merge is
+      // named from its snapshot - the original title and label the reader
+      // bought it under - while the book still opens the target. The purchase
+      // row, its date and the progress stay the reader's own record of the
+      // source; nothing is copied or rewritten.
+      const archivedSources = await archivedSourceRowsFor(
+        purchasedEpisodeIds.filter((episodeId) => !episodeById.has(episodeId))
+      );
 
       // Group by novel
       const novelMap = new Map();
@@ -1698,6 +1722,7 @@ export const appRouter = router({
           ? { ...mergedTarget, mergedFromEpisodeId: purchase.episodeId }
           : episodeById.get(purchase.episodeId);
         const progress = progressMap.get(purchase.episodeId);
+        const archived = archivedSources.get(purchase.episodeId);
 
         if (!novelMap.has(purchase.novelId)) {
           novelMap.set(purchase.novelId, {
@@ -1708,6 +1733,10 @@ export const appRouter = router({
 
         novelMap.get(purchase.novelId).episodes.push({
           ...episode,
+          // What the reader actually bought, when the package they bought no longer exists.
+          ...(archived
+            ? { purchasedEpisode: { id: archived.id, episodeNumber: archived.episodeNumber, title: archived.title } }
+            : {}),
           purchasedAt: purchase.grantedAt,
           progressPercent: progress?.progressPercent ?? null,
           currentChapterNumber: progress?.currentChapterNumber ?? null,
@@ -2572,6 +2601,13 @@ export const appRouter = router({
     // coverage it recomputes under lock calls for - EXPANSION_CONFIRMATION_
     // REQUIRED / CONTENT_CONFIRMATION_REQUIRED when it is missing. Both are
     // optional here so a coverage that calls for neither needs neither.
+    //
+    // IPE-PACK-MERGE-03: execute REMOVES the source row (every column kept in
+    // a snapshot, one durable transfer right per buyer who lacks the target).
+    // A merge made before it kept the source as an unpublished row; such a
+    // record is converted into a physical archive EXPLICITLY, one record at a
+    // time: previewConvert proves it on the rows as they are now, convert
+    // archives it on that preview's fingerprint. Nothing converts by itself.
     packageMerge: router({
       // Read-only, safe to call as often as the selection changes.
       preview: adminProcedure
@@ -2637,6 +2673,36 @@ export const appRouter = router({
         .mutation(async ({ input, ctx }) => {
           try {
             return await undoPackageMerge(input, ctx.user.id);
+          } catch (error) {
+            throw mapPackageMergeError(error);
+          }
+        }),
+
+      // IPE-PACK-MERGE-03: one soft merge record, by id, read-only.
+      previewConvert: adminProcedure
+        .input(z.object({ mergeRecordId: z.number().int().positive() }))
+        .query(async ({ input, ctx }) => {
+          try {
+            return await previewConvertPackageMerge(input, ctx.user.id);
+          } catch (error) {
+            throw mapPackageMergeError(error);
+          }
+        }),
+
+      convert: adminProcedure
+        .input(
+          z.object({
+            mergeRecordId: z.number().int().positive(),
+            fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+            reason: z.string().trim().min(1).max(1000),
+            confirmation: z.literal("CONVERT_PACKAGE_MERGE"),
+            confirmExpansion: z.boolean().optional(),
+            confirmContentChange: z.boolean().optional(),
+          })
+        )
+        .mutation(async ({ input, ctx }) => {
+          try {
+            return await convertPackageMerge(input, ctx.user.id);
           } catch (error) {
             throw mapPackageMergeError(error);
           }
@@ -5068,11 +5134,17 @@ export const appRouter = router({
         const progressData = visibleEpisodeIds.length === 0 ? [] : await db.select().from(readingProgress)
           .where(and(eq(readingProgress.userId, ctx.user.id), inArray(readingProgress.episodeId, visibleEpisodeIds)));
 
+        // IPE-PACK-MERGE-03: the receipt's own package, when a merge removed it
+        // and the shelf opens the target instead - its original title, from the
+        // snapshot. The receipt's price and date above already belong to it.
+        const archivedReceipts = await archivedSourceRowsFor(receiptIds.filter((id) => !visibleEpisodeIds.includes(id)));
+
         return episodeData.map((ep: any) => {
           const receiptId = receiptFor.get(ep.id);
           const purchase = purchases.find(p => p.episodeId === receiptId);
           const gift = gifts.find(g => g.episodeId === receiptId);
           const progress = progressData.find((p: any) => p.episodeId === ep.id);
+          const archived = archivedReceipts.get(receiptId as number);
           return {
             entitlementSource: purchase ? "wallet" as const : "admin_gift" as const,
             purchaseId: purchase?.id ?? null,
@@ -5089,6 +5161,10 @@ export const appRouter = router({
               price: ep.price,
               isFree: ep.isFree,
             },
+            // The package this receipt was issued for, when it no longer exists.
+            receiptEpisode: archived
+              ? { id: archived.id, episodeNumber: archived.episodeNumber, title: archived.title }
+              : null,
             novel: novelData.find((n: any) => n.id === ep.novelId),
             progressPercent: progress?.progressPercent ?? null,
             currentChapterNumber: progress?.currentChapterNumber ?? null,

@@ -1,8 +1,14 @@
 /**
- * IPE-PACK-MERGE-01/02 - everything the admin merge UI decides or formats,
+ * IPE-PACK-MERGE-01/02/03 - everything the admin merge UI decides or formats,
  * kept out of React so it is unit-testable: parsing the two explicit ids,
  * which package may be kept, whether a confirm may be sent, and the Thai text
  * for what the server said.
+ *
+ * IPE-PACK-MERGE-03 - a merge REMOVES the source package from the episode
+ * list (nothing is left as a Draft). The dialog says so before anything can
+ * be confirmed, a soft merge made earlier is converted into a physical archive
+ * from the history list on its own preview, and every completed action
+ * refreshes the lists a reader or an administrator may be looking at.
  *
  * Nothing here is a safety net. The server re-derives every fact under lock
  * and binds the confirm to the preview's fingerprint (PREVIEW_STALE on any
@@ -12,6 +18,8 @@
 
 export const MERGE_CONFIRMATION = "MERGE_PACKAGE";
 export const UNDO_CONFIRMATION = "UNDO_PACKAGE_MERGE";
+/** IPE-PACK-MERGE-03: turning one soft merge into a physical archive is its own action, with its own literal. */
+export const CONVERT_CONFIRMATION = "CONVERT_PACKAGE_MERGE";
 
 export const REASON_MAX_LENGTH = 1000;
 
@@ -31,6 +39,27 @@ export interface PackageFactsView {
   isFree: boolean;
   isPublished: boolean;
   contentLength: number;
+}
+
+/** IPE-PACK-MERGE-03: what removing the source would take with it, as the preview counts it. */
+export interface MergeArchiveView {
+  /** Chapter mappings of the source that are removed with it (recorded, and put back on undo). */
+  mappingsRemoved: number;
+  /** Either count above zero is a blocker: Writer Studio still names the package. */
+  stageRows: number;
+  publishRunRows: number;
+}
+
+export const NO_ARCHIVE: MergeArchiveView = { mappingsRemoved: 0, stageRows: 0, publishRunRows: 0 };
+
+/** The archive facts of a preview; a server that sends none leaves nothing to state. */
+export function archiveOf(preview: { archive?: Partial<MergeArchiveView> | null } | null | undefined): MergeArchiveView {
+  const archive = preview?.archive;
+  return {
+    mappingsRemoved: Number(archive?.mappingsRemoved) || 0,
+    stageRows: Number(archive?.stageRows) || 0,
+    publishRunRows: Number(archive?.publishRunRows) || 0,
+  };
 }
 
 export interface OwnershipSummaryView {
@@ -96,6 +125,8 @@ export interface PackageMergePreviewView {
   mappings: { source: number[]; target: number[]; sourceMappedAsChapter: boolean; targetMappedAsChapter: boolean };
   commerce: { pendingOrders: number; pendingUpgrades: number; cartLines: number };
   merges: { sourceActive: boolean; targetActive: boolean };
+  /** IPE-PACK-MERGE-03: what removing the source takes with it. */
+  archive?: MergeArchiveView | null;
 }
 
 export interface PackageMergeRecordView {
@@ -111,6 +142,195 @@ export interface PackageMergeRecordView {
   undoneBy: { actorAdminId: number; reason: string; at: Date | string } | null;
   /** What execute recorded: the ids, the chapter coverage and the affirmations given about it. */
   executedSummary?: Record<string, unknown>;
+  /** IPE-PACK-MERGE-03: the original title of a source that was removed; absent for a soft merge and for older servers. */
+  sourceTitle?: string | null;
+  /** IPE-PACK-MERGE-03: true when the source row was removed and is held in a snapshot. */
+  archived?: boolean;
+  /** IPE-PACK-MERGE-03: transfer rights the archive wrote for this merge. */
+  transferGrants?: number;
+  /** IPE-PACK-MERGE-03: who turned a soft merge into a physical archive. */
+  convertedBy?: { actorAdminId: number; reason: string; at: Date | string } | null;
+}
+
+/**
+ * How a record's source is retired. `archived` - the row was removed and is
+ * held in a snapshot; `soft` - a merge made before IPE-PACK-MERGE-03, whose
+ * source is still in the catalog as an unpublished row. A record from an
+ * older server says neither, and reads as soft - which is what it is.
+ */
+export type MergeArchiveMode = "archived" | "soft";
+
+export function mergeArchiveMode(record: Pick<PackageMergeRecordView, "archived">): MergeArchiveMode {
+  return record.archived === true ? "archived" : "soft";
+}
+
+/** One line for the history: how the source is retired. */
+export function mergeArchiveText(record: PackageMergeRecordView): string {
+  if (record.status !== "active") return "ยกเลิกแล้ว";
+  const grants = Math.max(0, Number(record.transferGrants) || 0);
+  return mergeArchiveMode(record) === "archived"
+    ? `เก็บถาวรแล้ว (ลบออกจากรายการตอน · สิทธิ์ถ่ายโอน ${grants} รายการ)`
+    : "กำลังใช้งาน";
+}
+
+/** The status badge's own text; the detail beside it says how. */
+export function mergeStatusBadgeText(record: PackageMergeRecordView): string {
+  if (record.status !== "active") return "ยกเลิกแล้ว";
+  return mergeArchiveMode(record) === "archived" ? "เก็บถาวรแล้ว" : "กำลังใช้งาน";
+}
+
+/** What undo will do to one record, stated before anything can be sent. */
+export function mergeUndoConsequence(record: PackageMergeRecordView): string {
+  const base = `แพ็ก #${record.sourceEpisodeId} จะกลับมาขายได้อีกครั้ง และผู้อ่านที่ได้สิทธิ์แพ็ก #${record.targetEpisodeId} จากการรวมนี้จะเสียสิทธิ์นั้น`;
+  if (mergeArchiveMode(record) !== "archived") return base;
+  return `${base} แพ็กกลับมาจากสำเนาที่เก็บไว้ในชื่อ “${record.sourceTitle || record.sourceEpisodeNumber}” ด้วยเลขตอนและไฟล์เดิม ผู้ที่ซื้อแพ็กปลายทางเองจะยังอ่านได้ตามเดิม`;
+}
+
+export function mergeUndoSuccess(record: PackageMergeRecordView): string {
+  return `ยกเลิกการรวมแล้ว: แพ็ก #${record.sourceEpisodeId} กลับมาขายได้อีกครั้ง และสิทธิ์ที่ได้จากการรวมถูกยกเลิก`;
+}
+
+/**
+ * IPE-PACK-MERGE-03 - what the conversion of one soft record would do, as the
+ * server previewed it. Same shape as a merge preview where the two agree.
+ */
+export interface PackageConversionPreviewView {
+  fingerprint: string | null;
+  canConvert: boolean;
+  alreadyArchived: boolean;
+  confirmation: string;
+  blockers: MergeIssueView[];
+  warnings: MergeIssueView[];
+  source: PackageFactsView | null;
+  target: PackageFactsView | null;
+  coverage: PackageCoverageView | null;
+  ownership: {
+    source: OwnershipSummaryView;
+    target: OwnershipSummaryView;
+    overlap: number;
+    newRights: number;
+  } | null;
+  mappings: { source: number[]; target: number[]; sourceMappedAsChapter: boolean; targetMappedAsChapter: boolean };
+  commerce: { pendingOrders: number; pendingUpgrades: number; cartLines: number };
+  archive?: MergeArchiveView | null;
+}
+
+export interface ConfirmConvertGate {
+  preview: PackageConversionPreviewView | null | undefined;
+  /** The preview on screen must be the one of the record the administrator chose. */
+  previewMatchesRecord: boolean;
+  reason: string;
+  acknowledged: boolean;
+  confirmExpansion: boolean;
+  confirmContentChange: boolean;
+  pending: boolean;
+}
+
+/**
+ * Everything still missing before a conversion may be sent, in Thai. Empty
+ * means it may run. The server decides the same things under lock; an
+ * affirmation the coverage calls for is asked for here first.
+ */
+export function unmetConvertRequirements(gate: ConfirmConvertGate): string[] {
+  const { preview } = gate;
+  if (!preview) return ["ยังไม่มีผลการตรวจการเก็บถาวร"];
+  const unmet: string[] = [];
+  if (preview.alreadyArchived) unmet.push("รายการนี้ถูกเก็บถาวรไปแล้ว");
+  if (!gate.previewMatchesRecord) unmet.push("ผลการตรวจยังไม่ตรงกับรายการที่เลือก");
+  if (preview.canConvert !== true || preview.blockers.length > 0) unmet.push("ยังมีเหตุที่เก็บถาวรไม่ได้ (ดูด้านบน)");
+  if (!preview.fingerprint || !/^[a-f0-9]{64}$/.test(preview.fingerprint)) unmet.push("ผลการตรวจไม่สมบูรณ์ กรุณาตรวจใหม่");
+  // The chapters are proven again before the row is removed - never on the merge's old proof.
+  const verdict = judgeCoverage(preview as unknown as PackageMergePreviewView);
+  if (verdict.blocker) unmet.push(verdict.blocker);
+  const needs = confirmationNeeds(verdict);
+  if (needs.expansion && !gate.confirmExpansion) unmet.push("ยังไม่ได้ยืนยันสิทธิ์อ่านบทเพิ่ม");
+  if (needs.content && !gate.confirmContentChange) unmet.push("ยังไม่ยืนยันว่าทราบว่าเนื้อหาบทถูกแก้ไข");
+  if (!gate.acknowledged) unmet.push("ยังไม่ติ๊กยืนยันว่าเข้าใจผลของการเก็บถาวร");
+  if (!reasonIsValid(gate.reason)) unmet.push("ยังไม่ได้กรอกเหตุผล");
+  if (gate.pending) unmet.push("กำลังดำเนินการ…");
+  return unmet;
+}
+
+export function canConfirmConvert(gate: ConfirmConvertGate): boolean {
+  return unmetConvertRequirements(gate).length === 0;
+}
+
+/** The affirmations a conversion preview calls for. */
+export function conversionNeeds(preview: PackageConversionPreviewView | null | undefined): ConfirmationNeeds {
+  if (!preview) return { expansion: false, content: false };
+  return confirmationNeeds(judgeCoverage(preview as unknown as PackageMergePreviewView));
+}
+
+/**
+ * IPE-PACK-MERGE-03 - what confirming a merge does, in Thai, in the order it
+ * matters. The administrator reads it before the acknowledgement box.
+ */
+export function mergeArchiveConsequences(input: {
+  sourceId: number;
+  targetId: number;
+  sourceEpisodeNumber: string;
+  targetEpisodeNumber: string;
+  archive: MergeArchiveView;
+  newRights: number;
+  overlap: number;
+  expansion: { chapters: number } | null;
+  content: { chapters: number } | null;
+}): string[] {
+  const lines = [
+    `แพ็กต้นทาง #${input.sourceId} “${input.sourceEpisodeNumber}” จะถูกลบออกจากรายการตอนทั้งแถว (ไม่เหลือเป็น Draft) โดยเก็บสำเนาทุกช่องของแถวไว้เพื่อกู้คืน`,
+    `ผู้อ่านที่ถือสิทธิ์แพ็กต้นทาง ${input.newRights.toLocaleString("th-TH")} คน จะได้สิทธิ์อ่านแพ็กหลัก #${input.targetId} “${input.targetEpisodeNumber}” เป็นสิทธิ์ถาวร และอ่านบทที่แยกจากแพ็กนี้ได้แทน ไม่ถูกตัดเงินซ้ำ`,
+    `ผู้อ่านที่ถือสิทธิ์ทั้งสองแพ็กอยู่แล้ว ${input.overlap.toLocaleString("th-TH")} คน ไม่ได้สิทธิ์เพิ่ม`,
+    `ใบเสร็จและประวัติการสั่งซื้อเดิมยังแสดงชื่อ เลขตอน และยอดเงินของแพ็กต้นทางได้ตามเดิม`,
+    "ไม่มีการขายใหม่ ไม่มีการแจ้งเตือน ไม่มีการแก้ไขประวัติการสั่งซื้อ กระเป๋าเงิน รายได้ผู้เขียน หรือของขวัญ",
+  ];
+  if (input.archive.mappingsRemoved > 0) {
+    lines.push(`การผูกบทเข้าแพ็กของต้นทาง ${input.archive.mappingsRemoved} แถวถูกลบไปด้วย (บันทึกไว้และคืนกลับเมื่อยกเลิก) ผู้อ่านอ่านบทเหล่านี้ผ่านแพ็กหลักแทน`);
+  }
+  if (input.expansion) lines.push(`แพ็กหลักมีบทเพิ่ม ${input.expansion.chapters} บท ผู้อ่านเหล่านี้จะได้สิทธิ์อ่านบทเพิ่มด้วย`);
+  if (input.content) lines.push(`${input.content.chapters} บทมีเนื้อหาต่างจากที่ผู้อ่านเคยอ่าน พวกเขาจะอ่านเนื้อหาของแพ็กหลักแทน`);
+  lines.push("ย้อนกลับได้จากประวัติการรวมแพ็ก: แพ็กต้นทางกลับมาพร้อมเลขตอน เนื้อหา และไฟล์เดิม");
+  return lines;
+}
+
+export const MERGE_ACKNOWLEDGEMENT_TEXT = "ฉันตรวจการเทียบบทข้างต้นแล้ว และเข้าใจว่าแพ็กต้นทางจะถูกลบออกจากรายการตอน และผู้อ่านที่ถือสิทธิ์แพ็กต้นทางจะได้สิทธิ์อ่านแพ็กหลักแทน";
+export const CONVERT_ACKNOWLEDGEMENT_TEXT = "ฉันเข้าใจว่าแพ็กต้นทางจะถูกลบออกจากรายการตอน (ไม่เหลือเป็น Draft) และผู้อ่านที่ถือสิทธิ์แพ็กต้นทางจะได้สิทธิ์อ่านแพ็กปลายทางเป็นสิทธิ์ถาวร";
+
+/** The facts of the archive, for the preview body and the conversion panel. */
+export function archiveSummaryLines(archive: MergeArchiveView): string[] {
+  const lines = [`การผูกบทเข้าแพ็กของต้นทางที่จะลบไปด้วย: ${archive.mappingsRemoved} แถว (บันทึกไว้ และคืนกลับเมื่อยกเลิก)`];
+  const studio = archive.stageRows + archive.publishRunRows;
+  lines.push(
+    studio > 0
+      ? `Writer Studio ยังอ้างถึงแพ็กต้นทางอยู่ (รายการเวทีบรรณาธิการ ${archive.stageRows} · รายการในรอบเผยแพร่ ${archive.publishRunRows}) - ลบแถวไม่ได้จนกว่าจะไม่มีการอ้างถึง`
+      : "Writer Studio ไม่ได้อ้างถึงแพ็กต้นทาง (ไม่มีรายการเวทีบรรณาธิการหรือรายการในรอบเผยแพร่)"
+  );
+  return lines;
+}
+
+/**
+ * IPE-PACK-MERGE-03 - the lists a completed merge, conversion or undo makes
+ * stale. Passed in the order a screen refreshes its own first: the reader's
+ * library, receipts and the novel page follow a removed or restored package.
+ * A key a caller's tRPC tree does not hold is skipped, never thrown on.
+ */
+export const MERGE_READER_CACHE_KEYS = [
+  "reader.myLibrary",
+  "myNovels.list",
+  "orders.list",
+  "orders.detail",
+  "novels.episodes",
+] as const;
+
+export const MERGE_DIALOG_CACHE_KEYS = ["admin.episodes.list", "admin.packageMerge.history", "admin.novels.managementPage"] as const;
+export const MERGE_HISTORY_CACHE_KEYS = ["admin.packageMerge.history", "admin.episodes.list", "admin.novels.managementPage"] as const;
+
+/** Invalidate each procedure, in order, following dotted paths; a missing one is ignored. */
+export async function invalidateMergeCaches(utils: unknown, keys: readonly string[]): Promise<void> {
+  for (const key of keys) {
+    let node: any = utils;
+    for (const part of key.split(".")) node = node?.[part];
+    if (typeof node?.invalidate === "function") await node.invalidate();
+  }
 }
 
 /** What a record kept of the chapters (IPE-PACK-MERGE-02); records merged before carry none. */
@@ -463,6 +683,9 @@ const BLOCKER_SUGGESTION: Record<string, string> = {
   TARGET_NOT_PACKAGE: "รวมได้เฉพาะแพ็ก (ตอนที่รวมหลายบทไว้ในเนื้อหา) เท่านั้น",
   NOVEL_MISMATCH: "ทั้งสองแพ็กต้องอยู่ในนิยายเรื่องเดียวกัน",
   HEADING_MISMATCH: "แก้ไขแพ็กที่จะเก็บไว้ให้มีครบทุกบทของแพ็กต้นทางตามลำดับ (บทหาย ถูกสลับ หรือเนื้อหาต่างกัน) หรือเลือกอีกแพ็กเป็นแพ็กหลัก",
+  // IPE-PACK-MERGE-03: the row cannot be removed while Writer Studio still names it.
+  SOURCE_IN_EDITORIAL_FLOW: "แพ็กต้นทางถูก Writer Studio อ้างถึงอยู่ - ต้องไม่มีรายการเวทีบรรณาธิการหรือรายการในรอบเผยแพร่ของแพ็กนี้เหลืออยู่ก่อน จึงจะลบแถวได้",
+  SOURCE_CHANGED_SINCE_MERGE: "ยกเลิกการรวมเดิมแล้วรวมใหม่ด้วยการตรวจปัจจุบัน (การเก็บถาวรใช้ได้เฉพาะแพ็กที่ยังเหมือนตอนที่รวมทุกอย่าง)",
   [COVERAGE_UNVERIFIED]: "เลือกอีกแพ็กเป็นแพ็กหลัก หรือแก้ไขแพ็กหลักให้มีครบทุกบทของแพ็กต้นทางก่อน",
 };
 
@@ -505,6 +728,14 @@ const ERROR_TEXT: Record<string, string> = {
   EXPANSION_CONFIRMATION_REQUIRED: "ต้องยืนยันก่อนว่าผู้อ่านจะได้สิทธิ์อ่านบทเพิ่มในแพ็กหลัก กรุณาติ๊กยืนยันแล้วลองใหม่",
   CONTENT_CONFIRMATION_REQUIRED: "ต้องยืนยันก่อนว่าทราบว่าเนื้อหาบทถูกแก้ไข กรุณาติ๊กยืนยันแล้วลองใหม่",
   INVALID_INPUT: "ข้อมูลที่ส่งไม่ถูกต้อง",
+  // IPE-PACK-MERGE-03
+  SOURCE_IN_EDITORIAL_FLOW: "รวมไม่ได้: แพ็กต้นทางยังถูก Writer Studio อ้างถึงอยู่ จึงลบแถวออกจากรายการตอนไม่ได้",
+  SOURCE_CHANGED_SINCE_MERGE: "เก็บถาวรไม่ได้: แพ็กต้นทางเปลี่ยนไปจากตอนที่รวม ให้ยกเลิกการรวมเดิมแล้วรวมใหม่",
+  SOURCE_SNAPSHOT_UNAVAILABLE: "ลบแถวต้นทางไม่ได้: มีข้อมูลเวลาในแถวนี้ที่ระบบบันทึกสำเนาไว้ไม่ครบถ้วน จึงไม่มีการลบอะไร (ไม่มีการเปลี่ยนแปลงใด ๆ) กรุณาแจ้งทีมพัฒนา",
+  UNDO_SNAPSHOT_DAMAGED: "ยกเลิกการรวมไม่ได้: สำเนาของแพ็กต้นทางไม่สมบูรณ์หรือไม่ตรงกับบันทึก จึงกู้คืนแพ็กไม่ได้ (ไม่มีการเปลี่ยนแปลงใด ๆ)",
+  UNDO_ID_REUSED: "ยกเลิกการรวมไม่ได้: มีตอนอื่นใช้เลข ID เดิมของแพ็กต้นทางอยู่",
+  UNDO_LABEL_REUSED: "ยกเลิกการรวมไม่ได้: มีตอนอื่นในนิยายนี้ใช้เลขตอนเดิมของแพ็กต้นทางอยู่ กรุณาเปลี่ยนเลขตอนนั้นก่อน",
+  UNDO_DEPENDENTS_REUSED: "ยกเลิกการรวมไม่ได้: มีการผูกบทเข้าแพ็กที่ซ้ำกับที่บันทึกไว้ จึงคืนค่าไม่ได้",
 };
 
 /**
@@ -563,8 +794,12 @@ export function mergeParticipationOf(
 export const ARCHIVED_SOURCE_EDIT_HINT = "แพ็กนี้ถูกรวมไปแล้ว แก้ไขหรือลบไม่ได้";
 export const MERGE_TARGET_DELETE_HINT = "แพ็กนี้เป็นปลายทางของการรวม ผู้อ่านที่ถือสิทธิ์แพ็กเดิมต้องใช้แพ็กนี้ ลบไม่ได้";
 
+/** How a live link reads on a row. An archived source is not on any list any more; this is what its target's badge says about it. */
 export function mergeBadgeText(participation: { kind: MergeParticipationKind; record: PackageMergeRecordView }): string {
-  return participation.kind === "archived_source"
-    ? `รวมเข้า #${participation.record.targetEpisodeId} แล้ว (ปลดจากการขาย)`
-    : `ปลายทางของการรวมจาก #${participation.record.sourceEpisodeId}`;
+  if (participation.kind === "archived_source") {
+    return mergeArchiveMode(participation.record) === "archived"
+      ? `รวมเข้า #${participation.record.targetEpisodeId} แล้ว (ลบออกจากรายการตอน)`
+      : `รวมเข้า #${participation.record.targetEpisodeId} แล้ว (ปลดจากการขาย)`;
+  }
+  return `ปลายทางของการรวมจาก #${participation.record.sourceEpisodeId}`;
 }
