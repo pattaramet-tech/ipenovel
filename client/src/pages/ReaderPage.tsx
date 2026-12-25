@@ -1610,7 +1610,15 @@ export default function ReaderPage() {
               </div>
             )}
 
-            {isPackage ? (
+            {isPackage && episodeData?.retiredFromSale ? (
+              <div className={styles.purchasePrompt}>
+                <h3>แพ็กนี้ปิดจำหน่ายแล้ว</h3>
+                <p>ผู้ซื้อเดิมยังอ่านได้จากชั้นหนังสือ กรุณาใช้บัญชีที่ซื้อแพ็กนี้</p>
+                <button className={styles.purchaseButton} onClick={handleBackToNovel}>
+                  ดูแพ็กปัจจุบัน
+                </button>
+              </div>
+            ) : isPackage ? (
               // Packages are cart/checkout-only - never buyable with a direct
               // wallet purchase from inside the reader. Send the user back to
               // the novel page to add it to cart instead.

@@ -180,6 +180,10 @@ const productionGuardEvidence: Record<string, string[]> = {
   // classified-mutation guard inside the wallet branch of
   // executePackageUpgrade; the slip branch defers to the payment
   // approval pipeline's own payment guard before any entitlement lands.
+  packageRepackTransferGrants: [
+    "assertAccountMergeClassifiedMutationsAllowed(uniqueSorted(grants.map((grant) => grant.userId)), tx)",
+    "tx.insert(packageRepackTransferGrants)",
+  ],
   packageMergeTransferGrants: [
     "assertAccountMergeClassifiedMutationsAllowed(grantUserIds, tx)",
     "tx.insert(packageMergeTransferGrants)",
@@ -275,6 +279,7 @@ const outsideEngagementIslandFiles = serverProductionFiles.filter(
 
 const allProductionSources = [
   fs.readFileSync(path.join(root, "services", "packageMergeService.ts"), "utf8"),
+  fs.readFileSync(path.join(root, "services", "packageRepackService.ts"), "utf8"),
   fs.readFileSync(path.join(root, "services", "authorRegistration.ts"), "utf8"),
   fs.readFileSync(path.join(root, "services", "authorBankProfile.ts"), "utf8"),
   fs.readFileSync(path.join(root, "services", "authorRevenueRates.ts"), "utf8"),

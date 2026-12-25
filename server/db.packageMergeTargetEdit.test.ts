@@ -91,9 +91,10 @@ describe("db.updateEpisode on a package that takes part in an active merge", () 
   it("locks the episode row before the merge record is read - the order a merge takes too", async () => {
     const db = world();
     await updateEpisode(TARGET, { price: "25.00" }, db.handle);
-    expect(db.journal).toEqual(["select episodes", "select packageMergeRecords", "update episodes"]);
+    expect(db.journal).toEqual(["select episodes", "select packageMergeRecords", "select packageRepackPacks", "update episodes"]);
     expect(readsOf(db, "episodes")[0].lock).toBe(true);
     expect(readsOf(db, "packageMergeRecords")[0].lock).toBe(true);
+    expect(readsOf(db, "packageRepackPacks")[0].lock).toBe(true);
   });
 
   it("an episode outside every merge, and the former source once the merge is undone, are ordinary rows", async () => {
@@ -116,7 +117,8 @@ describe("db.deleteEpisode on a package that takes part in an active merge", () 
         episodeId,
       });
       expect(db.writes).toHaveLength(0);
-      expect(db.journal).toEqual(["select episodes", "select packageMergeRecords"]);
+      expect(db.journal).toEqual(["select episodes", "select packageMergeRecords", "select packageRepackPacks"]);
+      expect(readsOf(db, "packageRepackPacks")[0].lock).toBe(true);
       expect(readsOf(db, "episodes")[0].lock).toBe(true);
     }
   });

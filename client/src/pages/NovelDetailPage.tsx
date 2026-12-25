@@ -617,6 +617,7 @@ export default function NovelDetailPage() {
     // for episodes the user actually paid for.
     const isPurchased = episode.isPurchased === true || episode.hasPurchased === true;
     const isFree = episode.isFree === true;
+    if (episode.retiredFromSale && !isPurchased) return null;
     const isLoading = addToCartMutation.isPending || removeFromCartMutation.isPending;
     const isSelected = inCart || selectedEpisodes.includes(episode.id);
 
@@ -661,7 +662,7 @@ export default function NovelDetailPage() {
               )}
               {isPurchased && (
                 <Badge className="shrink-0 text-xs bg-blue-100 text-blue-700 font-medium">
-                  ปลดล็อกแล้ว
+                  {episode.retiredFromSale ? "แพ็กเดิมของคุณ" : "ปลดล็อกแล้ว"}
                 </Badge>
               )}
             </div>

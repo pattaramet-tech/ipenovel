@@ -57,6 +57,7 @@ const state = vi.hoisted(() => {
     // effect re-running.
     episodePhase: "resolved" as "resolved" | "loading",
     paidEpisode: false,
+    retiredLocked: false,
     leasePhase: "idle" as "idle" | "held" | "lost" | "held-by-other",
     progressData: null as null | {
       progressPercent: number;
@@ -85,11 +86,12 @@ vi.mock("@/lib/trpc", () => {
     previousEpisode: null,
     nextEpisode: null,
     walletBalance: "0",
-    canRead: true,
-    isLocked: false,
+    canRead: !state.retiredLocked,
+    isLocked: state.retiredLocked,
+    retiredFromSale: state.retiredLocked,
     content: "ย่อหน้าที่หนึ่ง\nย่อหน้าที่สอง\nย่อหน้าที่สาม\n",
     preview: "",
-    saleMode: "chapter",
+    saleMode: state.retiredLocked ? "package" : "chapter",
   });
   const noop = () => {};
   return {
@@ -225,6 +227,7 @@ beforeEach(() => {
   state.setAutoSettle(true);
   state.episodePhase = "resolved";
   state.paidEpisode = false;
+  state.retiredLocked = false;
   state.leasePhase = "idle";
   state.progressData = null;
   window.localStorage.clear();
@@ -236,12 +239,22 @@ afterEach(() => {
   state.episodeId = 1;
   state.episodePhase = "resolved";
   state.paidEpisode = false;
+  state.retiredLocked = false;
   state.leasePhase = "idle";
   state.progressData = null;
   delete (document as Document & { visibilityState?: string }).visibilityState;
 });
 
 describe("ReaderPage progress-save wiring (component-level, fake timers)", () => {
+  it("direct links for retired packages never ask a non-owner to buy that package", () => {
+    state.paidEpisode = true;
+    state.retiredLocked = true;
+    const view = render(React.createElement(ReaderPage));
+    expect(view.getByText("แพ็กนี้ปิดจำหน่ายแล้ว")).toBeTruthy();
+    expect(view.queryByText("กลับไปซื้อแพ็ก")).toBeNull();
+    expect(view.getByText("ดูแพ็กปัจจุบัน")).toBeTruthy();
+  });
+
   it("scroll burst -> setLivePercent re-renders -> the 1.5s debounce STILL fires the save with the latest position", () => {
     const view = render(React.createElement(ReaderPage));
 

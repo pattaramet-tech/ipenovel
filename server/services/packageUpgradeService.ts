@@ -58,6 +58,7 @@ import {
 } from "../../drizzle/schema";
 import { normalizeEpisodeRange } from "./readerService";
 import { hasDerivedPackageAccess } from "./packageMergeAccess";
+import { hasRepackPackageAccess } from "./packageRepackAccess";
 import { normalizeMoneyAmount, formatMoney } from "../helpers/moneyNormalizer";
 import { createOrderFromCart, finalizeOrderCompletion, quoteCartPricing } from "./orderService";
 import { assertSlipCheckoutAvailable } from "./checkoutMaintenanceService";
@@ -134,6 +135,9 @@ async function hasEntitlementRow(tx: any, userId: number, episodeId: number): Pr
   // was merged into it is ALREADY_OWNED_PACKAGE here too: quoting an upgrade
   // to it would charge for content the reader can open.
   if (await hasDerivedPackageAccess(userId, episodeId, { tx, lock: true })) return true;
+  // IPE-REPACK-01: the same for a new package the reader's old ones entirely
+  // cover - a transfer right of a realignment is ALREADY_OWNED_PACKAGE here too.
+  if (await hasRepackPackageAccess(userId, episodeId, { tx, lock: true })) return true;
   const wallet = await tx
     .select({ id: episodePurchases.id })
     .from(episodePurchases)

@@ -1,4 +1,4 @@
-import { derivedOwnedEpisodeIds } from "./packageMergeAccess";
+import { transferredOwnedEpisodeIds } from "./packageRepackAccess";
 import { and, desc, eq, inArray, or } from "drizzle-orm";
 import {
   accountRecoveryRequests,
@@ -73,8 +73,9 @@ async function getGiftEpisodes(database: any, novelId: number, lock: boolean) {
 async function getGiftGrantability(database: any, targetUserId: number, novelId: number, lock = false) {
   const giftEpisodes = await getGiftEpisodes(database, novelId, lock);
   const episodeIds = giftEpisodes.map((episode: any) => episode.id);
-  // Never turn merge-derived access into a permanent gift that survives undo.
-  const inherited = await derivedOwnedEpisodeIds(targetUserId, episodeIds, { tx: database, lock });
+  // Never turn merge-derived access into a permanent gift that survives undo -
+  // nor a realignment's transfer right into a second right to the same package.
+  const inherited = await transferredOwnedEpisodeIds(targetUserId, episodeIds, { tx: database, lock });
   const [paidOrders, paidWallet, existingGift] = await Promise.all([
     database.select({ episodeId: purchases.episodeId }).from(purchases)
       .where(and(eq(purchases.userId, targetUserId), inArray(purchases.episodeId, episodeIds))),

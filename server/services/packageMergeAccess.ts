@@ -9,12 +9,15 @@ import {
   packageMergeRecords,
   packageMergeSourceSnapshots,
   packageMergeTransferGrants,
+  packageRepackPacks,
   purchases,
 } from "../../drizzle/schema";
 import {
   decideMergeProtection,
   MERGED_SOURCE_MUTATION_MESSAGE,
   MERGED_TARGET_MUTATION_MESSAGE,
+  REPACK_RETIRED_MUTATION_MESSAGE,
+  REPACK_TARGET_MUTATION_MESSAGE,
   snapshotTimestamp,
   TARGET_IDENTITY_COLUMNS,
   type EpisodeChange,
@@ -70,10 +73,19 @@ import {
 type Handle = any;
 
 export class PackageMergeProtectionError extends Error {
-  readonly code: "EPISODE_MERGED_SOURCE" | "EPISODE_MERGE_TARGET";
+  readonly code:
+    | "EPISODE_MERGED_SOURCE"
+    | "EPISODE_MERGE_TARGET"
+    // IPE-REPACK-01: a package a realignment took off sale, or a new-layout package it registered.
+    | "EPISODE_REPACK_RETIRED"
+    | "EPISODE_REPACK_TARGET";
   readonly episodeId: number;
 
-  constructor(code: "EPISODE_MERGED_SOURCE" | "EPISODE_MERGE_TARGET", episodeId: number, message: string) {
+  constructor(
+    code: "EPISODE_MERGED_SOURCE" | "EPISODE_MERGE_TARGET" | "EPISODE_REPACK_RETIRED" | "EPISODE_REPACK_TARGET",
+    episodeId: number,
+    message: string
+  ) {
     super(message);
     this.name = "PackageMergeProtectionError";
     this.code = code;
@@ -289,6 +301,16 @@ async function grantedTargetEpisodeIds(handle: Handle, userId: number, targetIds
 
 const derivedAccessBatch = new AsyncLocalStorage<{ userId: number; owned: Set<number> }>();
 
+/**
+ * IPE-REPACK-01: the batch a listing already resolved for this reader, for
+ * the module that answers the realignment's half of the same question
+ * (packageRepackAccess.hasRepackPackageAccess) - so the two halves share one
+ * batch and the per-row question costs no query for either.
+ */
+export function currentDerivedAccessBatch(): { userId: number; owned: Set<number> } | undefined {
+  return derivedAccessBatch.getStore();
+}
+
 /** May this user read `episodeId` because they own a package that was merged into it? */
 export async function hasDerivedPackageAccess(userId: number, episodeId: number, options: DerivedAccessOptions = {}): Promise<boolean> {
   // A listing that resolved derived access in batch (withDerivedAccessBatch)
@@ -482,7 +504,17 @@ export async function archivedSourceRowFor(episodeId: number, handle?: Handle): 
 }
 
 /**
- * How each of `episodeIds` takes part in an ACTIVE merge.
+ * How each of `episodeIds` takes part in an ACTIVE merge - and, since
+ * IPE-REPACK-01, in a realignment: a package a realignment took off sale takes
+ * part exactly as a merge's source (it is off sale, and never to be changed),
+ * a new-layout package it registered exactly as a merge's target. Every
+ * catalog writer and the checkout therefore refuse and protect both through
+ * this one question, and nothing is widened by a realignment.
+ *
+ * A realignment's entry carries `origin: "repack"` and its `recordId` is the
+ * repack record's id (packageRepackRecords) - a merge must never look that up
+ * as its own. The two never share a package (each refuses the other's); should
+ * one ever, the stricter role wins.
  *
  * Locking by default: the caller is about to decide a write and must not
  * decide on a REPEATABLE READ snapshot taken before a concurrent merge
@@ -532,7 +564,42 @@ export async function listActiveMergeParticipation(
       participation.set(row.targetEpisodeId, { recordId: row.id, role: "target", otherEpisodeId: row.sourceEpisodeId });
     }
   }
+  await addRepackParticipation(db, ids, participation, options.lock !== false);
   return participation;
+}
+
+/**
+ * IPE-REPACK-01 - the packages among `ids` that a realignment registered,
+ * read AFTER the merge records (the catalog's order). A package retired by one
+ * realignment and registered as a target by another is off sale: "source".
+ * A missing table (0088 not applied) means no realignment, like a missing
+ * merge table means no merge.
+ */
+async function addRepackParticipation(db: Handle, ids: number[], participation: Map<number, MergeParticipation>, lock: boolean): Promise<void> {
+  let rows: Array<{ repackRecordId: number; episodeId: number; role: string }>;
+  try {
+    rows = await maybeLock(
+      db
+        .select({
+          repackRecordId: packageRepackPacks.repackRecordId,
+          episodeId: packageRepackPacks.episodeId,
+          role: packageRepackPacks.role,
+        })
+        .from(packageRepackPacks)
+        .where(inArray(packageRepackPacks.episodeId, ids)),
+      lock
+    );
+  } catch (error) {
+    if (isPackageMergeTableMissing(error)) return;
+    throw error;
+  }
+  for (const row of rows) {
+    if (!ids.includes(row.episodeId)) continue;
+    const role = row.role === "retired" ? "source" : "target";
+    const current = participation.get(row.episodeId);
+    if (current && current.role === "source") continue;
+    participation.set(row.episodeId, { recordId: row.repackRecordId, role, otherEpisodeId: row.episodeId, origin: "repack" });
+  }
 }
 
 /**
@@ -564,8 +631,18 @@ export async function assertEpisodeChangeAllowed(
   const participation = (await listActiveMergeParticipation([episodeId], handle)).get(episodeId);
   const verdict = decideMergeProtection(participation, change, current);
   if (verdict === "allow") return;
+  // IPE-REPACK-01: the same verdict for a realignment's packages, in its own words.
+  const realigned = participation?.origin === "repack";
   if (verdict === "blocked_source") {
-    throw new PackageMergeProtectionError("EPISODE_MERGED_SOURCE", episodeId, MERGED_SOURCE_MUTATION_MESSAGE);
+    throw new PackageMergeProtectionError(
+      realigned ? "EPISODE_REPACK_RETIRED" : "EPISODE_MERGED_SOURCE",
+      episodeId,
+      realigned ? REPACK_RETIRED_MUTATION_MESSAGE : MERGED_SOURCE_MUTATION_MESSAGE
+    );
   }
-  throw new PackageMergeProtectionError("EPISODE_MERGE_TARGET", episodeId, MERGED_TARGET_MUTATION_MESSAGE);
+  throw new PackageMergeProtectionError(
+    realigned ? "EPISODE_REPACK_TARGET" : "EPISODE_MERGE_TARGET",
+    episodeId,
+    realigned ? REPACK_TARGET_MUTATION_MESSAGE : MERGED_TARGET_MUTATION_MESSAGE
+  );
 }

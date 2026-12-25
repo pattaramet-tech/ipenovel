@@ -7,6 +7,7 @@ import { putPrivateObject, resolveStoredFileValue, R2PrivateStorageError } from 
 import { toPrivateObjectRef } from "@shared/privateFileRef";
 import * as db from "../db";
 import { hasDerivedPackageAccess } from "./packageMergeAccess";
+import { hasRepackPackageAccess } from "./packageRepackAccess";
 
 const ALLOWED_MIME_TYPES = ["application/pdf", "application/epub+zip", "text/plain", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"];
 
@@ -74,7 +75,8 @@ export async function getEpisodeDownloadUrl(userId: number, episodeId: number): 
     const purchase = await db.getPurchaseByUserAndEpisode(userId, episodeId);
     // IPE-PACK-MERGE-01: a reader whose own package was merged into this one
     // keeps the file right it already had - derived from the active link.
-    if (!purchase && !(await hasDerivedPackageAccess(userId, episodeId))) {
+    // IPE-REPACK-01: the same for a new package the reader's old ones cover.
+    if (!purchase && !(await hasDerivedPackageAccess(userId, episodeId)) && !(await hasRepackPackageAccess(userId, episodeId))) {
       throw new Error("Access denied: Episode not purchased");
     }
   }

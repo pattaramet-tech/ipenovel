@@ -19,6 +19,8 @@ export interface ReaderEpisodeData {
   previousEpisode?: any;
   nextEpisode?: any;
   accessReason?: string;
+  /** IPE-REPACK-01: true for a package a realignment took off sale - it is kept for its buyers only. */
+  retiredFromSale?: boolean;
 }
 
 export type EpisodeSaleMode = "chapter" | "package";
@@ -219,7 +221,13 @@ export async function hasPurchasedEpisode(userId: number | undefined, episodeId:
   // IPE-PACK-MERGE-01: the reader owns a package that was merged into this
   // one. Derived from the active link plus the reader's own real entitlement
   // to the source - nothing was ever written for it (see packageMergeAccess).
-  return hasDerivedPackageAccess(userId, episodeId);
+  if (await hasDerivedPackageAccess(userId, episodeId)) return true;
+
+  // IPE-REPACK-01: the reader holds the old packages that entirely cover this
+  // new one (packageRepackAccess) - a transfer right, never a sale. Lazy
+  // import: the realignment's domain layer depends on this module's helpers.
+  const { hasRepackPackageAccess } = await import("./packageRepackAccess");
+  return hasRepackPackageAccess(userId, episodeId);
 }
 
 /**
@@ -342,6 +350,11 @@ export async function getReaderEpisode(userId: number | undefined, episodeId: nu
     }
   }
 
+  // IPE-REPACK-01: a package a realignment took off sale is kept for its buyers
+  // only - said here so the reader never offers to sell it to anyone else.
+  const { isRepackRetired } = await import("./packageRepackAccess");
+  const retiredFromSale = saleMode === "package" ? await isRepackRetired(episodeId) : false;
+
   const result: ReaderEpisodeData = {
     episode: {
       ...safeEpisode,
@@ -354,6 +367,7 @@ export async function getReaderEpisode(userId: number | undefined, episodeId: nu
     isLocked: !canRead && !ep.isFree,
     alreadyPurchased,
     saleMode,
+    retiredFromSale,
     previousEpisode: toSafeNavigationEpisode(previousEpisode),
     nextEpisode: toSafeNavigationEpisode(nextEpisode),
   };

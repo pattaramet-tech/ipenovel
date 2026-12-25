@@ -1,5 +1,8 @@
 import { captureWishlist, isReaderOffer, lockedDrafts, publishImportDigest } from "../notifications/wishlistPublication";
-import { reviewPackages, type PackReview } from "./multiPackageReview";
+import { reviewPackages, type PackReview, type RepackRequest } from "./multiPackageReview";
+import { RepackError, normalizeRepackNovelIds } from "./packageRepack.domain";
+import { applyRepack, assertRepackActor, assertRepackActorLocked, repackSummary, type RepackSummary } from "./packageRepackService";
+import { retryEarningsDeadlock } from "./earningsDeadlockRetry";
 import AdmZip from "adm-zip";
 import * as XLSX from "xlsx";
 import * as db from "../db";
@@ -803,7 +806,11 @@ export type ImportRowAction =
   // episode classification never succeeded because its target novel itself
   // couldn't be resolved.
   | "error_novel_not_found"
-  | "error_novel_ambiguous";
+  | "error_novel_ambiguous"
+  // Multi-novel import only (IPE-REPACK-01) - the row is valid on its own, but
+  // the novel is opted into a realignment that must not run; the reason is in
+  // preview.repacks[novelId].issues.
+  | "error_repack_blocked";
 
 export interface PackageImportPreviewRow {
   row: number;
@@ -1437,6 +1444,37 @@ export interface MultiNovelImportPreview {
   packages: Record<number, Awaited<ReturnType<typeof reviewPackages>>["packs"]>;
   versions: Record<number, string>;
   summary: MultiNovelImportPreviewSummary;
+  /**
+   * IPE-REPACK-01 - per opted-in novel (packReview.repackNovelIds), what the
+   * realignment would do and every reason it must not. Absent when no novel
+   * was opted in: an ordinary preview is exactly what it always was.
+   */
+  repacks?: Record<number, RepackSummary>;
+}
+
+/**
+ * IPE-REPACK-01 - the novels opted into a realignment, validated before a row
+ * is read: distinct positive ids, and never together with create-only (a
+ * realignment is an upsert of new packages by construction).
+ */
+function repackNovelIdsOf(mode: "create_only" | "upsert", review?: PackReview): number[] {
+  const ids = normalizeRepackNovelIds(review?.repackNovelIds);
+  if (ids.length > 0 && mode !== "upsert") {
+    throw new RepackError("MODE_NOT_UPSERT", "Repack ใช้ได้เฉพาะโหมด Sync/Upsert");
+  }
+  return ids;
+}
+
+/** The novels of a request that could not be reviewed at all - no row of theirs in the ZIP, or no such novel. */
+function unrepackableNovel(novelId: number): RepackSummary {
+  return {
+    oldCount: 0,
+    newCount: 0,
+    issues: [`ไม่พบแถวแพ็กของนิยาย #${novelId} ใน ZIP ที่จับคู่ได้ - Repack ต้องมีแถวแพ็กใหม่ของนิยายนี้อย่างน้อย 1 แถว`],
+    warnings: [],
+    affectedBuyers: 0,
+    transfers: 0,
+  };
 }
 
 // Compare the complete set for each resolved novel, once per novel.
@@ -1445,8 +1483,12 @@ export async function buildMultiNovelImportPreview(
   mode: "create_only" | "upsert",
   novelIdOverrideMap?: Record<string, number>,
   ownerUserId?: number,
-  review?: PackReview
+  review?: PackReview,
+  actorUserId?: number
 ): Promise<MultiNovelImportPreview> {
+  const repackNovelIds = repackNovelIdsOf(mode, review);
+  if (repackNovelIds.length > 0) await assertRepackActor(actorUserId);
+
   const adminNovelsRaw = await db.getAllNovelsForAdmin(undefined, undefined, ownerUserId);
   const adminNovels: AdminNovelForMatching[] = (adminNovelsRaw as any[]).map((n) => ({ id: n.id, title: n.title }));
 
@@ -1465,11 +1507,31 @@ export async function buildMultiNovelImportPreview(
   const decisions = new Map<number, Awaited<ReturnType<typeof reviewPackages>>["plan"][number]>();
   const database = await db.getDb();
   if (!database && groups.size) throw new Error("Database not available");
+  const repacks: Record<number, RepackSummary> = {};
+  /** Opted-in novels whose realignment must not run, with their reasons - every row of theirs is refused. */
+  const blockedRepacks = new Map<number, string[]>();
   for (const [id, group] of Array.from(groups)) {
-    const result = await reviewPackages(database!, id, group, mode, review?.edits);
+    // A realignment needs every row of the ZIP valid: a duplicate range of this
+    // novel is dropped before the commit's review, so it is counted here.
+    const seen = new Set<string>();
+    const batchErrorCount = group.filter((row) => {
+      const normalized = normalizeEpisodeRange(row.episodeNumber);
+      if (normalized && seen.has(normalized)) return true;
+      if (normalized) seen.add(normalized);
+      return false;
+    }).length;
+    const repack: RepackRequest | undefined = repackNovelIds.includes(id) ? { parseErrorCount: parsed.errors.length, batchErrorCount } : undefined;
+    const result = await reviewPackages(database!, id, group, mode, review?.edits, false, repack);
     packages[id] = result.packs;
     versions[id] = result.version;
     for (const item of result.plan) decisions.set(item.row.row, item);
+    if (result.repack) {
+      repacks[id] = repackSummary(result.repack);
+      if (result.repack.issues.length > 0) blockedRepacks.set(id, result.repack.issues);
+    }
+  }
+  for (const novelId of repackNovelIds) {
+    if (!repacks[novelId]) repacks[novelId] = unrepackableNovel(novelId);
   }
   const seenRangesByNovel = new Map<number, Set<string>>();
 
@@ -1530,10 +1592,16 @@ export async function buildMultiNovelImportPreview(
     if (normalizedRange) seenRanges.add(normalizedRange);
 
     const { target, error, title, candidates, archivedMatches, losesChapters, ambiguous } = decisions.get(row.row)!;
+    // IPE-REPACK-01: a row of a novel whose realignment must not run is never
+    // importable on its own - the old packages would be left half-realigned.
+    const repackIssues = blockedRepacks.get(novelId);
     const action: ImportRowAction = error
       ? (ambiguous ? "error_ambiguous_match" : "error_existing_conflict")
+      : repackIssues ? "error_repack_blocked"
       : target ? "update_existing" : "create_new";
-    const message = error || (target
+    const message = error || (repackIssues
+      ? `จัดช่วงบทใหม่ของนิยาย #${novelId} ไม่ได้ (${repackIssues.length} เหตุผล - ดูรายละเอียดที่ Repack) • ${repackIssues[0]}`
+      : target
       ? `อัปเดต #${target.id} จาก ${target.episodeNumber} เป็น ${row.episodeNumber}`
       : "สร้างแพ็กใหม่");
     const currentFileUrlExists = Boolean(target?.hasFile);
@@ -1612,6 +1680,8 @@ export async function buildMultiNovelImportPreview(
     rows: previewRows,
     packages, versions,
     summary,
+    // Present only for a realignment: an ordinary preview is unchanged.
+    ...(repackNovelIds.length > 0 ? { repacks } : {}),
   };
 }
 
@@ -1636,8 +1706,15 @@ export async function importMultiNovelPackageRows(
   novelIdOverrideMap?: Record<string, number>,
   ownerUserId?: number,
   actorUserId?: number,
-  review?: PackReview
+  review?: PackReview,
+  options?: {
+    /** IPE-REPACK-01 - rows of the whole ZIP the parser could not read. A realignment refuses them all. */
+    parseErrorCount?: number;
+  }
 ): Promise<MultiNovelImportSummary> {
+  const repackNovelIds = repackNovelIdsOf(mode, review);
+  if (repackNovelIds.length > 0) await assertRepackActor(actorUserId);
+
   const adminNovelsRaw = await db.getAllNovelsForAdmin(undefined, undefined, ownerUserId);
   const adminNovels: AdminNovelForMatching[] = (adminNovelsRaw as any[]).map((n) => ({ id: n.id, title: n.title }));
 
@@ -1674,15 +1751,42 @@ export async function importMultiNovelPackageRows(
     await assertCatalogNovelsVisible(ownerUserId, Array.from(rowsByNovel.keys()));
   }
 
+  // A missing selection must not turn a mixed Repack confirmation into an
+  // ordinary import of whichever novels were still matched. Check the whole
+  // batch before the first write, then re-check each novel under its lock.
+  if (repackNovelIds.length > 0) {
+    const missing = repackNovelIds.find(id => !rowsByNovel.has(id));
+    let blocked = missing != null || errors.length > 0 || (options?.parseErrorCount ?? 0) > 0;
+    if (!blocked && rowsByNovel.size > 1) {
+      const check = await buildMultiNovelImportPreview(
+        { manifestFileName: "", rows: parsedRows, errors: [] }, mode, novelIdOverrideMap, ownerUserId, review, actorUserId
+      );
+      blocked = check.summary.errorCount > 0 || Array.from(rowsByNovel.keys()).some(id =>
+        !check.versions[id] || check.versions[id] !== review?.versions?.[id]);
+    }
+    if (blocked) {
+      const message = missing != null ? unrepackableNovel(missing).issues[0]
+        : "มีแถวที่ไม่ถูกต้องหรือผลตรวจเปลี่ยน กรุณาตรวจสอบ ZIP อีกครั้งก่อน Repack";
+      for (const row of matchedRows) {
+        errors.push({ novelId: row.matchedNovelId, row: row.row, field: "episodeNumber", message });
+      }
+      if (!errors.length) errors.push({ row: 0, field: "novelId", message });
+      return { manifestFileName: "", totalRows: parsedRows.length, successCount, errorCount: errors.length,
+        createdCount, updatedCount, preservedFileUrlCount, novelCount: rowsByNovel.size, errors, results };
+    }
+  }
+
   for (const [novelId, novelRows] of Array.from(rowsByNovel.entries())) {
     // Duplicate-range check scoped to this novel's rows in this batch,
     // mirroring parsePackageZip's seenNumbers guard but per-novel instead of
     // per-zip - two different novels legitimately reuse the same range.
     const seenRanges = new Set<string>();
     const dedupedRows: MultiNovelPackageImportRow[] = [];
+    let batchErrorCount = 0;
     for (const row of novelRows) {
       const normalizedRange = normalizeEpisodeRange(row.episodeNumber);
       if (normalizedRange && seenRanges.has(normalizedRange)) {
+        batchErrorCount++;
         errors.push({
           row: row.row,
           field: "episodeNumber",
@@ -1698,17 +1802,40 @@ export async function importMultiNovelPackageRows(
       dedupedRows.push(row);
     }
 
+    const repack: RepackRequest | undefined = repackNovelIds.includes(novelId)
+      ? { parseErrorCount: options?.parseErrorCount ?? 0, batchErrorCount }
+      : undefined;
+
     const apply = async (tx: Parameters<typeof reviewPackages>[0]) => {
-      const { plan, version } = await reviewPackages(tx, novelId, dedupedRows, mode, review?.edits, true);
+      // IPE-REPACK-01: the actor's role is re-read under lock before anything is written.
+      if (repack) await assertRepackActorLocked(tx, actorUserId as number);
+      // An ordinary import reviews exactly as it always did; only an opted-in
+      // novel loads the realignment's facts, under the same locks.
+      const reviewed = repack
+        ? await reviewPackages(tx, novelId, dedupedRows, mode, review?.edits, true, repack)
+        : await reviewPackages(tx, novelId, dedupedRows, mode, review?.edits, true);
+      const { plan, version } = reviewed;
+      // A realignment is never confirmed blind: it binds the preview's version.
+      if (repack && review?.versions?.[novelId] === undefined) {
+        throw new Error(`แถว ${dedupedRows[0]?.row ?? "-"} • ต้องตรวจสอบ (Preview) ก่อนยืนยันการจัดช่วงบทใหม่ของนิยาย #${novelId}`);
+      }
       if ((actorUserId != null || review?.versions) && version !== review?.versions?.[novelId]) {
         throw new Error("แพ็กหรือข้อมูลนำเข้าเปลี่ยน กรุณาตรวจสอบไฟล์ใหม่");
       }
       const invalid = plan.find(item => item.error);
       if (invalid) throw new Error(`แถว ${invalid.row.row} • ${invalid.error}`);
+      // Re-proven under lock; what the preview refused, the commit refuses too.
+      if (reviewed.repack?.issues.length) {
+        throw new Error(`แถว ${dedupedRows[0]?.row ?? "-"} • จัดช่วงบทใหม่ของนิยาย #${novelId} ไม่ได้: ${reviewed.repack.issues.join(" | ")}`);
+      }
       const written: MultiNovelImportSummary["results"] = [];
       const drafts = await lockedDrafts(tx, plan.flatMap(({ target, row }) =>
         target && row.isPublished && !target.isPublished ? [target.id] : []));
       const published: number[] = [];
+      /** The ZIP row behind each id in `published`, in the same order. */
+      const publishedRows: number[] = [];
+      /** The episode id written for each ZIP row - a transfer right is bound to it. */
+      const episodeIdByRow = new Map<number, number>();
       const startedAt = new Date();
       for (const { row, target, title } of plan) {
         const data = {
@@ -1728,19 +1855,38 @@ export async function importMultiNovelPackageRows(
         } else {
           episodeId = (await db.createEpisode({ ...data, novelId, episodeNumber }, tx)).id;
         }
-        if (first) published.push(episodeId);
+        if (first) {
+          published.push(episodeId);
+          publishedRows.push(row.row);
+        }
+        episodeIdByRow.set(row.row, episodeId);
         written.push({
           row: row.row, novelId, episodeNumber, episodeId, preservedFileUrl: Boolean(target?.hasFile),
           action: target ? "updated" : "created",
           message: `${target ? "อัปเดต" : "สร้าง"} #${episodeId} • ${episodeNumber} • ${title}`,
         });
       }
+      if (reviewed.repack) {
+        await applyRepack(tx, {
+          novelId, actorAdminId: actorUserId as number, reviewVersion: version as string, evaluation: reviewed.repack, episodeIdByRow,
+        });
+        // A realignment of chapters the novel already offered is not news: only
+        // a package that brings chapters the novel never had is released.
+        const news = new Set(reviewed.repack.digestRows);
+        for (let index = published.length - 1; index >= 0; index--) {
+          if (!news.has(publishedRows[index])) published.splice(index, 1);
+        }
+      }
       await publishImportDigest(tx, novelId, published, startedAt);
       return written;
     };
     try {
+      // A realignment writes more, under more locks; like a checkout or a merge
+      // it is retried on a confirmed deadlock victim, on a fresh transaction.
       const written = actorUserId != null
-        ? await withCatalogNovelWrite(actorUserId, novelId, apply)
+        ? await (repack
+          ? retryEarningsDeadlock(() => withCatalogNovelWrite(actorUserId, novelId, apply))
+          : withCatalogNovelWrite(actorUserId, novelId, apply))
         : await (await db.getDb())!.transaction(apply);
       for (const result of written) {
         results.push(result);

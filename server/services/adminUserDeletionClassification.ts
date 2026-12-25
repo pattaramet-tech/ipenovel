@@ -121,6 +121,9 @@ export const ADMIN_USER_DELETION_CLASSIFICATION: AdminUserDeletionColumnClassifi
   { table: "adminGiftEntitlements", column: "userId", category: "economic", reference: "Admin Gift Entitlements", reason: "An admin-granted content entitlement is a durable access right owned by this account." },
   { table: "adminGiftWalletAdjustments", column: "targetUserId", category: "economic", reference: "Admin Gift Wallet Adjustments", reason: "A durable wallet credit/clawback receipt is financial history tied to this target account." },
   // IPE-PACK-MERGE-03 (migration 0087)
+  { table: "packageRepackTransferGrants", column: "userId", category: "economic", reference: "Repack Transfer Rights", reason: "Hard deletion would orphan a permanent reading right derived from the original purchases." },
+  { table: "packageRepackRecords", column: "executedByAdminId", category: "audit_or_actor", reference: "Repack Execution References", reason: "Preserve the identity of the administrator responsible for each repack." },
+  { table: "packageRepackAuditLogs", column: "actorAdminId", category: "audit_or_actor", reference: "Repack Audit References", reason: "Preserve the administrator identity in immutable repack audit history." },
   { table: "packageMergeTransferGrants", column: "userId", category: "economic", reference: "Package Merge Transfer Rights", reason: "A buyer's durable right to read the target of a package merge - a content-access right this account holds because the package it bought was removed from the catalog; deleting it would silently take away paid access." },
 
   // ---- user_owned: cart/library/reading progress/check-ins ----
