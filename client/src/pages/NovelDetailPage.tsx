@@ -80,10 +80,17 @@ export default function NovelDetailPage() {
   }, [novel?.novel?.coverImageUrl]);
 
   // Always call episodes query (never conditionally) - gated by validNovelId only
-  const { data: episodes, error: episodesError, isLoading: episodesLoading } = trpc.novels.episodes.useQuery(
+  const { data: catalogEpisodes, error: episodesError, isLoading: episodesLoading } = trpc.novels.episodes.useQuery(
     { novelId: validNovelId },
     { enabled: !!validNovelId }
   );
+
+  // Admin previews include retired packs. Only list the ones owned by the
+  // reader, before choosing a tab or counting and searching its rows.
+  const episodes = useMemo(() => Array.isArray(catalogEpisodes)
+    ? catalogEpisodes.filter(ep => ep?.id && (ep.saleMode !== "package" ||
+        !ep.retiredFromSale || ep.isPurchased === true || ep.hasPurchased === true))
+    : [], [catalogEpisodes]);
 
   // Always call cart query (never conditionally) - gated by user only
   const { data: cartData } = trpc.cart.get.useQuery(undefined, {
@@ -617,7 +624,6 @@ export default function NovelDetailPage() {
     // for episodes the user actually paid for.
     const isPurchased = episode.isPurchased === true || episode.hasPurchased === true;
     const isFree = episode.isFree === true;
-    if (episode.retiredFromSale && !isPurchased) return null;
     const isLoading = addToCartMutation.isPending || removeFromCartMutation.isPending;
     const isSelected = inCart || selectedEpisodes.includes(episode.id);
 
