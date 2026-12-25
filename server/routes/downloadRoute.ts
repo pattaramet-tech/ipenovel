@@ -4,6 +4,7 @@ import { episodes, purchases } from "../../drizzle/schema";
 import { eq, and } from "drizzle-orm";
 import { resolveStoredFileValue, R2PrivateStorageError } from "../services/r2PrivateStorage";
 import { hasDerivedPackageAccess } from "../services/packageMergeAccess";
+import { hasRepackPackageAccess } from "../services/packageRepackAccess";
 
 const router = Router();
 
@@ -76,8 +77,10 @@ router.get("/download/:episodeId", async (req: Request, res: Response) => {
       // IPE-PACK-MERGE-01: the file right of a package merged into this one is
       // derived from the active link - consulted only after the direct
       // purchase lookup missed, never instead of it.
+      // IPE-REPACK-01: the same for a new package the reader's old ones cover.
       const entitled =
-        purchaseResult.length > 0 || (await hasDerivedPackageAccess(user.id, episodeId));
+        purchaseResult.length > 0 || (await hasDerivedPackageAccess(user.id, episodeId)) ||
+        (await hasRepackPackageAccess(user.id, episodeId));
 
       if (!entitled) {
         console.warn(

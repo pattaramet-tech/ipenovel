@@ -50,14 +50,14 @@ async function resolveChapterReceipts(database: Database, rows: ChapterRow[]) {
   if (!hidden.length) return;
   const { listActiveMergeParticipation } = await import("./packageMergeAccess");
   const links = await listActiveMergeParticipation(hidden.map(r => r.episodeId), database, {lock: false});
-  const targets = Array.from(links.values()).filter(link => link.role === "source").map(link => link.otherEpisodeId);
+  const targets = Array.from(links.values()).filter(link => link.role === "source" && link.origin !== "repack").map(link => link.otherEpisodeId);
   if (!targets.length) return;
   const published = await database.select({id: episodes.id, novelId: episodes.novelId})
     .from(episodes).where(and(inArray(episodes.id, targets), eq(episodes.isPublished, true)));
   const byId = new Map(published.map(r => [r.id, r.novelId]));
   for (const row of hidden) {
     const link = links.get(row.episodeId);
-    if (link?.role === "source" && byId.get(link.otherEpisodeId) === row.novelId) {
+    if (link?.role === "source" && link.origin !== "repack" && byId.get(link.otherEpisodeId) === row.novelId) {
       row.readEpisodeId = link.otherEpisodeId;
     }
   }

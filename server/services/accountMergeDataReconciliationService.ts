@@ -46,7 +46,10 @@ export const IPE007_HANDLED_DIRECT_TABLES = [
   "dailyCheckins",
 ] as const;
 
+// A Repack grant can depend on multiple independent purchases. Until their
+// reconciliation is defined, refuse merging either account that holds one.
 export const IPE007_UNSUPPORTED_DIRECT_TABLES = [
+  "packageRepackTransferGrants",
   // P3 chapter-to-package upgrade receipts and their per-chapter credit
   // ledger (migration 0067) - append-only FINANCIAL EVIDENCE whose merge
   // reconciliation semantics are deliberately NOT designed yet (a receipt

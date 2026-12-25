@@ -4667,6 +4667,152 @@ export const packageMergeTransferGrants = mysqlTable(
 export type PackageMergeTransferGrant = typeof packageMergeTransferGrants.$inferSelect;
 export type InsertPackageMergeTransferGrant = typeof packageMergeTransferGrants.$inferInsert;
 
+// ============================================================================
+// IPE-REPACK-01: realignment of a novel's packages (migration 0088).
+//
+// An administrator moves a novel from one set of package boundaries to another
+// (OLD 1-30 free / 31-80 / 81-130 -> NEW 1-50 free / 51-100 / 101-130) through
+// the multi-novel ZIP import, opting novels in with packReview.repackNovelIds.
+// What makes that safe is decided in server/services/packageRepack.domain.ts
+// and written in server/services/packageRepackService.ts:
+//
+//   - every chapter of the old packages is proven (by the reader's own heading
+//     parser) to exist in the new ones, and every free chapter stays free;
+//   - an old package is NOT deleted or rewritten: it is taken off sale (its
+//     price becomes the buyer-only sentinel the catalog already uses, its
+//     original price is kept here) and stays readable for its buyers;
+//   - a buyer is given a new package ONLY when its chapters are entirely
+//     covered by what the buyer already holds plus the free chapters - never
+//     extra paid content.
+//
+// The link is many-to-many (two old packages can together cover one new one,
+// and one old package can cover two new ones), which packageMergeRecords'
+// one-active-record-per-source-and-per-target barriers cannot express - hence
+// tables of its own.
+//
+// packageRepackRecords   - one row per realigned novel: the review version the
+//                          commit was bound to, a content-free summary, who did
+//                          it and when.
+// packageRepackPacks     - the chapters of every package the realignment
+//                          touched, as its text really holds them: `retired`
+//                          (off sale, kept for its buyers) or `target` (a
+//                          new-layout package, created or updated). Read on
+//                          every access decision, so no text is ever parsed
+//                          for one. UNIQUE(retiredMarker): a package is taken
+//                          off sale by at most one realignment, ever.
+// packageRepackTransferGrants - the durable right of a buyer to read a new
+//                          package their old ones entirely cover. A transfer
+//                          right, never a sale: nothing is written to
+//                          purchases / episodePurchases / adminGiftEntitlements
+//                          and no money is attached to it.
+//                          UNIQUE(userId, targetEpisodeId): never two transfers
+//                          of one package to one reader.
+// packageRepackAuditLogs  - append-only actor/time/reason trail (the same
+//                          construction as packageMergeAuditLogs).
+//
+// No foreign key, like every entitlement table in this schema: the ids are
+// stable anchors and must never cascade.
+// ============================================================================
+
+export const packageRepackRecords = mysqlTable(
+  "packageRepackRecords",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    novelId: int("novelId").notNull(),
+    // The preview's review version of this novel the commit re-validated under lock.
+    reviewVersion: varchar("reviewVersion", { length: 64 }).notNull(),
+    // Manually serialized JSON - ids, labels and counts only, never package text.
+    executedSummary: text("executedSummary").notNull(),
+    executedByAdminId: int("executedByAdminId").notNull(),
+    executedAt: timestamp("executedAt").defaultNow().notNull(),
+  },
+  (table) => ({
+    novelIdIdx: index("packageRepackRecords_novelId_idx").on(table.novelId),
+  })
+);
+
+export type PackageRepackRecord = typeof packageRepackRecords.$inferSelect;
+export type InsertPackageRepackRecord = typeof packageRepackRecords.$inferInsert;
+
+export const packageRepackPacks = mysqlTable(
+  "packageRepackPacks",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    repackRecordId: int("repackRecordId").notNull(),
+    novelId: int("novelId").notNull(),
+    episodeId: int("episodeId").notNull(),
+    role: mysqlEnum("role", ["retired", "target"]).notNull(),
+    episodeNumber: varchar("episodeNumber", { length: 100 }).notNull(),
+    // The real chapter numbers of the package's text: consecutive integers.
+    firstChapter: int("firstChapter").notNull(),
+    lastChapter: int("lastChapter").notNull(),
+    isFree: boolean("isFree").notNull(),
+    // The price a retired package had before it was taken off sale.
+    originalPrice: varchar("originalPrice", { length: 20 }).notNull(),
+    contentSha256: varchar("contentSha256", { length: 64 }).notNull(),
+    // The database-level barrier against retiring a package twice.
+    retiredMarker: int("retiredMarker").generatedAlwaysAs(
+      sql`(case when \`role\` = 'retired' then \`episodeId\` else NULL end)`,
+      { mode: "stored" }
+    ),
+  },
+  (table) => ({
+    repackRecordIdIdx: index("packageRepackPacks_repackRecordId_idx").on(table.repackRecordId),
+    episodeIdIdx: index("packageRepackPacks_episodeId_idx").on(table.episodeId),
+    novelIdIdx: index("packageRepackPacks_novelId_idx").on(table.novelId),
+    onePerRecordUnique: uniqueIndex("packageRepackPacks_pack_unique").on(table.repackRecordId, table.episodeId),
+    oneRetirementUnique: uniqueIndex("packageRepackPacks_one_retirement_unique").on(table.retiredMarker),
+  })
+);
+
+export type PackageRepackPack = typeof packageRepackPacks.$inferSelect;
+export type InsertPackageRepackPack = typeof packageRepackPacks.$inferInsert;
+
+export const packageRepackTransferGrants = mysqlTable(
+  "packageRepackTransferGrants",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    repackRecordId: int("repackRecordId").notNull(),
+    userId: int("userId").notNull(),
+    novelId: int("novelId").notNull(),
+    // The new-layout package the buyer may open from now on.
+    targetEpisodeId: int("targetEpisodeId").notNull(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => ({
+    repackRecordIdIdx: index("packageRepackTransferGrants_repackRecordId_idx").on(table.repackRecordId),
+    targetEpisodeIdIdx: index("packageRepackTransferGrants_targetEpisodeId_idx").on(table.targetEpisodeId),
+    userTargetIdx: index("packageRepackTransferGrants_user_target_idx").on(table.userId, table.targetEpisodeId),
+    onePerReaderTargetUnique: uniqueIndex("packageRepackTransferGrants_one_per_reader_target_unique").on(
+      table.userId,
+      table.targetEpisodeId
+    ),
+  })
+);
+
+export type PackageRepackTransferGrant = typeof packageRepackTransferGrants.$inferSelect;
+export type InsertPackageRepackTransferGrant = typeof packageRepackTransferGrants.$inferInsert;
+
+export const packageRepackAuditLogs = mysqlTable(
+  "packageRepackAuditLogs",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    repackRecordId: int("repackRecordId").notNull(),
+    actorAdminId: int("actorAdminId").notNull(),
+    reason: text("reason").notNull(),
+    // Bounded, content-free context only - ids, labels and counts, never package text.
+    safeMetadata: text("safeMetadata"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => ({
+    repackRecordIdIdx: index("packageRepackAuditLogs_repackRecordId_idx").on(table.repackRecordId),
+    createdAtIdx: index("packageRepackAuditLogs_createdAt_idx").on(table.createdAt),
+  })
+);
+
+export type PackageRepackAuditLog = typeof packageRepackAuditLogs.$inferSelect;
+export type InsertPackageRepackAuditLog = typeof packageRepackAuditLogs.$inferInsert;
+
 // AUTHOR-09: application-level append-only reviews, decisions and unique paid claims.
 export const authorPayoutReviews=mysqlTable("authorPayoutReviews",{
   id:int("id").autoincrement().primaryKey(),

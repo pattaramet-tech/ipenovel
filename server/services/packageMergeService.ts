@@ -220,6 +220,8 @@ interface MergeFacts {
   otherPacks: Array<{ id: number; episodeNumber: string }>;
   /** How each of the two packages takes part in an active merge. */
   participation: Map<number, MergeParticipation>;
+  /** IPE-REPACK-01 - whether the source / the target takes part in a realignment still in effect. */
+  repack: { source: boolean; target: boolean };
 }
 
 async function loadEpisodeRows(handle: Handle, ids: number[], lock: boolean): Promise<PackageRowInput[]> {
@@ -400,7 +402,17 @@ async function loadFacts(handle: Handle, sourceId: number, targetId: number, opt
   const novelId = source?.novelId ?? target?.novelId ?? null;
 
   // Merge records first, before any grant or entitlement row - see the module comment.
-  const participation = await listActiveMergeParticipation([sourceId, targetId], handle, { lock });
+  const allParticipation = await listActiveMergeParticipation([sourceId, targetId], handle, { lock });
+  // IPE-REPACK-01: a package a realignment registered is refused outright
+  // (SOURCE_IN_REPACK / TARGET_IN_REPACK below). The merge's own logic - the
+  // replay, the chain check, undo - must only ever see a merge's record: a
+  // realignment's entry carries a packageRepackRecords id, not a merge's.
+  const repack = {
+    source: allParticipation.get(sourceId)?.origin === "repack",
+    target: allParticipation.get(targetId)?.origin === "repack",
+  };
+  const participation = new Map<number, MergeParticipation>();
+  for (const [episodeId, entry] of Array.from(allParticipation)) if (entry.origin !== "repack") participation.set(episodeId, entry);
 
   // The complete rows: an archive removes the source's mappings by id and
   // puts them back by id, so nothing less than the whole row is read here.
@@ -466,11 +478,13 @@ async function loadFacts(handle: Handle, sourceId: number, targetId: number, opt
     merges: {
       sourceActive: participation.has(sourceId),
       targetActive: participation.has(targetId),
+      ...(repack.source || repack.target ? { sourceInRepack: repack.source, targetInRepack: repack.target } : {}),
     },
     editorial,
     otherPacks,
     latestMergeId: last?.id ?? 0,
     participation,
+    repack,
   };
 }
 
@@ -1212,6 +1226,8 @@ export async function previewConvertPackageMerge(
     commerce: facts.commerce,
     editorial: facts.editorial,
     chained: Array.from(facts.participation.values()).some((entry) => entry.recordId !== stored.id),
+    // IPE-REPACK-01: the archive would remove a package a realignment keeps for its buyers.
+    repack: facts.repack.source || facts.repack.target,
   });
   return {
     ...empty,
@@ -1290,6 +1306,8 @@ export async function convertPackageMerge(
       commerce: facts.commerce,
       editorial: facts.editorial,
       chained: Array.from(facts.participation.values()).some((entry) => entry.recordId !== stored.id),
+    // IPE-REPACK-01: the archive would remove a package a realignment keeps for its buyers.
+    repack: facts.repack.source || facts.repack.target,
     });
     if (evaluation.blockers.length > 0) throw new PackageMergeError(evaluation.blockers[0].code);
 

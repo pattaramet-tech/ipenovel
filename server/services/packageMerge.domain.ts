@@ -85,7 +85,11 @@ export type PackageMergeBlockerCode =
    */
   | "SOURCE_IN_EDITORIAL_FLOW"
   /** IPE-PACK-MERGE-03 conversion - the soft-merged source row is no longer exactly what its record says was merged. */
-  | "SOURCE_CHANGED_SINCE_MERGE";
+  | "SOURCE_CHANGED_SINCE_MERGE"
+  /** IPE-REPACK-01 - the source package takes part in a realignment that is still in effect: buyers read it, or were transferred from it. */
+  | "SOURCE_IN_REPACK"
+  /** IPE-REPACK-01 - the target package takes part in a realignment that is still in effect. */
+  | "TARGET_IN_REPACK";
 
 export type PackageMergeWarningCode =
   | "SOURCE_LABEL_MISMATCH"
@@ -800,7 +804,17 @@ export interface MergeEvaluationInput {
   mappings: { source: number[]; target: number[]; sourceMappedAsChapter: boolean; targetMappedAsChapter: boolean; invalidChapters?: boolean };
   owners: { source: OwnershipChannel; target: OwnershipChannel };
   commerce: { pendingOrders: number; pendingUpgrades: number; cartLines: number };
-  merges: { sourceActive: boolean; targetActive: boolean };
+  merges: {
+    sourceActive: boolean;
+    targetActive: boolean;
+    /**
+     * IPE-REPACK-01 - the source / the target takes part in a realignment that
+     * is still in effect (off sale, or a new-layout package buyers were
+     * transferred to). A merge never layers on top of a realignment.
+     */
+    sourceInRepack?: boolean;
+    targetInRepack?: boolean;
+  };
   /**
    * IPE-PACK-MERGE-03 - Writer Studio rows that name the SOURCE: editorial
    * stage rows and publish-run items. Either one holds a real foreign key
@@ -875,6 +889,15 @@ export function evaluatePackageMerge(input: MergeEvaluationInput): MergeEvaluati
   }
   if (input.merges.targetActive) {
     block("TARGET_ALREADY_MERGED", "แพ็กปลายทางอยู่ในการรวมที่ยังมีผลอยู่แล้ว - ไม่สามารถต่อทอดหรือสร้างวงจรการรวมได้");
+  }
+  // IPE-REPACK-01: a realignment keeps its old packages for their buyers and
+  // transfers readers to its new ones. Removing either, or sending more
+  // readers on from either, would strand a right the realignment holds.
+  if (input.merges.sourceInRepack) {
+    block("SOURCE_IN_REPACK", "แพ็กต้นทางถูกปิดจำหน่ายหรือเป็นแพ็กใหม่จากการจัดช่วงบท (Repack) ที่ยังมีผลอยู่ - ผู้ซื้อเดิมถูกโอนสิทธิ์ไว้กับแพ็กนี้ จึงนำไปรวมกับแพ็กอื่นไม่ได้");
+  }
+  if (input.merges.targetInRepack) {
+    block("TARGET_IN_REPACK", "แพ็กปลายทางถูกปิดจำหน่ายหรือเป็นแพ็กใหม่จากการจัดช่วงบท (Repack) ที่ยังมีผลอยู่ - ผู้ซื้อเดิมอ่านแพ็กนี้ผ่านสิทธิ์ที่โอนไว้ จึงใช้เป็นปลายทางของการรวมไม่ได้");
   }
 
   // Chapter mappings: a reader of a package also reads the chapters mapped into
@@ -1305,6 +1328,8 @@ export interface ConversionEvaluationInput {
   editorial: { stages: number; publishItems: number };
   /** Another ACTIVE merge record involves the source or the target besides the one being converted. */
   chained: boolean;
+  /** IPE-REPACK-01 - the source or the target takes part in a realignment still in effect; the archive would remove what the realignment keeps. */
+  repack?: boolean;
 }
 
 export interface ConversionEvaluation {
@@ -1368,6 +1393,10 @@ export function evaluateConversion(input: ConversionEvaluationInput): Conversion
   }
   if (input.chained) {
     block("SOURCE_ALREADY_MERGED", "แพ็กใดแพ็กหนึ่งของการรวมนี้อยู่ในการรวมอื่นที่ยังมีผลอยู่ - ต้องยกเลิกการรวมนั้นก่อน");
+  }
+  // IPE-REPACK-01: the archive removes the source row; a realignment keeps it for its buyers.
+  if (input.repack) {
+    block("SOURCE_IN_REPACK", "แพ็กใดแพ็กหนึ่งของการรวมนี้ถูกปิดจำหน่ายหรือเป็นแพ็กใหม่จากการจัดช่วงบท (Repack) ที่ยังมีผลอยู่ - ผู้ซื้อเดิมถูกโอนสิทธิ์ไว้กับแพ็กนี้ จึงเก็บถาวรไม่ได้");
   }
 
   const sourceMapping = Array.from(new Set(input.mappings.source)).sort((a, b) => a - b);
@@ -1433,6 +1462,13 @@ export interface MergeParticipation {
   recordId: number;
   role: "source" | "target";
   otherEpisodeId: number;
+  /**
+   * IPE-REPACK-01 - present only for a package a realignment took off sale
+   * ("source") or registered as a new-layout package ("target"). `recordId` is
+   * then the id of a packageRepackRecords row, not of a merge; the rules
+   * below are applied to it unchanged, and a merge refuses it outright.
+   */
+  origin?: "repack";
 }
 
 export type EpisodeChange =
@@ -1467,6 +1503,10 @@ const has = (object: Record<string, unknown>, key: string) => Object.prototype.h
  * "allow" must stop the write. Without `current`, a write that merely names
  * an identity column is refused (the helper cannot tell a change from a no-op);
  * a caller that holds the row passes it so an unchanged value goes through.
+ *
+ * IPE-REPACK-01: a realignment's packages take part the same way (see
+ * MergeParticipation.origin) - a package it took off sale is never changed, a
+ * new-layout package keeps every rule that keeps its chapters whole.
  */
 export function decideMergeProtection(
   participation: MergeParticipation | undefined,
@@ -1500,3 +1540,9 @@ export const MERGED_SOURCE_MUTATION_MESSAGE =
   "แพ็กนี้ถูกรวมเข้ากับแพ็กอื่นแล้วและไม่ได้จำหน่ายอีก - แก้ไข เผยแพร่ หรือลบไม่ได้ หากต้องการใช้แพ็กนี้อีกให้ยกเลิกการรวมก่อน";
 export const MERGED_TARGET_MUTATION_MESSAGE =
   "แพ็กนี้เป็นปลายทางของการรวมแพ็กที่ยังมีผลอยู่ - ห้ามลบ ซ่อน เปลี่ยนหัวแพ็ก หรือแก้เนื้อหาจนบทขาด ว่าง หรือผิดลำดับ หากต้องดำเนินการให้ยกเลิกการรวมก่อน";
+
+// IPE-REPACK-01: the same two verdicts for a package a realignment registered.
+export const REPACK_RETIRED_MUTATION_MESSAGE =
+  "แพ็กนี้ปิดจำหน่ายแล้วจากการจัดช่วงบทใหม่ (Repack) - เก็บไว้ให้ผู้ซื้อเดิมอ่านเท่านั้น แก้ไข เผยแพร่ หรือลบไม่ได้";
+export const REPACK_TARGET_MUTATION_MESSAGE =
+  "แพ็กนี้เป็นแพ็กใหม่จากการจัดช่วงบท (Repack) ที่ผู้ซื้อเดิมถูกโอนสิทธิ์มา - ห้ามลบ ซ่อน เปลี่ยนหัวแพ็ก หรือแก้เนื้อหาจนบทขาด ว่าง หรือผิดลำดับ";

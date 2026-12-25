@@ -1,4 +1,5 @@
 import AdminLayout from "@/components/AdminLayout";
+import { RepackPanel, type RepackSummary } from "./RepackPanel";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -943,7 +944,14 @@ function NovelOverridePicker({
 // declares its own novelId or novel title, matched server-side against the
 // admin novel list (exact match only, no fuzzy auto-import). Does not
 // require selecting a novel up front, unlike PackageZipImportSection above.
-function MultiNovelPackageZipImportSection() {
+function MultiNovelPackageZipImportSection({ isAdmin }: { isAdmin: boolean }) {
+  const [repackIds, setRepackIds] = useState<number[]>([]);
+  const [confirmed, setConfirmed] = useState(false);
+  const repack = repackIds.length > 0 ? { repackNovelIds: repackIds } : {};
+  const resetRepack = () => {
+    setRepackIds([]);
+    setConfirmed(false);
+  };
   const [zipFile, setZipFile] = useState<File | null>(null);
   const [mode, setMode] = useState<"create_only" | "upsert">("upsert");
   const [preview, setPreview] = useState<any>(null);
@@ -967,6 +975,7 @@ function MultiNovelPackageZipImportSection() {
     setMode(value);
     setPreview(null);
     setEdits({});
+    resetRepack();
     setDirty(false);
   };
 
@@ -975,6 +984,8 @@ function MultiNovelPackageZipImportSection() {
 
   const handleZipUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Allow selecting the corrected ZIP again even if the filename is unchanged.
+    e.target.value = "";
     if (!file) return;
     if (!file.name.toLowerCase().endsWith(".zip")) {
       toast.error("กรุณาอัปโหลดไฟล์ .zip เท่านั้น");
@@ -988,6 +999,7 @@ function MultiNovelPackageZipImportSection() {
     setResult(null);
     setOverrideMap({});
     setEdits({});
+    resetRepack();
     setDirty(false);
   };
 
@@ -1003,6 +1015,7 @@ function MultiNovelPackageZipImportSection() {
       return;
     }
     setIsValidating(true);
+    setConfirmed(false);
     setDirty(true);
     setResult(null);
     try {
@@ -1011,7 +1024,7 @@ function MultiNovelPackageZipImportSection() {
         zipBase64,
         mode,
         dryRun: true,
-        packReview: { edits },
+        packReview: { edits, ...repack },
         novelIdOverrideMap: Object.keys(currentOverrideMap).length > 0 ? currentOverrideMap : undefined,
       });
       // Another ZIP was picked while this one was read and checked: this
@@ -1040,7 +1053,7 @@ function MultiNovelPackageZipImportSection() {
   };
 
   const handleConfirmImport = async () => {
-    if (!zipFile || !preview || dirty || isValidating || isImporting || hasBlockingErrors) return;
+    if (!zipFile || !preview || dirty || isValidating || isImporting || hasBlockingErrors || needsConfirmation) return;
 
     const selection = files.current();
     setIsImporting(true);
@@ -1050,7 +1063,7 @@ function MultiNovelPackageZipImportSection() {
         zipBase64,
         mode,
         dryRun: false,
-        packReview: { edits, versions: preview.versions },
+        packReview: { edits, versions: preview.versions, ...repack },
         novelIdOverrideMap: Object.keys(overrideMap).length > 0 ? overrideMap : undefined,
       });
       // The import happened and is reported either way. The result card and
@@ -1059,6 +1072,8 @@ function MultiNovelPackageZipImportSection() {
       if (files.isCurrent(selection)) {
         setResult(response);
         setPreview(null);
+        setEdits({});
+        resetRepack();
       }
       const notify = response.errorCount ? toast.error : toast.success;
       notify(
@@ -1066,6 +1081,10 @@ function MultiNovelPackageZipImportSection() {
       );
       await invalidateEpisodeQueries(utils);
     } catch (error: any) {
+      if (files.isCurrent(selection) && repackIds.length) {
+        setDirty(true);
+        setConfirmed(false);
+      }
       toast.error(error?.message || "Import ล้มเหลว");
     } finally {
       setIsImporting(false);
@@ -1084,7 +1103,26 @@ function MultiNovelPackageZipImportSection() {
         .filter((t) => t.trim().length > 0)
     )
   );
-  const hasBlockingErrors = previewRows.some((r) => String(r.action).startsWith("error_"));
+  const reports: Record<number, RepackSummary> = preview?.repacks ?? {};
+  const unavailable = repackIds.filter(id =>
+    !packages[id]?.some(p => !p.archived) || !previewRows.some(r => r.matchedNovelId === id)
+  );
+  const hasBlockingErrors = unavailable.length > 0 || previewRows.some(r => String(r.action).startsWith("error_"))
+    || preview?.errorCount > 0
+    || repackIds.some(id => !isAdmin || mode !== "upsert" || !reports[id] || reports[id].issues.length > 0
+      || !preview?.versions?.[id] || reports[id].newCount !== previewRows.filter(r => r.matchedNovelId === id).length);
+  const needsConfirmation = repackIds.length > 0 && !confirmed;
+
+  const toggleRepack = (id: number, checked: boolean) => {
+    setRepackIds(prev => checked ? [...prev, id] : prev.filter(n => n !== id));
+    // Repack plans the full novel. Per-row target choices cannot be carried across modes.
+    setEdits(prev => Object.fromEntries(Object.entries(prev).flatMap(([row, edit]) => {
+      if (edit.novelId !== id) return [[row, edit]];
+      return edit.title == null ? [] : [[row, { novelId: id, title: edit.title }]];
+    })));
+    setConfirmed(false);
+    setDirty(true);
+  };
 
   return (
     <>
@@ -1133,20 +1171,20 @@ function MultiNovelPackageZipImportSection() {
           <Label className="mb-2 block">Import Mode</Label>
           <div className="space-y-2">
             <label className="flex items-center gap-2">
-              <input type="radio" checked={mode === "upsert"} disabled={isValidating} onChange={() => changeMode("upsert")} />
+              <input type="radio" checked={mode === "upsert"} disabled={isValidating || isImporting} onChange={() => changeMode("upsert")} />
               <span className="text-sm">
                 แนะนำ: Sync/Upsert - ถ้าแพ็กเลขเดิมมีอยู่แล้วในนิยายนั้น ระบบจะเติมเนื้อหาเข้าแพ็กเดิม (คงไฟล์เดิมและ
                 episodeId เดิม)
               </span>
             </label>
             <label className="flex items-center gap-2">
-              <input type="radio" checked={mode === "create_only"} disabled={isValidating} onChange={() => changeMode("create_only")} />
+              <input type="radio" checked={mode === "create_only"} disabled={isValidating || isImporting} onChange={() => changeMode("create_only")} />
               <span className="text-sm">Create only - ใช้เมื่อมั่นใจว่าไม่มีแพ็กเลขนี้อยู่แล้วในนิยายนั้น</span>
             </label>
           </div>
         </div>
 
-        <Button onClick={handleValidate} disabled={!zipFile || isValidating} className="w-full mt-6">
+        <Button onClick={handleValidate} disabled={!zipFile || isValidating || (isImporting && !!preview)} className="w-full mt-6">
           {isValidating ? (
             <>
               <Loader2 className="w-4 h-4 mr-2 animate-spin" />
@@ -1212,6 +1250,33 @@ function MultiNovelPackageZipImportSection() {
             </div>
           </div>
 
+          {unavailable.map(id => (
+            <div key={id} role="alert" className="mb-3 rounded border border-red-300 p-3 text-sm">
+              ไม่พบแพ็กที่เลือกไว้สำหรับ Repack เรื่อง #{id} กรุณาตรวจการจับคู่เรื่องอีกครั้ง
+              <Button variant="outline" className="ml-2" disabled={isValidating || isImporting}
+                onClick={() => toggleRepack(id, false)}>ยกเลิก Repack เรื่องนี้</Button>
+            </div>
+          ))}
+          {isAdmin && mode === "upsert" && Object.entries(packages).map(([key, packs]) => {
+            const id = Number(key);
+            const existing = packs.filter(p => !p.archived);
+            const incoming = previewRows.filter(r => r.matchedNovelId === id);
+            if (!existing.length || !incoming.length) return null;
+            return (
+              <RepackPanel
+                key={key}
+                id={id}
+                title={incoming[0].matchedNovelTitle ?? ""}
+                before={existing.map(p => p.episodeNumber)}
+                after={incoming.map(r => r.rawEpisodeNumber || "—")}
+                checked={repackIds.includes(id)}
+                disabled={isValidating || isImporting}
+                pending={dirty}
+                summary={reports[id]}
+                onChange={checked => toggleRepack(id, checked)}
+              />
+            );
+          })}
           {Object.entries(packages).map(([id, packs]) => {
             if (!packs.length) return null;
             const novel = previewRows.find(row => row.matchedNovelId === Number(id));
@@ -1237,7 +1302,7 @@ function MultiNovelPackageZipImportSection() {
             แก้ชื่อแพ็กในตารางได้ หากช่วงเปลี่ยนให้เลือกแพ็กเดิมที่จะรับเนื้อหาและช่วงบทใหม่ ระบบจะคง ID และไฟล์เดิม
           </p>
 
-          {unresolvedTitles.length > 0 && !isValidating && (
+          {unresolvedTitles.length > 0 && !isValidating && !isImporting && (
             <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded">
               <div className="flex gap-2 mb-2">
                 <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
@@ -1284,6 +1349,7 @@ function MultiNovelPackageZipImportSection() {
                 <tbody>
                   {(preview.rows as MultiNovelPreviewRow[]).map((row) => {
                     const edit = edits[row.row];
+                    const isRepack = repackIds.includes(row.matchedNovelId ?? 0);
                     const choices = (packages[row.matchedNovelId ?? 0] ?? []).filter(p => row.candidates?.includes(p.id));
                     const selectedId = edit && "episodeId" in edit ? edit.episodeId : row.matchedEpisodeId;
                     const selected = choices.find(p => p.id === selectedId);
@@ -1307,7 +1373,13 @@ function MultiNovelPackageZipImportSection() {
                         </td>
                         <td className="py-2 px-2 font-medium">{row.rawEpisodeNumber || "-"}</td>
                         <td className="min-w-72 max-w-md space-y-1 py-2 px-2">
-                          {row.matchedNovelId && row.candidates ? (
+                          {isRepack && row.matchedNovelId ? (
+                            <div className="space-y-1">
+                              <span className="text-blue-800">Repack ทั้งเรื่อง</span>
+                              <Input aria-label={`ชื่อแพ็ก แถว ${row.row}`} maxLength={500} disabled={isValidating || isImporting}
+                                value={edit?.title ?? row.episodeTitle} onChange={e => editPack(row, { title: e.target.value })} />
+                            </div>
+                          ) : row.matchedNovelId && row.candidates ? (
                             <>
                               {choices.length > 0 && (
                                 <select
@@ -1370,9 +1442,16 @@ function MultiNovelPackageZipImportSection() {
               ตรวจสอบช่วงและชื่อที่แก้ไขอีกครั้ง
             </Button>
           )}
+          {repackIds.length > 0 && !dirty && !hasBlockingErrors && (
+            <label className="mt-4 flex items-start gap-2 rounded border border-blue-300 p-3 text-sm">
+              <input type="checkbox" className="mt-1" checked={confirmed} disabled={isValidating || isImporting}
+                onChange={e => setConfirmed(e.target.checked)} />
+              ตรวจช่วงบท ราคา และผลต่อสิทธิ์เดิมแล้ว ยืนยัน Repack {repackIds.length} เรื่อง
+            </label>
+          )}
           <Button
             onClick={handleConfirmImport}
-            disabled={dirty || isValidating || preview.validRows === 0 || isImporting || hasBlockingErrors}
+            disabled={dirty || isValidating || preview.validRows === 0 || isImporting || hasBlockingErrors || needsConfirmation}
             className="w-full mt-6"
           >
             {isImporting ? (
@@ -1486,6 +1565,8 @@ export default function AdminEpisodeImportPage() {
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Allow selecting the corrected ZIP again even if the filename is unchanged.
+    e.target.value = "";
     if (!file) return;
 
     const isCsv = file.name.endsWith(".csv");
@@ -1792,7 +1873,7 @@ export default function AdminEpisodeImportPage() {
         </p>
 
         {importSource === "multi-zip" ? (
-          <MultiNovelPackageZipImportSection />
+          <MultiNovelPackageZipImportSection isAdmin={user?.role === "admin"} />
         ) : importSource === "zip" ? (
           <>
             <PackageZipImportSection novelId={novelId} />

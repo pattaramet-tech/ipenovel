@@ -96,6 +96,11 @@ describe("findMissingSchemaObjects - required object lists", () => {
       // IPE-PACK-MERGE-03 (migration 0087)
       "packageMergeSourceSnapshots",
       "packageMergeTransferGrants",
+      // IPE-REPACK-01 (migration 0088)
+      "packageRepackRecords",
+      "packageRepackPacks",
+      "packageRepackTransferGrants",
+      "packageRepackAuditLogs",
       // Listed only so the wpi_episode_fk check runs for it, like `coupons`.
       "workspacePublishItems",
     ]);
@@ -138,6 +143,11 @@ describe("findMissingSchemaObjects - required object lists", () => {
       // IPE-PACK-MERGE-03 (migration 0087)
       ...["mergeRecordId", "sourceEpisodeId", "novelId", "metadataJson", "metadataSha256", "contentSha256", "dependentsJson", "dependentsSha256", "restoreIsPublished"].map(column => ({table:"packageMergeSourceSnapshots",column})),
       ...["id", "mergeRecordId", "userId", "novelId", "sourceEpisodeId", "targetEpisodeId"].map(column => ({table:"packageMergeTransferGrants",column})),
+      // IPE-REPACK-01 (migration 0088)
+      ...["id", "repackRecordId", "novelId", "episodeId", "role", "episodeNumber", "firstChapter", "lastChapter", "isFree", "originalPrice", "contentSha256"].map(column => ({table:"packageRepackPacks",column})),
+      ...["id", "repackRecordId", "userId", "novelId", "targetEpisodeId"].map(column => ({table:"packageRepackTransferGrants",column})),
+      ...["id", "novelId", "reviewVersion", "executedSummary", "executedByAdminId", "executedAt"].map(column => ({table:"packageRepackRecords",column})),
+      ...["id", "repackRecordId", "actorAdminId", "reason", "safeMetadata", "createdAt"].map(column => ({table:"packageRepackAuditLogs",column})),
       { table: "packageMergeAuditLogs", column: "action" },
       { table: "packageMergeRecords", column: "status" },
     ]);
@@ -205,6 +215,13 @@ describe("findMissingSchemaObjects - required object lists", () => {
       "packageMergeTransferGrants_one_per_reader_unique",
       "packageMergeTransferGrants_user_target_idx",
       "PRIMARY",
+      // IPE-REPACK-01 (migration 0088)
+      "packageRepackPacks_one_retirement_unique",
+      "packageRepackPacks_pack_unique",
+      "packageRepackTransferGrants_one_per_reader_target_unique",
+      "packageRepackPacks_episodeId_idx",
+      "packageRepackPacks_novelId_idx",
+      "packageRepackTransferGrants_user_target_idx",
       "wpi_episode_fk",
     ]);
   });

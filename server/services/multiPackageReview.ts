@@ -4,6 +4,8 @@ import { adminGiftEntitlements, episodePurchases, episodes, orderItems, packageC
 import type { getDb } from "../db";
 import type { MultiNovelPackageImportRow } from "./packageZipImportService";
 import { normalizeEpisodeRange } from "./readerService";
+import { repackVersionFacts, type RepackPlan } from "./packageRepack.domain";
+import { reviewRepack } from "./packageRepackService";
 
 type Database = NonNullable<Awaited<ReturnType<typeof getDb>>>;
 type Handle = Database | Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -17,6 +19,20 @@ export interface PackEdit {
 export interface PackReview {
   edits?: Record<string, PackEdit>;
   versions?: Record<string, string>;
+  /**
+   * IPE-REPACK-01 - the novels whose old packages this import realigns to the
+   * ZIP's boundaries. Admin only, upsert only; validated by the service
+   * (packageRepack.domain.normalizeRepackNovelIds) before a row is read.
+   */
+  repackNovelIds?: number[];
+}
+
+/** What a review of an opted-in novel must know about the whole request. */
+export interface RepackRequest {
+  /** Rows of the whole ZIP the parser could not read - a realignment needs every row valid. */
+  parseErrorCount: number;
+  /** Rows of this novel dropped as a duplicate range before the review. */
+  batchErrorCount: number;
 }
 
 // No chapter text or legacy URLs in the response. Read the same projection
@@ -47,7 +63,10 @@ function span(raw: string): Span | null {
 
 const overlaps = (a: Span, b: Span) => a[0] <= b[1] && b[0] <= a[1];
 
-export function reviewVersion(packs: Pack[], rows: Row[], mode: string, edits: PackReview["edits"]) {
+// The `extra` binds what only a realignment decides on (who holds which
+// package, what is in flight on it - packageRepack.domain.repackVersionFacts);
+// without it the hash is exactly what it always was.
+export function reviewVersion(packs: Pack[], rows: Row[], mode: string, edits: PackReview["edits"], extra?: unknown) {
   const hash = createHash("sha256").update(JSON.stringify([mode, packs]));
   for (const row of rows) {
     const edit = edits?.[row.row];
@@ -55,6 +74,7 @@ export function reviewVersion(packs: Pack[], rows: Row[], mode: string, edits: P
     hash.update(JSON.stringify([metadata, edit?.novelId, edit?.episodeId, edit?.title, content.length]));
     hash.update(content);
   }
+  if (extra !== undefined) hash.update(JSON.stringify(["repack", extra]));
   return hash.digest("hex");
 }
 
@@ -130,13 +150,45 @@ export function planPackages(rows: Row[], packs: Pack[], mode: "upsert" | "creat
   return plan;
 }
 
-export async function reviewPackages(db: Handle, novelId: number, rows: Row[], mode: "upsert" | "create_only", edits?: PackReview["edits"], lock = false) {
+/**
+ * IPE-REPACK-01 - for a novel opted into a realignment, an old PUBLISHED
+ * package that overlaps the new layout and that no row updates by its own
+ * label is about to be taken off sale, so it must not stand in the rows' way:
+ * the planner is handed it as what it will be - an archive. Everything else is
+ * left exactly as the planner sees it: an archive (by price) still may not be
+ * written over, a draft still blocks a row that overlaps it.
+ */
+function retiringForPlanner(packs: Pack[], rows: Row[]): Pack[] {
+  const labels = rows.map((row) => span(row.episodeNumber)).filter((range): range is Span => range !== null);
+  const updated = new Set(rows.map((row) => normalizeEpisodeRange(row.episodeNumber)));
+  return packs.map((pack) => {
+    if (pack.archived || !pack.isPublished || updated.has(normalizeEpisodeRange(pack.episodeNumber))) return pack;
+    const range = span(pack.episodeNumber);
+    return range && labels.some((label) => overlaps(label, range)) ? { ...pack, archived: true } : pack;
+  });
+}
+
+export async function reviewPackages(
+  db: Handle,
+  novelId: number,
+  rows: Row[],
+  mode: "upsert" | "create_only",
+  edits?: PackReview["edits"],
+  lock = false,
+  repack?: RepackRequest
+) {
   const packs = await readPackages(db, novelId, lock);
-  const plan = planPackages(rows, packs, mode, edits);
+  const planned = repack ? retiringForPlanner(packs, rows) : packs;
+  const plan = planPackages(rows, planned, mode, edits);
   for (const item of plan) {
     if (!item.error && item.losesChapters && item.target && await protectedPackage(db, novelId, item.target.id, lock)) {
       item.error = "ช่วงใหม่ตัดบทจากแพ็กที่มีคำสั่งซื้อ สิทธิ์เดิม หรือรายบทที่ผูกไว้";
     }
   }
-  return { packs, plan, version: reviewVersion(packs, rows, mode, edits) };
+  // IPE-REPACK-01: the same facts on the preview and under lock on the commit.
+  const review = repack
+    ? await reviewRepack(db, { novelId, packs, plan, lock, parseErrorCount: repack.parseErrorCount, batchErrorCount: repack.batchErrorCount })
+    : undefined;
+  const version = reviewVersion(planned, rows, mode, edits, review ? repackVersionFacts(review.facts) : undefined);
+  return { packs, plan, version, repack: review?.evaluation };
 }

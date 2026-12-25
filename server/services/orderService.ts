@@ -15,6 +15,8 @@ const NOTIFICATION_RUNTIME_FLAGS = readNotificationRuntimeFlags(process.env);
 import { ApprovalService } from "./approvalService";
 import { hasAdminGiftEntitlement } from "./adminGiftWalletAdjustmentService";
 import { hasDerivedPackageAccess, listActiveMergeParticipation } from "./packageMergeAccess";
+// IPE-REPACK-01: a new package a realignment registered may be held through a transfer right.
+import { hasRepackPackageAccess } from "./packageRepackAccess";
 import { normalizeMoneyAmount, formatMoney } from "../helpers/moneyNormalizer";
 import {
   formatOrderNumber,
@@ -199,6 +201,7 @@ export async function quoteCartPricing(
   // Reject stale carts before quoting or creating a new order. Historical
   // orders and their already-recorded entitlements are not rewritten.
   const episodeIds = Array.from(new Set<number>(cartItems.filter(item => item.episodeId).map(item => item.episodeId)));
+  let repackTargets = new Set<number>();
   if (episodeIds.length) {
     // IPE-PACK-MERGE-01: the merge record is locked BEFORE any purchase
     // check. A package a merge retired is off sale, but the publication read
@@ -212,6 +215,15 @@ export async function quoteCartPricing(
     if (Array.from(participation.values()).some((entry) => entry.role === "source")) {
       throw new Error("Some items in your cart are no longer available. Please refresh your cart.");
     }
+    // IPE-REPACK-01: a package a realignment took off sale takes part as a
+    // source above, so it is refused like a merged one. Only a package a
+    // realignment REGISTERED can be held through a transfer right - the
+    // question is asked for those alone, so an ordinary cart costs nothing.
+    repackTargets = new Set(
+      Array.from(participation.entries())
+        .filter(([, entry]) => entry.origin === "repack" && entry.role === "target")
+        .map(([episodeId]) => episodeId)
+    );
     const states = await db.getEpisodePublicationStates(episodeIds, tx);
     if (states.length !== episodeIds.length || states.some(row => row.isPublished !== true)) {
       throw new Error("Some items in your cart are no longer available. Please refresh your cart.");
@@ -228,11 +240,16 @@ export async function quoteCartPricing(
       // A live order for the merged source counts too - it can still be
       // approved. Locking reads inside the checkout transaction, so a merge
       // that committed while this checkout waited for the cart lock is seen.
-      const derived = await hasDerivedPackageAccess(userIdNumParsed, item.episodeId, {
+      // IPE-REPACK-01: the same for a new package the reader's old ones cover.
+      const derived = (await hasDerivedPackageAccess(userIdNumParsed, item.episodeId, {
         tx,
         lock: Boolean(tx),
         includeLiveOrders: true,
-      });
+      })) || (repackTargets.has(item.episodeId) && await hasRepackPackageAccess(userIdNumParsed, item.episodeId, {
+        tx,
+        lock: Boolean(tx),
+        includeLiveOrders: true,
+      }));
       if (existingPurchase || gifted || derived) {
         throw new Error("Some items in your cart have already been purchased or gifted. Please refresh your cart.");
       }

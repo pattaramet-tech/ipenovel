@@ -130,7 +130,8 @@ vi.mock("@/lib/trpc", () => ({
   },
 }));
 vi.mock("sonner", () => ({ toast: state.toast }));
-vi.mock("@/_core/hooks/useAuth", () => ({ useAuth: () => ({ user: { id: 1, role: "admin" } }) }));
+const identity = vi.hoisted(() => ({ id: 1, role: "admin" }));
+vi.mock("@/_core/hooks/useAuth", () => ({ useAuth: () => ({ user: identity }) }));
 vi.mock("@/components/AdminLayout", async () => {
   const React = await import("react");
   return { default: ({ children }: { children?: React.ReactNode }) => React.createElement("div", null, children) };
@@ -176,6 +177,7 @@ function seed(novelId: number, numbers: string[]) {
 let rerender: (element?: React.ReactElement) => void;
 
 beforeEach(() => {
+  identity.role = "admin";
   state.server.clear();
   state.lists.clear();
   state.cached.clear();
@@ -694,6 +696,90 @@ describe("AdminEpisodeImportPage - the job in flight and the file picked meanwhi
     // Its preview belongs to a screen that is gone: second.zip has not been checked, and the page shows no preview.
     expect(screen.getByText("second.zip")).toBeTruthy();
     expect(screen.queryByText("Step 2: Preview Diff")).toBeNull();
+  });
+
+  const repackPreview = (issues: string[] | null) => ({
+    mode: "upsert", totalRows: 2, novelCount: 2, createCount: 1, updateCount: 1,
+    validRows: 2, errorCount: 0, versions: { 67: "c".repeat(64), 91: "a".repeat(64) },
+    packages: { 67: [{ id: 30297, title: "เดิม", episodeNumber: "481-543", price: "126", isPublished: true }], 91: [] },
+    rows: [
+      { row: 2, matchedNovelId: 67, matchedNovelTitle: "เรื่องทดสอบ", candidates: [30297], rawEpisodeNumber: "501-543",
+        episodeTitle: "แพ็กใหม่", action: "update_existing" },
+      { row: 3, matchedNovelId: 91, matchedNovelTitle: "อีกเรื่อง", candidates: [], rawEpisodeNumber: "1-50",
+        episodeTitle: "ชุดแรก", action: "create_new" },
+    ],
+    repacks: issues && { 67: { oldCount: 1, newCount: 1, affectedBuyers: 3, transfers: 2, issues, warnings: [] } },
+  });
+
+  it("keeps the ordinary multi-ZIP preview but does not offer Repack to an author", async () => {
+    identity.role = "author";
+    rerender();
+    fireEvent.click(screen.getByRole("button", { name: "Import Multi-Novel ZIP" }));
+    await pickZip("multi-zip-upload", "author.zip");
+    state.importMultiNovelPackageZip.mockResolvedValueOnce(repackPreview(null) as any);
+    await validateZip();
+    expect(await screen.findByLabelText("แพ็กเดิม แถว 2")).toBeTruthy();
+    expect(screen.queryByRole("checkbox", { name: /Repack/ })).toBeNull();
+  });
+
+  const startRepack = async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Import Multi-Novel ZIP" }));
+    await pickZip("multi-zip-upload", "repack.zip");
+    state.importMultiNovelPackageZip.mockResolvedValueOnce(repackPreview(null) as any);
+    await validateZip();
+    const enable = await screen.findByRole("checkbox", { name: /Repack.*#67/ });
+    expect(screen.queryByRole("checkbox", { name: /Repack.*#91/ })).toBeNull();
+    fireEvent.change(screen.getByLabelText("แพ็กเดิม แถว 2"), { target: { value: "30297" } });
+    fireEvent.click(enable);
+    expect(screen.queryByLabelText("แพ็กเดิม แถว 2")).toBeNull();
+    expect(screen.queryByRole("button", { name: ZIP_CONFIRM })).toBeNull();
+  };
+
+  it("repreviews a complete novel before Repack, clears row targets and needs consent tied to the plan", async () => {
+    await startRepack();
+    state.importMultiNovelPackageZip.mockResolvedValueOnce(repackPreview([]) as any);
+    await validateZip();
+    await screen.findByRole("checkbox", { name: /ยืนยัน Repack/ });
+    expect(state.importMultiNovelPackageZip).toHaveBeenLastCalledWith(expect.objectContaining({
+      dryRun: true, packReview: { edits: {}, repackNovelIds: [67] },
+    }));
+    expect(zipConfirmButton().disabled).toBe(true);
+    fireEvent.click(screen.getByRole("checkbox", { name: /ยืนยัน Repack/ }));
+    expect(zipConfirmButton().disabled).toBe(false);
+    fireEvent.change(screen.getByLabelText("ชื่อแพ็ก แถว 2"), { target: { value: "ชื่อใหม่" } });
+    expect(screen.queryByRole("checkbox", { name: /ยืนยัน Repack/ })).toBeNull();
+    state.importMultiNovelPackageZip.mockResolvedValueOnce(repackPreview([]) as any);
+    await validateZip();
+    await screen.findByRole("checkbox", { name: /ยืนยัน Repack/ });
+    expect(zipConfirmButton().disabled).toBe(true);
+    fireEvent.click(screen.getByRole("checkbox", { name: /ยืนยัน Repack/ }));
+    fireEvent.click(zipConfirmButton());
+    await waitFor(() => expect(state.importMultiNovelPackageZip).toHaveBeenLastCalledWith(expect.objectContaining({
+      dryRun: false, packReview: { repackNovelIds: [67], versions: repackPreview([]).versions,
+        edits: { 2: { novelId: 67, title: "ชื่อใหม่" } } },
+    })));
+  });
+
+  it("blocks a missing chapter or missing Repack report and resets Repack when the ZIP changes", async () => {
+    await startRepack();
+    state.importMultiNovelPackageZip.mockResolvedValueOnce(repackPreview(["ขาดบท 543"]) as any);
+    await validateZip();
+    expect(await screen.findByText("ขาดบท 543")).toBeTruthy();
+    expect(screen.queryByRole("checkbox", { name: /ยืนยัน Repack/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: ZIP_CONFIRM })).toBeNull();
+    state.importMultiNovelPackageZip.mockResolvedValueOnce(repackPreview(null) as any);
+    await validateZip();
+    expect(await screen.findByText(/ไม่ได้รับผลตรวจ Repack/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: ZIP_CONFIRM })).toBeNull();
+    await pickZip("multi-zip-upload", "replacement.zip");
+    state.importMultiNovelPackageZip.mockResolvedValueOnce(repackPreview(null) as any);
+    await validateZip();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "กำลังตรวจสอบ..." })).toBeNull());
+    await screen.findByRole("checkbox", { name: /Repack.*#67/ });
+    expect(state.importMultiNovelPackageZip).toHaveBeenLastCalledWith(expect.objectContaining({
+      dryRun: true, packReview: { edits: {} },
+    }));
+    expect((screen.getByRole("checkbox", { name: /Repack.*#67/ }) as HTMLInputElement).checked).toBe(false);
   });
 
   it("requires a reviewed choice and sends the edited title and package ID for this novel", async () => {

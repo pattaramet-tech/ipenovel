@@ -683,6 +683,9 @@ export const ACCOUNT_RECOVERY_USER_DATA_CLASSIFICATION: AccountRecoveryColumnCla
     category: "deliberately_ignored",
     reason: "The per-user execution mutex row of the upgrade pipeline (P3, migration 0069) - pure infrastructure state holding no user data at all; it is never moved by recovery and is re-created on demand, exactly like the deliberately-ignored ephemeral readingLeases pointer.",
   },
+  { table: "packageRepackTransferGrants", column: "userId", category: "economic_hard_block", reason: "A permanent reader entitlement issued during a catalog repack. Block recovery to prevent orphaning access." },
+  { table: "packageRepackRecords", column: "executedByAdminId", category: "deliberately_ignored", reason: "Retain the admin who executed the repack independently of buyer account recovery." },
+  { table: "packageRepackAuditLogs", column: "actorAdminId", category: "deliberately_ignored", reason: "Retain the original administrator identity on each immutable catalog audit event." },
   {
     table: "packageMergeTransferGrants",
     column: "userId",

@@ -106,6 +106,9 @@ import {
   packageUpgrades,
   packageUpgradeCreditItems,
   // IPE-PACK-MERGE-03: a buyer's durable right to read the target of a merge.
+  packageRepackTransferGrants,
+  packageRepackRecords,
+  packageRepackAuditLogs,
   packageMergeTransferGrants,
   adminGiftWalletAdjustments,
   adminUserAuditLogs,
@@ -8965,6 +8968,7 @@ const ACCOUNT_RECOVERY_ECONOMIC_DATA_CHECKS: Array<{
   { table: "dailyCheckinRewardGrants", check: async (userId, db) => (await db.select({ id: dailyCheckinRewardGrants.id }).from(dailyCheckinRewardGrants).where(eq(dailyCheckinRewardGrants.userId, userId)).limit(1)).length },
   { table: "adminGiftEntitlements", check: async (userId, db) => (await db.select({ id: adminGiftEntitlements.id }).from(adminGiftEntitlements).where(eq(adminGiftEntitlements.userId, userId)).limit(1)).length },
   // IPE-PACK-MERGE-03: a buyer's durable right to read the target of a merge.
+  { table: "packageRepackTransferGrants", check: async (userId, db) => (await db.select({ id: packageRepackTransferGrants.id }).from(packageRepackTransferGrants).where(eq(packageRepackTransferGrants.userId, userId)).limit(1)).length },
   { table: "packageMergeTransferGrants", check: async (userId, db) => (await db.select({ id: packageMergeTransferGrants.id }).from(packageMergeTransferGrants).where(eq(packageMergeTransferGrants.userId, userId)).limit(1)).length },
   { table: "adminGiftWalletAdjustments", check: async (userId, db) => (await db.select({ id: adminGiftWalletAdjustments.id }).from(adminGiftWalletAdjustments).where(eq(adminGiftWalletAdjustments.targetUserId, userId)).limit(1)).length },
   { table: "topupLogs", check: async (userId, db) => (await db.select({ id: topupLogs.id }).from(topupLogs).where(eq(topupLogs.userId, userId)).limit(1)).length },
@@ -9372,6 +9376,14 @@ const ACCOUNT_MERGE_TABLE_CHECKS: AccountMergeTableCheck[] = [
     userIdColumnName: "userId",
     countFor: plainUserIdCount(packageMergeTransferGrants, packageMergeTransferGrants.userId),
     conflictKeyColumns: ["mergeRecordId"],
+  },
+
+  {
+    table: "packageRepackTransferGrants",
+    category: "economic",
+    userIdColumnName: "userId",
+    countFor: plainUserIdCount(packageRepackTransferGrants, packageRepackTransferGrants.userId),
+    conflictKeyColumns: ["targetEpisodeId"],
   },
 
   // ---- user_owned (direct) ----
@@ -9961,6 +9973,7 @@ export const ADMIN_USER_DELETE_CHECKS: Array<{
   { table: "adminGiftEntitlements", reference: "Admin Gift Entitlements", category: "economic", from: adminGiftEntitlements, condition: (id) => eq(adminGiftEntitlements.userId, id) },
   { table: "adminGiftWalletAdjustments", reference: "Admin Gift Wallet Adjustments", category: "economic", from: adminGiftWalletAdjustments, condition: (id) => eq(adminGiftWalletAdjustments.targetUserId, id) },
   // IPE-PACK-MERGE-03: a buyer's durable right to read the target of a merge.
+  { table: "packageRepackTransferGrants", reference: "Repack Transfer Rights", category: "economic", from: packageRepackTransferGrants, condition: (id) => eq(packageRepackTransferGrants.userId, id) },
   { table: "packageMergeTransferGrants", reference: "Package Merge Transfer Rights", category: "economic", from: packageMergeTransferGrants, condition: (id) => eq(packageMergeTransferGrants.userId, id) },
 
   { table:"authorAdjustmentEvents", reference:"Author Adjustment Administrator", category:"audit_or_actor", from:authorAdjustmentEvents, condition:id=>eq(authorAdjustmentEvents.actorAdminId,id), coversColumns:["actorAdminId"] },
@@ -10241,6 +10254,8 @@ export const ADMIN_USER_DELETE_CHECKS: Array<{
   // IPE-PACK-MERGE-01: who merged or undid a duplicate-package merge must stay
   // attributable - an administrator's identity is protected from hard delete.
   { table: "packageMergeSourceSnapshots", reference: "Package Archive Audit References", category: "audit_or_actor", coversColumns: ["archivedByAdminId"], from: packageMergeSourceSnapshots, condition: (id) => eq(packageMergeSourceSnapshots.archivedByAdminId, id) },
+  { table: "packageRepackRecords", reference: "Repack Execution References", category: "audit_or_actor", coversColumns: ["executedByAdminId"], from: packageRepackRecords, condition: (id) => eq(packageRepackRecords.executedByAdminId, id) },
+  { table: "packageRepackAuditLogs", reference: "Repack Audit References", category: "audit_or_actor", coversColumns: ["actorAdminId"], from: packageRepackAuditLogs, condition: (id) => eq(packageRepackAuditLogs.actorAdminId, id) },
   { table: "packageMergeAuditLogs", reference: "Package Merge Audit References", category: "audit_or_actor", coversColumns: ["actorAdminId"], from: packageMergeAuditLogs, condition: (id) => eq(packageMergeAuditLogs.actorAdminId, id) },
 ];
 

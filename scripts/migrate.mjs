@@ -153,6 +153,16 @@ export const REQUIRED_TABLES = [
   // restored, and a buyer's right to the target would be lost.
   "packageMergeSourceSnapshots",
   "packageMergeTransferGrants",
+  // IPE-REPACK-01 (migration 0088): the record of a realigned novel, the
+  // chapters of every package it touched, the transfer rights of its buyers
+  // and its audit trail. A package a realignment took off sale is refused to
+  // new buyers and a buyer's right to a new package is resolved through these
+  // tables on every read and every checkout - a skipped or half-applied
+  // migration must fail the deploy here, not inside the reader.
+  "packageRepackRecords",
+  "packageRepackPacks",
+  "packageRepackTransferGrants",
+  "packageRepackAuditLogs",
   // `workspacePublishItems` has existed since migration 0043 - listed here,
   // like `coupons` above, only so the REQUIRED_INDEXES loop's presence check
   // below has an entry for it and actually runs the wpi_episode_fk check
@@ -203,6 +213,13 @@ export const REQUIRED_COLUMNS = [
   // read and every checkout.
   ...["mergeRecordId", "sourceEpisodeId", "novelId", "metadataJson", "metadataSha256", "contentSha256", "dependentsJson", "dependentsSha256", "restoreIsPublished"].map(column => ({ table: "packageMergeSourceSnapshots", column })),
   ...["id", "mergeRecordId", "userId", "novelId", "sourceEpisodeId", "targetEpisodeId"].map(column => ({ table: "packageMergeTransferGrants", column })),
+  // IPE-REPACK-01: a pack's role and real chapter bounds decide whether it may
+  // be bought, written or read through a transfer right; a retired pack keeps
+  // the price it had in originalPrice.
+  ...["id", "repackRecordId", "novelId", "episodeId", "role", "episodeNumber", "firstChapter", "lastChapter", "isFree", "originalPrice", "contentSha256"].map(column => ({ table: "packageRepackPacks", column })),
+  ...["id", "repackRecordId", "userId", "novelId", "targetEpisodeId"].map(column => ({ table: "packageRepackTransferGrants", column })),
+  ...["id", "novelId", "reviewVersion", "executedSummary", "executedByAdminId", "executedAt"].map(column => ({ table: "packageRepackRecords", column })),
+  ...["id", "repackRecordId", "actorAdminId", "reason", "safeMetadata", "createdAt"].map(column => ({ table: "packageRepackAuditLogs", column })),
   // 'converted' is written when an administrator turns a soft merge into a
   // physical archive; the ENUM must already carry the value.
   { table: "packageMergeAuditLogs", column: "action" },
@@ -287,6 +304,17 @@ export const REQUIRED_INDEXES = [
   // this reader open the target".
   { table: "packageMergeTransferGrants", index: "packageMergeTransferGrants_user_target_idx" },
   { table: "packageMergeSourceSnapshots", index: "PRIMARY" },
+  // IPE-REPACK-01: a package is taken off sale by at most one realignment, and
+  // a new package is transferred to one reader at most once. Without these a
+  // replayed commit could retire a package twice or grant the same right twice.
+  { table: "packageRepackPacks", index: "packageRepackPacks_one_retirement_unique" },
+  { table: "packageRepackPacks", index: "packageRepackPacks_pack_unique" },
+  { table: "packageRepackTransferGrants", index: "packageRepackTransferGrants_one_per_reader_target_unique" },
+  // The per-episode and per-novel lookups every episode write, checkout and
+  // novel listing makes to answer "is this pack off sale / a transferred one".
+  { table: "packageRepackPacks", index: "packageRepackPacks_episodeId_idx" },
+  { table: "packageRepackPacks", index: "packageRepackPacks_novelId_idx" },
+  { table: "packageRepackTransferGrants", index: "packageRepackTransferGrants_user_target_idx" },
   // The existing Writer Studio foreign key supplies this index on episodeId.
   { table: "workspacePublishItems", index: "wpi_episode_fk" },
 ];

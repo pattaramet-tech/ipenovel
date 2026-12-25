@@ -48,6 +48,7 @@ export const MULTI_ROW_READS = new Map([
 
 export const RAW_CONTENT_FILES = new Map([
   ["server/services/packageChapterSplit.service.ts", "content of exactly the chapter ids being compared"],
+  ["server/services/packageRepackService.ts", "One pack by novel and episode ID per query, limit(1), for headings and digest"],
   ["server/services/packageMergeService.ts", "IPE-PACK-MERGE-01 - content of exactly the two packages being compared (one, on undo), locked: real headings and sha256 decide equivalence"],
   ["server/workspace/editorialHistoricalPackRepair.service.ts", "content of exactly the chapters being repaired, locked"],
 ]);

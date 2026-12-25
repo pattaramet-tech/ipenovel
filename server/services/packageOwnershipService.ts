@@ -11,6 +11,7 @@ import {
 } from "../../drizzle/schema";
 import { normalizeEpisodeRange, resolveSaleMode } from "./readerService";
 import { derivedOwnedEpisodeIds } from "./packageMergeAccess";
+import { repackOwnedEpisodeIds } from "./packageRepackAccess";
 
 /**
  * Package-ownership coverage for single chapters.
@@ -134,6 +135,18 @@ async function entitledEpisodeIds(
   // entitlement row, so two of them queue instead of interleaving.
   for (const targetId of Array.from(
     await derivedOwnedEpisodeIds(userId, candidateIds, { tx: handle, lock: options.lock, includeLiveOrders: options.includeLiveOrders })
+  )) {
+    owned.add(targetId);
+  }
+
+  // IPE-REPACK-01: a new package of a realigned novel that the chapters the
+  // reader holds entirely cover counts exactly the same way - a chapter split
+  // out of it is neither charged nor read twice for such a reader. Asked
+  // after the merge's reads: the registration follows the merge record in the
+  // catalog's order, the order the realignment's commit takes too, so the two
+  // queue on the first row they share.
+  for (const targetId of Array.from(
+    await repackOwnedEpisodeIds(userId, candidateIds, { tx: handle, lock: options.lock, includeLiveOrders: options.includeLiveOrders })
   )) {
     owned.add(targetId);
   }

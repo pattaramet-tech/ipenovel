@@ -230,6 +230,16 @@ describe("IPE-EXPORT-02 novel detail sale tabs", () => {
     expect(buttonNamed("อัปเกรดจากบทที่ซื้อแล้ว")).toHaveLength(1);
   });
 
+  it("lets an owner open a retired pack without offering it for purchase", async () => {
+    state.episodesPayload = [{...PACKAGE_A, retiredFromSale: true, isPurchased: true, hasPurchased: true,
+      hasContent: true, price: "9999.00"}, FREE_CHAPTER];
+    renderPage();
+    expect(await screen.findByText("แพ็กเดิมของคุณ")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "อ่านแพ็กนี้" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "เพิ่มลงตะกร้า" })).toBeNull();
+    expect(state.cartAddCalls).toEqual([]);
+  });
+
   it("cart state survives switching tabs", async () => {
     state.episodesPayload = [PACKAGE_A, ...MIXED_NOVEL.slice(1)];
     renderPage();

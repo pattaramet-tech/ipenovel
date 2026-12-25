@@ -45,12 +45,14 @@ import {
   getPaidEpisodeIds,
 } from "./services/packageOwnershipService";
 import {
-  getDerivedOwnedEpisodeIdsForNovel,
   listActiveMergeParticipation,
   PackageMergeProtectionError,
   archivedSourceRowsFor,
   withDerivedAccessBatch,
 } from "./services/packageMergeAccess";
+// IPE-REPACK-01: a realigned novel's new packages may be held through a transfer right;
+// the packages it took off sale are shown to their buyers only.
+import { getTransferredOwnedEpisodeIdsForNovel, isRepackRetired, retiredPacksOfNovel } from "./services/packageRepackAccess";
 import {
   executePackageMerge,
   listPackageMergeHistory,
@@ -60,6 +62,7 @@ import {
   undoPackageMerge,
 } from "./services/packageMergeService";
 import { PackageMergeError } from "./services/packageMerge.domain";
+import { REPACK_MAX_NOVELS, RepackError } from "./services/packageRepack.domain";
 
 /**
  * IPE-PACK-MERGE-01/02/03: the merge service's own error codes as tRPC errors. The
@@ -79,7 +82,9 @@ function mapPackageMergeError(error: unknown): TRPCError {
     // IPE-PACK-MERGE-03: the source cannot be removed while Writer Studio names it,
     // a soft merge whose source changed underneath it is not convertible, and a
     // source whose times cannot be stored whole is never removed.
-    code === "SOURCE_IN_EDITORIAL_FLOW" || code === "SOURCE_CHANGED_SINCE_MERGE" || code === "SOURCE_SNAPSHOT_UNAVAILABLE"
+    code === "SOURCE_IN_EDITORIAL_FLOW" || code === "SOURCE_CHANGED_SINCE_MERGE" || code === "SOURCE_SNAPSHOT_UNAVAILABLE" ||
+    // IPE-REPACK-01: a merge never layers on top of a realignment that is still in effect.
+    code === "SOURCE_IN_REPACK" || code === "TARGET_IN_REPACK"
   ) {
     return new TRPCError({ code: "CONFLICT", message: code });
   }
@@ -372,6 +377,11 @@ function mapCatalogMutation(error: unknown): never {
   // this application's own and tells the administrator what to do instead.
   if (error instanceof PackageMergeProtectionError) {
     throw new TRPCError({ code: "CONFLICT", message: error.message });
+  }
+  // IPE-REPACK-01: the realignment's own refusals - a non-administrator, a
+  // malformed opt-in, a mode it cannot run in. The Thai message says what to do.
+  if (error instanceof RepackError) {
+    throw new TRPCError({ code: error.code === "NOT_ADMIN" ? "FORBIDDEN" : "BAD_REQUEST", message: error.message });
   }
   const statusCode = (error as { statusCode?: number } | null)?.statusCode;
   if (statusCode === 403) {
@@ -1017,12 +1027,23 @@ export const appRouter = router({
       let derivedOwnedEpisodeIds = new Set<number>();
       if (userId) {
         try {
-          derivedOwnedEpisodeIds = await getDerivedOwnedEpisodeIdsForNovel(userId, input.novelId);
+          // IPE-REPACK-01: merged targets and realigned new packages alike.
+          derivedOwnedEpisodeIds = await getTransferredOwnedEpisodeIdsForNovel(userId, input.novelId);
         } catch (error) {
           // Optional storefront personalization: fail closed (no derived
           // right) for this response, never hide the published TOC.
           console.error("[novels.episodes] Merge-derived access enrichment failed", { novelId: input.novelId });
         }
+      }
+
+      // IPE-REPACK-01: the packages a realignment of this novel took off sale.
+      // They are their buyers' - shown to them and to an administrator, never
+      // offered to anyone else (the checkout refuses them regardless).
+      let retiredPacks = new Set<number>();
+      try {
+        retiredPacks = await retiredPacksOfNovel(input.novelId);
+      } catch (error) {
+        console.error("[novels.episodes] Repack retirement lookup failed", { novelId: input.novelId });
       }
 
       // Enrich episodes with purchase status. IMPORTANT: isPurchased/hasPurchased
@@ -1102,11 +1123,13 @@ export const appRouter = router({
             progressPercent: progress?.progressPercent ?? null,
             currentChapterNumber: progress?.currentChapterNumber ?? null,
             currentChapterTitle: progress?.currentChapterTitle ?? null,
+            // IPE-REPACK-01: kept for previous buyers only.
+            retiredFromSale: retiredPacks.has(ep.id),
           };
         })
       ));
 
-      return enriched;
+      return enriched.filter((row) => !retiredPacks.has(row.id) || isAdmin || row.isPurchased);
     }),
   }),
 
@@ -1170,6 +1193,15 @@ export const appRouter = router({
         const hasPurchased = await readerService.hasPurchasedEpisode(ctx.user.id, input.episodeId);
         if (hasPurchased) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "This episode has already been purchased" });
+        }
+        // IPE-REPACK-01: a package a realignment took off sale is kept for its
+        // buyers only. Asked after the purchase lookup, so a buyer is told they
+        // already own it; everyone else is refused here instead of at checkout.
+        if (await isRepackRetired(input.episodeId)) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "แพ็กนี้ปิดจำหน่ายแล้วจากการจัดช่วงบทใหม่ - เปิดอ่านได้เฉพาะผู้ซื้อเดิม กรุณาเลือกแพ็กใหม่แทน",
+          });
         }
         await assertNoOwnedPackageCoverage(ctx.user.id, [input.episodeId]);
 
@@ -1596,7 +1628,7 @@ export const appRouter = router({
             const link = links.get(item.episodeId);
             return {
               ...item,
-              readEpisodeId: link?.role === "source" ? link.otherEpisodeId : item.episodeId,
+              readEpisodeId: link?.role === "source" && link.origin !== "repack" ? link.otherEpisodeId : item.episodeId,
               episode: item.episode ? readerService.toCommerceEpisodeMetadata(item.episode) : null,
               purchase,
             };
@@ -1695,7 +1727,7 @@ export const appRouter = router({
       const mergeParticipation = await listActiveMergeParticipation(purchasedEpisodeIds, undefined, { lock: false });
       const directEpisodeIds = new Set(purchasedEpisodeIds);
       const mergedTargetIds = Array.from(
-        new Set(Array.from(mergeParticipation.values()).filter((p) => p.role === "source").map((p) => p.otherEpisodeId))
+        new Set(Array.from(mergeParticipation.values()).filter((p) => p.role === "source" && p.origin !== "repack").map((p) => p.otherEpisodeId))
       );
       const mergedTargets = new Map(
         (mergedTargetIds.length > 0 ? await db.getEpisodesByIdsLite(mergedTargetIds) : []).map((e: any) => [e.id, e])
@@ -1715,7 +1747,7 @@ export const appRouter = router({
       for (const purchase of purchases) {
         const novel = novelById.get(purchase.novelId);
         const participation = mergeParticipation.get(purchase.episodeId);
-        const mergedTarget = participation?.role === "source" ? mergedTargets.get(participation.otherEpisodeId) : undefined;
+        const mergedTarget = participation?.role === "source" && participation.origin !== "repack" ? mergedTargets.get(participation.otherEpisodeId) : undefined;
         // Prefer the actual target receipt if the reader owns both packages.
         if (mergedTarget && directEpisodeIds.has(mergedTarget.id)) continue;
         const episode = mergedTarget
@@ -3192,6 +3224,10 @@ export const appRouter = router({
       // PACKAGE ZIP IMPORT" section) instead of one novelId supplied for the
       // whole ZIP. importPackageZip/parsePackageZip/importPackageRows above
       // are untouched - this is a fully separate code path.
+      // IPE-REPACK-01: alongside the ordinary import, an administrator may
+      // opt novels in to a realignment of their packages
+      // (packReview.repackNovelIds). The ordinary flow is unchanged: without
+      // the opt-in nothing below evaluates, writes or returns anything new.
       importMultiNovelPackageZip: authorCatalogProcedure
         .input(
           z.object({
@@ -3205,6 +3241,9 @@ export const appRouter = router({
                 title: z.string().trim().min(1).max(500).optional(),
               })).optional(),
               versions: z.record(z.string(), z.string().length(64)).optional(),
+              // The novels to realign: positive integers, bounded. Duplicates
+              // and anything else the service refuses (normalizeRepackNovelIds).
+              repackNovelIds: z.array(z.number().int().positive()).max(REPACK_MAX_NOVELS).optional(),
             }).optional(),
             // Manual novel-match override for not_found/ambiguous title
             // groups in the preview UI, keyed by the exact raw title text
@@ -3213,6 +3252,12 @@ export const appRouter = router({
           })
         )
         .mutation(async ({ input, ctx }) => {
+          // IPE-REPACK-01: a realignment is administrator-only. The session's
+          // role is checked here; the service checks the database's, again
+          // under lock before anything is written.
+          if (input.packReview?.repackNovelIds?.length && ctx.user.role !== "admin") {
+            throw new TRPCError({ code: "FORBIDDEN", message: "Repack ทำได้เฉพาะผู้ดูแลระบบ" });
+          }
           const ownerUserId = catalogOwnerId(ctx.user);
           const base64Data = input.zipBase64.includes(",") ? input.zipBase64.split(",")[1] : input.zipBase64;
           const zipBuffer = Buffer.from(base64Data, "base64");
@@ -3232,7 +3277,8 @@ export const appRouter = router({
                 input.mode,
                 input.novelIdOverrideMap,
                 ownerUserId,
-                input.packReview
+                input.packReview,
+                ctx.user.id
               );
             } catch (error) {
               mapCatalogMutation(error);
@@ -3256,6 +3302,8 @@ export const appRouter = router({
               rows: preview.rows,
               packages: preview.packages,
               versions: preview.versions,
+              // IPE-REPACK-01: keyed by opted-in novel id; absent for an ordinary preview.
+              repacks: preview.repacks,
               imported: false,
             };
           }
@@ -3268,7 +3316,9 @@ export const appRouter = router({
               input.novelIdOverrideMap,
               ownerUserId,
               ctx.user.id,
-              input.packReview
+              input.packReview,
+              // IPE-REPACK-01: a realignment needs every row of the ZIP valid.
+              { parseErrorCount: parsed.errors.length }
             );
           } catch (error) {
             mapCatalogMutation(error);
@@ -5107,7 +5157,7 @@ export const appRouter = router({
         const receiptFor = new Map<number, number>();
         for (const id of receiptIds) {
           const link = links.get(id);
-          const readableId = link?.role === "source" ? link.otherEpisodeId : id;
+          const readableId = link?.role === "source" && link.origin !== "repack" ? link.otherEpisodeId : id;
           if (id === readableId || !receiptFor.has(readableId)) receiptFor.set(readableId, id);
         }
         const episodeIds = Array.from(receiptFor.keys());
