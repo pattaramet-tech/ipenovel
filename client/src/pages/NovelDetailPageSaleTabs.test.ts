@@ -364,4 +364,33 @@ describe("IPE-EXPORT-02 novel detail sale tabs", () => {
       stat("status.paidEpisodes"),
     ]).toEqual(["3", "1", "2"]);
   });
+
+  it("counts the same 11 active and 4 owned retired packs it renders, including after search", () => {
+    const active = Array.from({ length: 11 }, (_, i) => state.pkg(100 + i, `${i * 50 + 1}-${i * 50 + 50}`));
+    const retired = active.map((pack, i) => ({
+      ...pack, id: 200 + i, title: `Old ${i}`, retiredFromSale: true,
+      isPurchased: i < 2, hasPurchased: i >= 2 && i < 4,
+      canRead: true, adminCanPreview: true, isFree: i === 4,
+    }));
+    state.episodesPayload = [...active, ...retired, FREE_CHAPTER];
+    renderPage();
+    expect(tabNames()).toEqual(["แพ็ก (15)", "รายบท (1)"]);
+    expect(rowTitles()).toHaveLength(15);
+    expect(screen.getAllByText("แพ็กเดิมของคุณ")).toHaveLength(4);
+    const search = screen.getByPlaceholderText("novel.searchPlaceholder");
+    fireEvent.change(search, { target: { value: "Old" } });
+    expect(tabNames()).toEqual(["แพ็ก (4)", "รายบท (1)"]);
+    expect(rowTitles()).toHaveLength(4);
+    fireEvent.change(search, { target: { value: "Old 5" } });
+    expect(tabNames()).toEqual(["แพ็ก (0)", "รายบท (1)"]);
+    expect(screen.getByText("ไม่มีตอนที่ตรงกับการค้นหา")).toBeTruthy();
+  });
+
+  it("falls back to chapters when the only package was retired and is not owned", () => {
+    state.episodesPayload = [{ ...PACKAGE_A, retiredFromSale: true, canRead: true }, FREE_CHAPTER];
+    renderPage();
+    expect(tabNames()).toEqual(["รายบท (1)"]);
+    expect(rowTitles()).toEqual(["#1 บทที่ 1"]);
+  });
+
 });
