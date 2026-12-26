@@ -6,7 +6,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { trpc } from "@/lib/trpc";
 import { Link, useSearchParams } from "wouter";
 import { Search, Loader2 } from "lucide-react";
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef, useLayoutEffect } from "react";
 import { toast } from "sonner";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { useLanguage } from "@/contexts/LanguageContext";
@@ -115,8 +115,12 @@ export default function NovelsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchTerm, composing]);
 
+  // Only the pagination buttons request a reset. Leave history and filter changes alone.
+  const scrollToTopPageRef = useRef<number | null>(null);
+
   const goToPage = useCallback(
     (page: number) => {
+      scrollToTopPageRef.current = page;
       setSearchParams((prev) => {
         const next = new URLSearchParams(prev);
         if (page <= 1) {
@@ -126,10 +130,17 @@ export default function NovelsPage() {
         }
         return next;
       });
-      window.scrollTo({ top: 0, behavior: "smooth" });
     },
     [setSearchParams]
   );
+
+  // Scroll once before paint, even on a cache hit. Data arrival must not
+  // pull the reader back up if they have already started scrolling.
+  useLayoutEffect(() => {
+    const target = scrollToTopPageRef.current;
+    scrollToTopPageRef.current = null;
+    if (target === currentPage) window.scrollTo({ top: 0, behavior: "instant" });
+  }, [currentPage]);
 
   // Memoize query input to prevent unnecessary refetches
   const queryInput = useMemo(
