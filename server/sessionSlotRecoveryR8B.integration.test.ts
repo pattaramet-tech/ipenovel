@@ -388,4 +388,66 @@ describe("R8B-4C session slot recovery", () => {
     expect(await activeCount()).toBe(2);
     expect((await slotsRow())!.activeCount).toBe(2);
   });
+
+  it("restores a promoted admin on the next verified request, respects logout and re-applies the quota on demotion", async () => {
+    const { a, b, c } = await activeActivePending();
+    await db.update(users).set({ role: "admin" }).where(eq(users.id, userU));
+    const restored = await authByCookie(b.token);
+    expect(restored.user.role).toBe("admin");
+    expect(restored.sessionRow?.status).toBe("active");
+    expect(restored.sessionRow?.expiresAt.getTime()).toBe(restored.sessionExpiresAt?.getTime());
+    const d = await mintV2("D");
+    const e = await mintV2("E");
+    for (const { token } of [a, b, c, d, e]) {
+      expect((await authByCookie(token)).sessionRow?.status).toBe("active");
+    }
+    expect(await activeCount()).toBe(5);
+    expect(await registry.revokeByToken(d.token)).toBe("revoked");
+    await expect(authByCookie(d.token)).rejects.toThrow();
+    await db.update(users).set({ role: "author" }).where(eq(users.id, userU));
+    expect((await authByCookie(a.token)).user.role).toBe("author");
+    expect(await activeCount()).toBe(2);
+    expect((await mintV2("F")).row.status).toBe("pending_choice");
+  });
+
+  it("admin promotion cannot recover an expired pending cookie", async () => {
+    const { b } = await activeActivePending();
+    await db.update(authSessions).set({ expiresAt: new Date(Date.now() - DAY_MS) }).where(eq(authSessions.id, b.row.id));
+    await db.update(users).set({ role: "admin" }).where(eq(users.id, userU));
+    await expect(authByCookie(b.token)).rejects.toThrow();
+    expect((await freshRow(b.row.id)).status).toBe("superseded");
+    expect(await activeCount()).toBe(2);
+  });
+
+
+  it("a stale chooser cannot evict a live profile after a different slot has already freed", async () => {
+    const { a, b, c } = await activeActivePending();
+    await registry.revokeByToken(c.token);
+    await registry.resolveThirdLogin({
+      callerSessionId: b.row.id,
+      displaceSessionId: a.row.id,
+      activateExpiresAt: new Date(Date.now() + SESSION_30D_MS),
+    });
+    expect((await freshRow(a.row.id)).status).toBe("active");
+    expect((await authByCookie(b.token)).sessionRow?.status).toBe("active");
+    expect(await activeCount()).toBe(2);
+  });
+
+  it("an expired target cannot be replaced by evicting another active session", async () => {
+    const { a, b, c } = await activeActivePending();
+    await db.update(authSessions).set({ expiresAt: new Date(Date.now() - DAY_MS) }).where(eq(authSessions.id, a.row.id));
+    const d = await mintV2("D");
+    const listed = await registry.listUserSessions(userU, b.row.id);
+    expect(listed.map(s => s.id)).not.toContain(a.row.id);
+    const outcome = await registry.resolveThirdLogin({
+      callerSessionId: b.row.id,
+      displaceSessionId: a.row.id,
+      activateExpiresAt: new Date(Date.now() + SESSION_30D_MS),
+    });
+    expect(outcome.ok).toBe(false);
+    expect((await freshRow(b.row.id)).status).toBe("pending_choice");
+    expect((await freshRow(c.row.id)).status).toBe("active");
+    expect((await freshRow(d.row.id)).status).toBe("active");
+  });
+
 });

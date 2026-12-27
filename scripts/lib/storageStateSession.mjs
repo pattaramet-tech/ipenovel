@@ -25,10 +25,55 @@ import path from "node:path";
 /** Must equal COOKIE_NAME in shared/const.ts (pinned by a unit test). */
 export const SESSION_COOKIE_NAME = "app_session_id";
 
+const TRPC_PREFIX = "/api/trpc/";
+
 /** tRPC single query: answers {"result":{"data":{"json":<user|null>}}}. */
-export const AUTH_ME_PATH = "/api/trpc/auth.me";
+export const AUTH_ME_PATH = `${TRPC_PREFIX}auth.me`;
+
+/**
+ * tRPC single query: answers
+ * {"result":{"data":{"json":{"readerSessionControls":bool,"sessions":[row,...]}}}},
+ * each row { id, status, loginAt, lastSeenAt, clientLabel, createdVia, current }
+ * (server/services/sessionRegistry.ts listUserSessions). Exactly one row has
+ * current: true - the registry row that backs the caller's own cookie. The
+ * server leaves expired rows out; this checker never reads an expiry here.
+ */
+export const SESSIONS_LIST_PATH = `${TRPC_PREFIX}auth.sessions.list`;
+
+/** Milliseconds every verification request gets before it is aborted. */
+const REQUEST_TIMEOUT_MS = 15_000;
+
+/** Registry row statuses: only "active" holds a reader slot. */
+const SESSION_ROW_ACTIVE = "active";
+const SESSION_ROW_PENDING = "pending_choice";
+const SESSION_ROW_UNSLOTTED = "unslotted_legacy";
+
+const HTTP_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 const REPO_SLUG_PATTERN = /^[\w.-]+\/[\w.-]+$/;
+
+/**
+ * A verification request's own fixed reason - the only text a verdict ever
+ * quotes (see reasonOf). `malformed` marks an answer that is not the
+ * expected body at all; anything else is a failed request.
+ */
+class VerificationError extends Error {
+  constructor(message, { malformed = false } = {}) {
+    super(message);
+    this.malformed = malformed;
+  }
+}
+
+/**
+ * What a verdict may say about a failed request: this module's own fixed
+ * reason, or a fixed phrase. Never fetch's own text - it can carry request
+ * details - and never anything read from a response.
+ */
+function reasonOf(error) {
+  if (error instanceof VerificationError) return error.message;
+  if (error?.name === "AbortError") return "the request timed out";
+  return "the request failed";
+}
 
 export const STAGING_HOST = "production-staging.ipenovel.com";
 export const STAGING_ENVIRONMENT = "production-staging";
@@ -75,11 +120,11 @@ export function requiredRolesLabel(kind) {
  */
 export function parseSessionUser(body) {
   if (body && typeof body === "object" && "error" in body) {
-    throw new Error("auth.me answered with a tRPC error.");
+    throw new VerificationError("auth.me answered with a tRPC error.");
   }
   const data = body?.result?.data;
   if (!data || typeof data !== "object" || !("json" in data)) {
-    throw new Error("auth.me answered with an unexpected body.");
+    throw new VerificationError("auth.me answered with an unexpected body.");
   }
   const user = data.json;
   if (user === null || user === undefined) return null;
@@ -89,9 +134,46 @@ export function parseSessionUser(body) {
     typeof user.role !== "string" ||
     user.role === ""
   ) {
-    throw new Error("auth.me answered with an unexpected user shape.");
+    throw new VerificationError("auth.me answered with an unexpected user shape.");
   }
   return { id: user.id, role: user.role };
+}
+
+/**
+ * Reads the `auth.sessions.list` envelope into `{ id, status }` of the one
+ * row that backs the caller's own cookie (`current: true`), or `null` when no
+ * row does. Throws when the answer is not a sessions.list body, when more
+ * than one row claims to be current, or when the current row carries a
+ * status this checker cannot name - a status it cannot name, it cannot clear.
+ */
+function parseCurrentSessionRow(body) {
+  const malformed = message =>
+    new VerificationError(`auth.sessions.list ${message}`, { malformed: true });
+  if (body && typeof body === "object" && "error" in body) {
+    throw new VerificationError("auth.sessions.list answered with a tRPC error.");
+  }
+  const payload = body?.result?.data?.json;
+  if (!payload || typeof payload !== "object" || !Array.isArray(payload.sessions)) {
+    throw malformed("answered with an unexpected body.");
+  }
+  if (
+    payload.sessions.some(
+      row => !row || typeof row !== "object" || typeof row.current !== "boolean"
+    )
+  ) {
+    throw malformed("answered with an unexpected session row.");
+  }
+  const current = payload.sessions.filter(row => row.current);
+  if (current.length > 1) throw malformed("answered with more than one current session.");
+  if (current.length === 0) return null;
+  const [row] = current;
+  if (!Number.isInteger(row.id) || row.id <= 0) {
+    throw malformed("answered with an unexpected session row.");
+  }
+  if (![SESSION_ROW_ACTIVE, SESSION_ROW_PENDING, SESSION_ROW_UNSLOTTED].includes(row.status)) {
+    throw malformed("answered with an unknown session status.");
+  }
+  return { id: row.id, status: row.status };
 }
 
 function cookieExpiresAtMs(cookie) {
@@ -185,29 +267,65 @@ function minutes(ms) {
   return Math.max(0, Math.round(ms / 60_000));
 }
 
-/** Calls auth.me with the state's cookies. Returns `{ id, role }` or `null` (anonymous). */
-export async function fetchSessionUser(url, cookieHeader, fetchImpl = globalThis.fetch) {
+/**
+ * GETs one tRPC query with the state's cookies. Every verification request
+ * goes through here, so they all share the cookie header, the timeout and
+ * the redirect policy: a redirect is never followed - the cookie must not
+ * travel to another URL. Resolves with the parsed body. A redirect, a
+ * non-200 answer or a body that is not JSON throws a VerificationError with
+ * a fixed reason; fetch's own failures (timeout, connection reset) propagate
+ * as thrown, and reasonOf is what may be said about them.
+ */
+async function fetchTrpcQuery(pathname, url, cookieHeader, fetchImpl) {
+  const procedure = pathname.slice(TRPC_PREFIX.length);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetchImpl(new URL(AUTH_ME_PATH, url), {
+    const response = await fetchImpl(new URL(pathname, url), {
       signal: controller.signal,
+      redirect: "manual",
       headers: { cookie: cookieHeader, "cache-control": "no-cache" },
     });
-    if (response.status !== 200) {
-      throw new Error(`auth.me answered HTTP ${response.status}.`);
+    if (
+      response.type === "opaqueredirect" ||
+      response.redirected === true ||
+      HTTP_REDIRECT_STATUSES.has(response.status)
+    ) {
+      throw new VerificationError(`${procedure} answered with a redirect.`);
     }
-    return parseSessionUser(await response.json());
+    if (response.status !== 200) {
+      throw new VerificationError(`${procedure} answered HTTP ${response.status}.`);
+    }
+    let body;
+    try {
+      body = await response.json();
+    } catch {
+      throw new VerificationError(`${procedure} did not answer JSON.`, { malformed: true });
+    }
+    return body;
   } finally {
     clearTimeout(timer);
   }
 }
 
+/** Calls auth.me with the state's cookies. Returns `{ id, role }` or `null` (anonymous). */
+export async function fetchSessionUser(url, cookieHeader, fetchImpl = globalThis.fetch) {
+  return parseSessionUser(await fetchTrpcQuery(AUTH_ME_PATH, url, cookieHeader, fetchImpl));
+}
+
 /**
  * Full verdict for one storage state against one target: is the session
- * present, not expired, known to the server, and signed in with a role this
- * kind of state is allowed to carry? Used by the capture script before it
- * writes a state, and by the staging gate before it runs any browser test.
+ * present, not expired, known to the server, signed in with a role this kind
+ * of state is allowed to carry, and holding an ACTIVE reader slot? Used by
+ * the capture script before it writes a state, and by the staging gate
+ * before it runs any browser test.
+ *
+ * The slot check is a second request (auth.sessions.list, same cookies,
+ * same timeout) because auth.me is a publicProcedure: a sign-in that is
+ * pending_choice or unslotted_legacy still looks signed in there, while
+ * every business procedure would answer FORBIDDEN. Only the registry list
+ * says which row backs the cookie, and anything but exactly one current
+ * active row is refused.
  *
  * @returns {Promise<
  *   { ok: true, user: { id: number, role: string }, expiresAtMs: number | null }
@@ -247,14 +365,16 @@ export async function verifyStorageStateSession({
       message: `${label}: the session cookie expires at ${iso(status.expiresAtMs)}, in ${minutes(status.remainingMs)} min - less than the ${minutes(minRemainingMs)} min this run needs.`,
     };
   }
+  // One header for both requests: the list check sees exactly what auth.me saw.
+  const cookieHeader = cookieHeaderFor(storageState, url, now);
   let user;
   try {
-    user = await fetchSessionUser(url, cookieHeaderFor(storageState, url, now), fetchImpl);
+    user = await fetchSessionUser(url, cookieHeader, fetchImpl);
   } catch (error) {
     return {
       ok: false,
       code: "auth_me_unreachable",
-      message: `${label}: could not verify the session against ${url.origin} (${error?.message || String(error)}).`,
+      message: `${label}: could not verify the session against ${url.origin} (${reasonOf(error)}).`,
     };
   }
   if (user === null) {
@@ -269,6 +389,41 @@ export async function verifyStorageStateSession({
       ok: false,
       code: "wrong_role",
       message: `${label}: signed in as '${user.role}', but the ${kind} storage state requires ${requiredRolesLabel(kind)}.`,
+    };
+  }
+  let current;
+  try {
+    current = parseCurrentSessionRow(
+      await fetchTrpcQuery(SESSIONS_LIST_PATH, url, cookieHeader, fetchImpl)
+    );
+  } catch (error) {
+    return {
+      ok: false,
+      code: error instanceof VerificationError && error.malformed
+        ? "sessions_list_malformed"
+        : "sessions_list_unreachable",
+      message: `${label}: could not confirm the session's reader slot against ${url.origin} (${reasonOf(error)}).`,
+    };
+  }
+  if (current === null) {
+    return {
+      ok: false,
+      code: "session_slot_missing",
+      message: `${label}: the server lists no session row for this cookie (auth.sessions.list has no current row), so it cannot hold a reader slot - the sign-in is not registered, or the state belongs to another environment.`,
+    };
+  }
+  if (current.status === SESSION_ROW_PENDING) {
+    return {
+      ok: false,
+      code: "session_slot_pending",
+      message: `${label}: the server holds this sign-in as pending_choice - a later sign-in is waiting for the session chooser - so every business endpoint would answer FORBIDDEN. Resolve the chooser on the account, or capture a new state.`,
+    };
+  }
+  if (current.status === SESSION_ROW_UNSLOTTED) {
+    return {
+      ok: false,
+      code: "session_legacy_unslotted",
+      message: `${label}: the server holds this sign-in as unslotted_legacy - it has no reader slot, so paid reading would be refused. Free a slot on the account, or capture a new state.`,
     };
   }
   return { ok: true, user, expiresAtMs: status.expiresAtMs };

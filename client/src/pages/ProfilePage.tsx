@@ -15,6 +15,7 @@ import {
   Wallet,
   Clock,
   Mail,
+  MonitorSmartphone,
   User,
   Link2,
   CheckCircle2,
@@ -461,6 +462,31 @@ export default function ProfilePage() {
             รายการอยากอ่าน
           </Button>
         </div>
+
+        {/* Device Management (IPE-SESSION-01) - the only profile entry to
+            /profile/sessions: every browser profile signed in to this
+            account, sign-out for any of them, and the third-login chooser. */}
+        <Card className="p-4 mb-8 sm:p-6" data-testid="profile-device-management">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3 min-w-0">
+              <MonitorSmartphone className="w-5 h-5 text-slate-400 mt-0.5 shrink-0" aria-hidden="true" />
+              <div className="min-w-0">
+                <h3 className="text-lg font-bold text-slate-900">อุปกรณ์ที่เข้าใช้งาน</h3>
+                <p className="text-sm text-muted-foreground mt-1">
+                  ดูและออกจากระบบอุปกรณ์ที่เข้าใช้บัญชีนี้ หรือยืนยันการเข้าสู่ระบบบนเครื่องใหม่
+                </p>
+              </div>
+            </div>
+            <Button
+              variant="outline"
+              onClick={() => navigate("/profile/sessions")}
+              className="shrink-0 self-start sm:self-auto"
+              data-testid="profile-device-management-link"
+            >
+              จัดการอุปกรณ์
+            </Button>
+          </div>
+        </Card>
 
         {/* Wishlist Section */}
         <div ref={wishlistSectionRef} className="mb-8" aria-busy={wishlistPresentation.view === "loading"}>

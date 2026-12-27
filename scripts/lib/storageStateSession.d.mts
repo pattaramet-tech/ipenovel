@@ -10,6 +10,7 @@ export type CapturePolicy =
 
 export const SESSION_COOKIE_NAME: string;
 export const AUTH_ME_PATH: string;
+export const SESSIONS_LIST_PATH: string;
 export const STAGING_HOST: string;
 export const STAGING_ENVIRONMENT: string;
 export const PRODUCTION_ENVIRONMENT: string;
