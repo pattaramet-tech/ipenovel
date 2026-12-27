@@ -1,31 +1,38 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { randomUUID } from "node:crypto";
+import { inArray } from "drizzle-orm";
+import { episodes, novels } from "../drizzle/schema";
 import * as db from "./db";
 import { getDb } from "./db";
 
-describe("Browse Catalog - Archived Novel Filtering", () => {
+describe.skipIf(!process.env.DATABASE_URL)("Browse Catalog - Archived Novel Filtering", () => {
+  const tag = `Test Browse ${randomUUID()}`;
   let archivedNovelId: number;
   let publishedNovelId: number;
 
   beforeAll(async () => {
-    // Create test novels
-    archivedNovelId = await db.createNovel({
-      title: "Test Browse Archived Novel",
-      publicationStatus: "archived",
-      storyStatus: "ongoing",
-    });
-
-    publishedNovelId = await db.createNovel({
-      title: "Test Browse Published Novel",
-      publicationStatus: "published",
-      storyStatus: "ongoing",
-    });
+    const create = async (publicationStatus: "archived" | "published") => {
+      const { id } = await db.createNovel({
+        title: `${tag} ${publicationStatus}`,
+        publicationStatus,
+        storyStatus: "ongoing",
+      });
+      return id as number;
+    };
+    archivedNovelId = await create("archived");
+    publishedNovelId = await create("published");
+    // Both qualify as free. Only publication status should exclude the archived novel.
+    for (const novelId of [archivedNovelId, publishedNovelId]) {
+      await db.createEpisode({ novelId, episodeNumber: "1", title: tag, price: "0.00", isFree: true });
+    }
   });
 
   afterAll(async () => {
-    // Clean up test data
     const database = await getDb();
-    if (database) {
-      await database.execute(`DELETE FROM novels WHERE title LIKE 'Test Browse %'`);
+    const ids = [archivedNovelId, publishedNovelId].filter(id => Number.isInteger(id) && id > 0);
+    if (database && ids.length) {
+      await database.delete(episodes).where(inArray(episodes.novelId, ids));
+      await database.delete(novels).where(inArray(novels.id, ids));
     }
   });
 
@@ -58,19 +65,21 @@ describe("Browse Catalog - Archived Novel Filtering", () => {
       const { items: result } = await db.getBrowseCatalog({
         sort: "new",
         filter: "free",
+        search: tag,
         limit: 100,
         offset: 0,
       });
 
       const archivedFound = result.some((novel) => novel.id === archivedNovelId);
       expect(archivedFound).toBe(false);
+      expect(result).toMatchObject([{ id: publishedNovelId, freeEpisodeCount: 1 }]);
     });
 
     it("should filter archived novels even with search", async () => {
       const { items: result } = await db.getBrowseCatalog({
         sort: "new",
         filter: "all",
-        search: "Test Browse",
+        search: tag,
         limit: 100,
         offset: 0,
       });
@@ -86,7 +95,7 @@ describe("Browse Catalog - Archived Novel Filtering", () => {
       const { items: result } = await db.getBrowseCatalog({
         sort: "popular",
         filter: "all",
-        search: "Test Browse",
+        search: tag,
         limit: 100,
         offset: 0,
       });

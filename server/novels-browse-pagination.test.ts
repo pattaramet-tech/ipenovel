@@ -1,12 +1,13 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { episodes, novels } from "../drizzle/schema";
+import { categories, episodes, novelCategories, novels } from "../drizzle/schema";
 import * as db from "./db";
 import { getDb, escapeLikePattern } from "./db";
 import { appRouter } from "./routers";
 import type { TrpcContext } from "./_core/context";
 import { resolveSeoMetadata } from "./services/serverSeoRenderer";
+import { novelSearchInput, searchNovelCatalog } from "./services/novelSearchCatalog";
 
 /**
  * Phase 4 - /novels pagination and payload reduction.
@@ -17,11 +18,17 @@ import { resolveSeoMetadata } from "./services/serverSeoRenderer";
  * query runs), while tests that need real rows are guarded with
  * `if (!db) return` so they no-op cleanly without a live DATABASE_URL but
  * run for real wherever one is configured.
+ *
+ * IPE-NOVELS-02 (free badge): the DB tier also pins `freeEpisodeCount` to a
+ * boolean 0/1 on every catalog path - the /novels card shows the Free badge
+ * whenever that field is > 0.
  */
 
 function publicContext(): TrpcContext {
   return {
     user: null,
+    authSession: null,
+    authSessionExpiresAt: null,
     req: { protocol: "https", headers: {} } as TrpcContext["req"],
     res: {} as TrpcContext["res"],
   };
@@ -148,6 +155,12 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
   let freeNovelId: number;
   const freeNovelCreatedAt = new Date("2024-01-01T10:00:00Z");
   const freeEpisodePublishedAt = new Date("2024-01-02T10:00:00Z");
+  // A shared, unique title token lets one query test both badge values.
+  const BADGE_TAG = `badge${randomUUID().replace(/-/g, "").slice(0, 7)}`;
+  let badgeFreeNovelId: number;
+  let badgePaidNovelId: number;
+  let badgePlainNovelId: number;
+  let badgeCategoryId: number;
 
   beforeAll(async () => {
     const database = await getDb();
@@ -193,6 +206,38 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
       publishedAt: freeEpisodePublishedAt,
       updatedAt: freeEpisodePublishedAt,
     }).where(eq(episodes.novelId, freeNovelId));
+
+    // IPE-NOVELS-02 free-badge fixtures, all under BADGE_TAG: a novel with TWO
+    // free episodes (the flag is boolean 0/1, never a count), a paid-only
+    // novel (finished, so storyStatus can be exercised), and one with no
+    // episodes at all. The category is linked to the free novel only.
+    const badgeNovel = async (name: string, storyStatus: "ongoing" | "finished") => {
+      const novel: any = await db.createNovel({
+        title: `${BADGE_TAG} ${name}`,
+        author: "Test Author",
+        description: "Isolated free-badge fixture - safe to delete.",
+        publicationStatus: "published",
+        storyStatus,
+      });
+      const id: number = novel.id ?? novel.insertId;
+      novelIds.push(id);
+      return id;
+    };
+    const badgeEpisode = async (novelId: number, episodeNumber: string, price: string, isFree: boolean) => {
+      const episode: any = await db.createEpisode({ novelId, episodeNumber, title: "Badge Episode", price, isFree });
+      episodeIds.push(episode.id ?? episode[0]?.insertId ?? episode.insertId);
+    };
+    badgeFreeNovelId = await badgeNovel("Free", "ongoing");
+    badgePaidNovelId = await badgeNovel("Paid", "finished");
+    badgePlainNovelId = await badgeNovel("Plain", "ongoing");
+    await badgeEpisode(badgeFreeNovelId, "1", "0.00", true);
+    await badgeEpisode(badgeFreeNovelId, "2", "0.00", true);
+    await badgeEpisode(badgePaidNovelId, "1", "5.00", false);
+    await database.insert(categories).values({ name: `${BADGE_TAG} Category`, slug: BADGE_TAG });
+    // Re-read by unique slug: insertId is not reliably reported on this path.
+    const [category] = await database.select({ id: categories.id }).from(categories).where(eq(categories.slug, BADGE_TAG));
+    badgeCategoryId = category.id;
+    await database.insert(novelCategories).values({ novelId: badgeFreeNovelId, categoryId: badgeCategoryId });
   }, 30000);
 
   afterAll(async () => {
@@ -204,6 +249,10 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
     // only build the IN-lists from real positive numeric ids.
     const database = await getDb();
     if (!database) return;
+    if (badgeCategoryId) {
+      await database.delete(novelCategories).where(eq(novelCategories.categoryId, badgeCategoryId));
+      await database.delete(categories).where(eq(categories.id, badgeCategoryId));
+    }
     const cleanEpisodeIds = episodeIds.filter((id) => typeof id === "number" && id > 0);
     const cleanNovelIds = novelIds.filter((id) => typeof id === "number" && id > 0);
     if (cleanEpisodeIds.length > 0) {
@@ -343,5 +392,63 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
     expect(free.items.length).toBe(1);
     expect(free.items[0].createdAt.getTime()).toBe(freeNovelCreatedAt.getTime());
     expect(free.items[0].displayUpdatedAt.getTime()).toBe(freeEpisodePublishedAt.getTime());
+  });
+
+  describe.skipIf(!process.env.DATABASE_URL)("freeEpisodeCount on catalog cards", () => {
+    // An uncorrelated EXISTS returns the same value for every novel.
+    // Check both values in a single result so unrelated rows cannot mask the bug.
+    type Card = { id: number; freeEpisodeCount: number };
+    type Opts = { filter: "all" | "free"; storyStatus?: "ongoing" | "finished" };
+    type Run = (o: Opts) => Promise<{ items: Card[] }>;
+
+    const expectFlags = (items: Card[], expected: Record<string, number>) => {
+      const names = new Map([
+        [badgeFreeNovelId, "free"],
+        [badgePaidNovelId, "paid"],
+        [badgePlainNovelId, "plain"],
+      ]);
+      expect(items).toHaveLength(Object.keys(expected).length);
+      expect(Object.fromEntries(items.map(row => [names.get(row.id), row.freeEpisodeCount]))).toEqual(expected);
+    };
+
+    // Both entry points are scoped by the shared title tag (title search).
+    const browse = (sort: "new" | "popular"): Run => (o) =>
+      db.getBrowseCatalog({ sort, search: BADGE_TAG, limit: 20, offset: 0, ...o });
+    const search = (sort: "relevance" | "new"): Run => (o) =>
+      searchNovelCatalog(novelSearchInput.parse({ q: BADGE_TAG, sort, ...o }));
+    const paths: [string, Run][] = [
+      ["getBrowseCatalog sort=new", browse("new")],
+      ["getBrowseCatalog sort=popular", browse("popular")],
+      ["searchNovelCatalog sort=relevance", search("relevance")],
+      ["searchNovelCatalog sort=new", search("new")],
+    ];
+
+    for (const [path, run] of paths) {
+      it(`${path}: filter=all flags free=1, paid-only=0, no-episodes=0`, async () => {
+        expectFlags((await run({ filter: "all" })).items, { free: 1, paid: 0, plain: 0 });
+      });
+
+      it(`${path}: filter=free returns only the free novel, flagged 1`, async () => {
+        expectFlags((await run({ filter: "free" })).items, { free: 1 });
+      });
+
+      it(`${path}: storyStatus=ongoing keeps free=1 and no-episodes=0, drops the finished paid-only novel`, async () => {
+        expectFlags((await run({ filter: "all", storyStatus: "ongoing" })).items, { free: 1, plain: 0 });
+      });
+
+      it(`${path}: finished selects the paid-only novel and excludes it under free`, async () => {
+        expectFlags((await run({ filter: "all", storyStatus: "finished" })).items, { paid: 0 });
+        expect((await run({ filter: "free", storyStatus: "finished" })).items).toEqual([]);
+      });
+    }
+
+    for (const sort of ["new", "relevance"] as const) {
+      it(`searchNovelCatalog sort=${sort}: category keeps the free badge`, async () => {
+        for (const filter of ["all", "free"] as const) {
+          const input = novelSearchInput.parse({ q: BADGE_TAG, categoryIds: [badgeCategoryId], sort, filter });
+          expectFlags((await searchNovelCatalog(input)).items, { free: 1 });
+        }
+      });
+    }
   });
 });
