@@ -1,8 +1,8 @@
 import { TRPCError } from "@trpc/server";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
-import { categories, episodes, novelCategories, novels, novelSearchTerms } from "../../drizzle/schema";
-import { getDb, withPublishedEpisodeUpdateTime } from "../db";
+import { categories, novelCategories, novels, novelSearchTerms } from "../../drizzle/schema";
+import { catalogFreeEpisodeSql, getDb, withPublishedEpisodeUpdateTime } from "../db";
 import { parseNovelSearchQuery, rankNovelSearch, SEARCH_MAX_QUERY_LENGTH, type NovelSearchTermKind } from "./novelSearchRanking";
 
 // Intentional, explicit throughput bounds for the initial no-index catalog
@@ -34,14 +34,14 @@ export async function searchNovelCatalog(input: SearchInput, allowTypo = true) {
   try {
     const db = await getDb();
     if (!db) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Novel search unavailable" });
-    const free = sql<number>`EXISTS (SELECT 1 FROM ${episodes} WHERE ${episodes.novelId} = ${novels.id} AND ${episodes.isFree} = true)`;
+    const { freeFilter, freeEpisodeCount } = catalogFreeEpisodeSql(input.filter);
     const catFilter = input.categoryIds.length
       ? sql`EXISTS (SELECT 1 FROM ${novelCategories} INNER JOIN ${categories} ON ${categories.id} = ${novelCategories.categoryId} WHERE ${novelCategories.novelId} = ${novels.id} AND ${inArray(novelCategories.categoryId, input.categoryIds)})`
       : undefined;
     const visible = and(
       eq(novels.publicationStatus, "published"),
       input.storyStatus ? eq(novels.storyStatus, input.storyStatus) : undefined,
-      input.filter === "free" ? free : undefined,
+      freeFilter,
       catFilter,
     );
 
@@ -94,7 +94,7 @@ export async function searchNovelCatalog(input: SearchInput, allowTypo = true) {
     const cards = await db.select({
       id: novels.id, title: novels.title, slug: novels.slug, coverImageUrl: novels.coverImageUrl,
       storyStatus: novels.storyStatus, createdAt: novels.createdAt, updatedAt: novels.updatedAt,
-      freeEpisodeCount: free,
+      freeEpisodeCount,
     }).from(novels).where(and(visible, inArray(novels.id, selected.map(row => row.id))));
     const byId = new Map(cards.map(card => [card.id, card]));
     const ordered = selected.flatMap(hit => {

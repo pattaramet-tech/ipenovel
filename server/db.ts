@@ -12,7 +12,7 @@ import {
 } from "./helpers/orderNumber";
 import { eq, and, or, desc, asc, inArray, isNull, isNotNull, gte, lte, count, sql, gt, lt, ne, like } from "drizzle-orm";
 import { alias } from "drizzle-orm/mysql-core";
-import { getTableColumns } from "drizzle-orm";
+import { getTableColumns, getTableName } from "drizzle-orm";
 import { EPISODE_METADATA_COLUMNS, type EpisodeMetadataRow } from "./services/episodeColumns";
 // IPE-PACK-MERGE-01: the one guard every episode update/delete passes through
 // (see updateEpisode / deleteEpisode below). Function-level use only, so the
@@ -4520,6 +4520,21 @@ export function escapeLikePattern(term: string): string {
   return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
+// Browse and smart search use the same 0/1 flag for both filtering and badges.
+// In a single-table SELECT Drizzle strips qualifiers from column references.
+// Keep novels.id explicit or the subquery will compare episodes.novelId to episodes.id.
+export function catalogFreeEpisodeSql(filter: "all" | "free") {
+  const hasFree = sql<number>`EXISTS (
+    SELECT 1 FROM ${episodes}
+    WHERE ${episodes.novelId} = ${sql.identifier(getTableName(novels))}.${sql.identifier(novels.id.name)}
+      AND ${episodes.isFree} = true
+  )`;
+  // For free-only results WHERE already verified the same row. Avoid a second lookup.
+  return filter === "free"
+    ? { freeFilter: hasFree, freeEpisodeCount: sql<number>`1` }
+    : { freeFilter: undefined, freeEpisodeCount: hasFree };
+}
+
 export async function getBrowseCatalog(params: {
   sort?: "new" | "popular";
   filter?: "all" | "free";
@@ -4538,19 +4553,6 @@ export async function getBrowseCatalog(params: {
   // size (it would report hasNextPage=true for the last page).
   const fetchLimit = limit + 1;
 
-  // Lightweight correlated EXISTS check instead of a GROUP BY over the whole
-  // episodes table - the UI only ever needs a boolean "has a free episode"
-  // (for the Free badge / the filter=free condition below), never an actual
-  // count, so this can use the existing episodes_novelId_idx/isFree_idx
-  // indexes as a per-row semi-join instead of aggregating every episode row
-  // on every single browse request. Field name/shape (freeEpisodeCount,
-  // truthy when > 0) is kept as-is for frontend backward compatibility - it
-  // now just always resolves to 0 or 1 instead of a real count.
-  const hasFreeEpisodeSql = () => sql<number>`EXISTS (
-    SELECT 1 FROM ${episodes}
-    WHERE ${episodes.novelId} = ${novels.id} AND ${episodes.isFree} = true
-  )`;
-
   const browseConditions: any[] = [
     eq(novels.publicationStatus, "published"), // Always filter for published novels
   ];
@@ -4562,9 +4564,8 @@ export async function getBrowseCatalog(params: {
     const searchPattern = `%${escapeLikePattern(trimmedSearch)}%`;
     browseConditions.push(sql`${novels.title} LIKE ${searchPattern} ESCAPE '\\\\'`);
   }
-  if (filter === "free") {
-    browseConditions.push(hasFreeEpisodeSql());
-  }
+  const { freeFilter, freeEpisodeCount } = catalogFreeEpisodeSql(filter);
+  if (freeFilter) browseConditions.push(freeFilter);
   const whereClause = browseConditions.length > 1 ? and(...browseConditions) : browseConditions[0];
 
   let result: any[];
@@ -4600,7 +4601,7 @@ export async function getBrowseCatalog(params: {
         storyStatus: novels.storyStatus,
         createdAt: novels.createdAt,
         updatedAt: novels.updatedAt,
-        freeEpisodeCount: hasFreeEpisodeSql(),
+        freeEpisodeCount,
       })
       .from(novels)
       .leftJoin(purchaseCountsSubquery, eq(novels.id, purchaseCountsSubquery.novelId))
@@ -4626,7 +4627,7 @@ export async function getBrowseCatalog(params: {
         storyStatus: novels.storyStatus,
         createdAt: novels.createdAt,
         updatedAt: novels.updatedAt,
-        freeEpisodeCount: hasFreeEpisodeSql(),
+        freeEpisodeCount,
       })
       .from(novels)
       .where(whereClause)
