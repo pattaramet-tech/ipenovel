@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useLocation } from "wouter";
 import { clearLegacyAuthLocalStorageFromWindow } from "./authClientStorage";
 import { classifyLogoutFailure } from "./logoutOutcome";
+import { buildSessionsChooserPath, isSessionsRoute } from "./sessionsReturnPath";
 import { resolveUnauthorizedRedirectTarget } from "./unauthorizedRedirect";
 
 type UseAuthOptions = {
@@ -98,6 +99,10 @@ export function useAuth(options?: UseAuthOptions) {
     enabled: Boolean(meQuery.data),
     retry: false,
     refetchOnWindowFocus: true,
+    // The registry is shared with the user's other devices: a revoke or
+    // chooser resolution made there must show up here as soon as the tab
+    // is active again, not on the next full page load.
+    refetchOnReconnect: true,
   });
   // R2: only the PENDING session itself is routed to the chooser. Other
   // (active) sessions of the same account must keep reading undisturbed —
@@ -109,10 +114,27 @@ export function useAuth(options?: UseAuthOptions) {
       )
   );
 
+  // IPE-SESSION-01 (01C): the gated page the browser was on rides along as
+  // ?returnTo= so the chooser can send the user back after resolving, but
+  // only through buildSessionsChooserPath — the path is validated to a
+  // same-origin app path there (no external, protocol-relative, backslash
+  // or chooser/login/oauth URL can ever be written into the parameter).
   useEffect(() => {
-    if (pendingSessionChoice) {
-      setLocation("/profile/sessions");
-    }
+    if (!pendingSessionChoice) return;
+    if (typeof window === "undefined") return;
+    // Already on the chooser (loaded directly, or another useAuth instance
+    // on the same screen has already moved the browser): navigating again
+    // would only stack a duplicate history entry, and re-deriving returnTo
+    // from the chooser URL would be a self-loop.
+    if (isSessionsRoute(window.location.pathname)) return;
+    // replace, not push: the gated page was never usable, so it must not
+    // stay in history where Back would land on it and bounce forward again.
+    setLocation(
+      buildSessionsChooserPath(
+        window.location.pathname + window.location.search + window.location.hash
+      ),
+      { replace: true }
+    );
   }, [pendingSessionChoice, setLocation]);
 
   const state = useMemo(() => {

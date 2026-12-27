@@ -49,10 +49,11 @@ type LockWaitEvidence = {
   lock_type: string;
 };
 
+// Both MySQL and MariaDB expose the qualified locked_table. MariaDB omits the split columns.
 async function attributableLockWaits(raw: mysql.Connection): Promise<LockWaitEvidence[]> {
   const [rows] = await raw.query(
     `SELECT waiting_pid AS wait_pid, blocking_pid AS block_pid,
-            locked_table_schema AS lock_schema, locked_table_name AS lock_table,
+            locked_table AS lock_table,
             locked_type AS lock_type
      FROM sys.innodb_lock_waits
      WHERE blocking_pid = CONNECTION_ID()`
@@ -60,7 +61,7 @@ async function attributableLockWaits(raw: mysql.Connection): Promise<LockWaitEvi
   return (rows as any[]).map(r => ({
     wait_pid: r.wait_pid,
     block_pid: r.block_pid,
-    lock_table: r.lock_schema ? `${r.lock_schema}.${r.lock_table}` : String(r.lock_table),
+    lock_table: String(r.lock_table),
     lock_type: String(r.lock_type ?? ""),
   }));
 }

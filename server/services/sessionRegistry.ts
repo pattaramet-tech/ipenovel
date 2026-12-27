@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, sql } from "drizzle-orm";
-import { authSessions, readingLeases, sessionSlots } from "../../drizzle/schema";
+import { authSessions, readingLeases, sessionSlots, users } from "../../drizzle/schema";
 import {
   SESSION_LASTSEEN_THROTTLE_SECONDS,
   SESSION_PENDING_CHOICE_TTL_SECONDS,
@@ -97,6 +97,23 @@ async function countActive(db: any, userId: number): Promise<number> {
   return Number(row?.n ?? 0);
 }
 
+/** Called with the account's sessionSlots lock held. Only read the role when
+ * the limit could change the decision. A locking read sees a promotion or
+ * demotion committed while this transaction waited, even under REPEATABLE READ.
+ * A missing role gets the ordinary limit. No role from a cookie or client.
+ */
+async function slotLimitUnderLock(tx: any, userId: number, activeCount: number): Promise<number> {
+  if (activeCount < SESSION_SLOT_LIMIT) return SESSION_SLOT_LIMIT;
+  // Concurrent slot inserts already hold shared FK locks on users. An
+  // exclusive upgrade here can deadlock with the next slot waiter. A shared
+  // locking read is current and excludes role changes until commit on both engines.
+  const [rows] = await tx.execute(sql`
+    SELECT ${users.role} AS role FROM ${users}
+    WHERE ${users.id} = ${userId} LOCK IN SHARE MODE
+  `);
+  return rows[0]?.role === "admin" ? Infinity : SESSION_SLOT_LIMIT;
+}
+
 /** Reads one row FOR UPDATE inside the caller's transaction (fresh rows only — F2). */
 async function selectRowForUpdate(tx: any, sessionId: number): Promise<AuthSessionRow | undefined> {
   const [row] = await tx
@@ -120,8 +137,9 @@ function pendingExpirySql(jwtExpiresAt: Date) {
  * Allocates a registry row for a freshly minted v2 cookie (F2/F6).
  * Flag ON: lock slots row → (optional guarded rotation supersede) → recount
  * → status active|pending_choice; a pending row's deadline is
- * min(JWT exp, NOW + 30m). Flag OFF: still `active` (revocation floor needs
- * the row), quota unenforced, never pending.
+ * min(JWT exp, NOW + 30m). The ceiling is the IPE-SESSION-01 central policy
+ * (a global admin is never pending). Flag OFF: still `active` (revocation
+ * floor needs the row), quota unenforced, never pending.
  */
 export async function allocateSessionRow(params: {
   userId: number;
@@ -169,7 +187,8 @@ export async function allocateSessionRow(params: {
     let expiresAt: AuthSessionRow["expiresAt"] | ReturnType<typeof pendingExpirySql> = params.expiresAt;
     if (flagOn) {
       const activeCount = await countActive(tx, params.userId);
-      status = activeCount < SESSION_SLOT_LIMIT ? "active" : "pending_choice";
+      const slotLimit = await slotLimitUnderLock(tx, params.userId, activeCount);
+      status = activeCount < slotLimit ? "active" : "pending_choice";
       if (status === "pending_choice") {
         // R4/B/C: deadline computed by the DB (LEAST), never app arithmetic.
         expiresAt = pendingExpirySql(params.expiresAt);
@@ -255,7 +274,8 @@ export async function adoptLegacySession(params: {
         .limit(1);
       if (existing) return existing;
       const activeCount = await countActive(tx, params.userId);
-      const status: AuthSessionStatus = activeCount < SESSION_SLOT_LIMIT ? "active" : "unslotted_legacy";
+      const slotLimit = await slotLimitUnderLock(tx, params.userId, activeCount);
+      const status: AuthSessionStatus = activeCount < slotLimit ? "active" : "unslotted_legacy";
       const [created] = await tx
         .insert(authSessions)
         .values({
@@ -297,7 +317,8 @@ export async function adoptLegacySession(params: {
 /**
  * C1 promotion (F2 conditional-update repair): an unslotted_legacy row
  * becomes active ONLY via a status-guarded UPDATE inside the user-lock tx —
- * a row that concurrently became revoked/superseded can NEVER be revived.
+ * a row that concurrently became revoked/superseded can NEVER be revived,
+ * and neither can one whose deadline has elapsed (DB time).
  */
 export async function maybePromoteUnslotted(sessionId: number): Promise<AuthSessionRow | null> {
   const db = await getDbOrNull();
@@ -311,7 +332,7 @@ export async function maybePromoteUnslotted(sessionId: number): Promise<AuthSess
     await db
       .update(authSessions)
       .set({ status: "active" })
-      .where(and(eq(authSessions.id, sessionId), eq(authSessions.status, "unslotted_legacy")));
+      .where(and(eq(authSessions.id, sessionId), eq(authSessions.status, "unslotted_legacy"), gt(authSessions.expiresAt, sql`NOW()`)));
     return (await db.select().from(authSessions).where(eq(authSessions.id, sessionId)).limit(1))[0] ?? null;
   }
   return db.transaction(async (tx: any) => {
@@ -321,11 +342,13 @@ export async function maybePromoteUnslotted(sessionId: number): Promise<AuthSess
     const [fresh] = await tx.select().from(authSessions).where(eq(authSessions.id, sessionId)).for("update");
     if (!fresh || fresh.status !== "unslotted_legacy") return fresh ?? null;
     const activeCount = await countActive(tx, row.userId);
-    if (activeCount < SESSION_SLOT_LIMIT) {
-      await tx
+    const slotLimit = await slotLimitUnderLock(tx, row.userId, activeCount);
+    if (activeCount < slotLimit) {
+      const promoted = await tx
         .update(authSessions)
         .set({ status: "active" })
-        .where(and(eq(authSessions.id, sessionId), eq(authSessions.status, "unslotted_legacy")));
+        .where(and(eq(authSessions.id, sessionId), eq(authSessions.status, "unslotted_legacy"), gt(authSessions.expiresAt, sql`NOW()`)));
+      if (!affectedOf(promoted)) return fresh; // expired while waiting for the role or quota lock
       await tx
         .update(sessionSlots)
         .set({ activeCount: activeCount + 1 })
@@ -349,7 +372,9 @@ export async function maybePromoteUnslotted(sessionId: number): Promise<AuthSess
  *  - Canonical lock order + fresh locked reads (F2): sessionSlots row FOR
  *    UPDATE → authSessions row FOR UPDATE → decisions; quota is a LOCKING
  *    recount (R4/IR-04) so a concurrent login/claim/rotation that waited on
- *    the slots lock can never push active past SESSION_SLOT_LIMIT.
+ *    the slots lock can never push active past the caller's ceiling
+ *    (IPE-SESSION-01: role-resolved — unlimited for a global admin,
+ *    SESSION_SLOT_LIMIT for everyone else).
  *  - R4/C: the activated row inherits the caller's VERIFIED JWT expiry —
  *    claiming the slot never cuts the session at the 30-minute window.
  *  - Flag OFF: the choose-a-session concept vanishes (the pending gate is
@@ -379,7 +404,7 @@ export async function maybeActivatePending(params: {
     await db
       .update(authSessions)
       .set({ status: "active", expiresAt: params.activateExpiresAt })
-      .where(and(eq(authSessions.id, params.sessionId), eq(authSessions.status, "pending_choice")));
+      .where(and(eq(authSessions.id, params.sessionId), eq(authSessions.status, "pending_choice"), gt(authSessions.expiresAt, sql`NOW()`)));
     return (await db.select().from(authSessions).where(eq(authSessions.id, params.sessionId)).limit(1))[0] ?? null;
   }
   return db.transaction(async (tx: any) => {
@@ -410,7 +435,8 @@ export async function maybeActivatePending(params: {
     // a concurrent login that took the last slot makes this claim a no-op
     // (the chooser stays; displacement via resolveThirdLogin is unchanged).
     const activeCount = await countActive(tx, fresh.userId);
-    if (activeCount >= SESSION_SLOT_LIMIT) return fresh;
+    const slotLimit = await slotLimitUnderLock(tx, fresh.userId, activeCount);
+    if (activeCount >= slotLimit) return fresh;
     const activated = await tx
       .update(authSessions)
       .set({ status: "active", expiresAt: params.activateExpiresAt })
@@ -483,6 +509,7 @@ export async function listUserSessions(userId: number, currentSessionId: number 
       status: authSessions.status,
       loginAt: authSessions.loginAt,
       lastSeenAt: authSessions.lastSeenAt,
+      expiresAt: authSessions.expiresAt,
       clientLabel: authSessions.clientLabel,
       createdVia: authSessions.createdVia,
     })
@@ -490,7 +517,10 @@ export async function listUserSessions(userId: number, currentSessionId: number 
     .where(
       and(
         eq(authSessions.userId, userId),
-        inArray(authSessions.status, ["active", "pending_choice", "unslotted_legacy"])
+        inArray(authSessions.status, ["active", "pending_choice", "unslotted_legacy"]),
+        // IPE-SESSION-01: a row past its deadline is not a current login —
+        // the chooser never offers a session that is already dead (DB time).
+        gt(authSessions.expiresAt, sql`NOW()`)
       )
     )
     .orderBy(sql`${authSessions.loginAt} DESC`);
@@ -508,6 +538,11 @@ export async function listUserSessions(userId: number, currentSessionId: number 
  * at the 30-minute pending window.
  * R4/F: the displaced session's lease dies in the SAME tx (v++), after the
  * sessions lock, per the canonical lock order.
+ * IPE-SESSION-01: quota FIRST, eviction second. The locking recount and the
+ * role-resolved ceiling (global admin = none) are decided BEFORE anything is
+ * displaced — a free slot resolves the caller untouched, a global admin
+ * resolves without displacing, and only a full quota evicts the chosen
+ * target (itself still guarded by status + DB-time expiry).
  */
 export async function resolveThirdLogin(params: {
   callerSessionId: number;
@@ -558,29 +593,31 @@ export async function resolveThirdLogin(params: {
     if (!keep || keep.userId !== caller.userId) {
       return { ok: false as const, code: "KEEP_NOT_FOUND" as const };
     }
-    if (keep.status === "active" || keep.status === "pending_choice" || keep.status === "unslotted_legacy") {
-      // DB-time guard lives in the UPDATE itself: an already-expired row is
-      // left exactly as the expirer wrote it.
+    // A logout, expiry or promotion can free the caller while the chooser
+    // is open. Only displace a still-active profile if a slot is needed.
+    let activeCount = await countActive(tx, caller.userId);
+    const limit = await slotLimitUnderLock(tx, caller.userId, activeCount);
+    if (activeCount >= limit) {
+      if (activeCount > limit || keep.status !== "active") {
+        return { ok: false as const, code: "NOT_PENDING" as const };
+      }
       const displaced = await tx
         .update(authSessions)
         .set({ status: "superseded", revokedReason: "displaced_by_login" })
         .where(
           and(
             eq(authSessions.id, keep.id),
-            inArray(authSessions.status, ["active", "pending_choice", "unslotted_legacy"]),
-            sql`${authSessions.expiresAt} > NOW()`
+            eq(authSessions.userId, caller.userId),
+            eq(authSessions.status, "active"),
+            gt(authSessions.expiresAt, sql`NOW()`)
           )
         );
-      if (affectedOf(displaced) > 0) {
-        await tx
-          .update(readingLeases)
-          .set({ leaseVersion: sql`${readingLeases.leaseVersion} + 1`, expiresAt: sql`NOW()` })
-          .where(eq(readingLeases.holderSessionId, keep.id));
-      }
-    }
-    const activeCount = await countActive(tx, caller.userId);
-    if (activeCount >= SESSION_SLOT_LIMIT) {
-      return { ok: false as const, code: "NOT_PENDING" as const };
+      if (!affectedOf(displaced)) return { ok: false as const, code: "NOT_PENDING" as const };
+      await tx
+        .update(readingLeases)
+        .set({ leaseVersion: sql`${readingLeases.leaseVersion} + 1`, expiresAt: sql`NOW()` })
+        .where(eq(readingLeases.holderSessionId, keep.id));
+      activeCount = await countActive(tx, caller.userId);
     }
     // R4/C: the activated row inherits the VERIFIED JWT expiry — the 30m
     // pending cut stops at resolution.
@@ -687,9 +724,10 @@ export async function revokeByToken(
 }
 
 /**
- * OFF→ON reconciliation (C3): keep the two most-recently-seen active rows,
- * demote the rest to unslotted_legacy via status-guarded per-row updates.
- * Deterministic, idempotent, never revokes.
+ * OFF→ON reconciliation (C3): keep the SESSION_SLOT_LIMIT most-recently-seen
+ * active rows, demote the rest to unslotted_legacy via status-guarded per-row
+ * updates. Deterministic, idempotent, never revokes. IPE-SESSION-01: a global
+ * admin has no ceiling, so nothing of theirs is ever demoted.
  */
 export async function reconcileAfterFlagOn(userId: number): Promise<void> {
   const db = await getDbOrNull();
@@ -708,6 +746,10 @@ export async function reconcileAfterFlagOn(userId: number): Promise<void> {
       )
       .orderBy(sql`${authSessions.lastSeenAt} DESC`, sql`${authSessions.loginAt} DESC`, sql`${authSessions.id} ASC`);
     if (rows.length <= SESSION_SLOT_LIMIT) return;
+    // IPE-SESSION-01: a global admin has no ceiling — nothing to demote and
+    // no bookkeeping write (this reconciliation runs on every request).
+    const limit = await slotLimitUnderLock(tx, userId, rows.length);
+    if (rows.length <= limit) return;
     const excess = rows.slice(SESSION_SLOT_LIMIT).map((r: any) => r.id);
     for (const id of excess) {
       // Status-guarded: a row moved elsewhere concurrently is left alone.
@@ -787,7 +829,10 @@ export async function findRotatableRow(params: {
 export function labelFromUserAgent(userAgent: string | undefined): string | null {
   if (!userAgent) return null;
   const ua = String(userAgent).slice(0, 200);
-  const browser = /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Firefox\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : null;
-  const os = /Android/.test(ua) ? "Android" : /iPhone|iPad/.test(ua) ? "iOS" : /Windows/.test(ua) ? "Windows" : /Mac OS/.test(ua) ? "macOS" : /Linux/.test(ua) ? "Linux" : null;
+  const browser = /Edg(?:A|iOS)?\//.test(ua) ? "Edge"
+    : /(?:Chrome|CriOS)\//.test(ua) ? "Chrome"
+    : /(?:Firefox|FxiOS)\//.test(ua) ? "Firefox"
+    : /Safari\//.test(ua) ? "Safari" : null;
+  const os = /Android/.test(ua) ? "Android" : /iPad|Macintosh.*Mobile\//.test(ua) ? "iPadOS" : /iPhone/.test(ua) ? "iOS" : /Windows/.test(ua) ? "Windows" : /Mac OS/.test(ua) ? "macOS" : /Linux/.test(ua) ? "Linux" : null;
   return [browser, os].filter(Boolean).join(" · ") || "Unknown device";
 }

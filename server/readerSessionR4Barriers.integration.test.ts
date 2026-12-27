@@ -78,20 +78,22 @@ type LockWaitEvidence = {
   lock_index: string | null;
 };
 
-async function attributableLockWaits(raw: mysql.Connection): Promise<LockWaitEvidence[]> {
+// Both MySQL and MariaDB expose the qualified locked_table. MariaDB omits the split columns.
+async function attributableLockWaits(raw: mysql.Connection, blockerPid?: string | number): Promise<LockWaitEvidence[]> {
   const [rows] = await raw.query(
     `SELECT waiting_pid AS wait_pid, waiting_trx_id AS wait_trx,
             blocking_pid AS block_pid,
-            locked_table_schema AS lock_schema, locked_table_name AS lock_table,
+            locked_table AS lock_table,
             locked_type AS lock_type, locked_index AS lock_index
      FROM sys.innodb_lock_waits
-     WHERE blocking_pid = CONNECTION_ID()`
+     WHERE blocking_pid = COALESCE(?, CONNECTION_ID())`,
+    [blockerPid ?? null]
   );
   return (rows as any[]).map(r => ({
     wait_pid: r.wait_pid,
     wait_trx: String(r.wait_trx ?? ""),
     block_pid: r.block_pid,
-    lock_table: r.lock_schema ? `${r.lock_schema}.${r.lock_table}` : String(r.lock_table),
+    lock_table: String(r.lock_table),
     lock_type: String(r.lock_type ?? ""),
     lock_index: r.lock_index ?? null,
   }));
@@ -107,12 +109,13 @@ async function waitForLockWaiters(
   raw: mysql.Connection,
   expected: number,
   label: string,
-  tableHint?: string
+  tableHint?: string,
+  blockerPid?: string | number
 ): Promise<LockWaitEvidence[]> {
   const deadline = Date.now() + 15000;
   let last: LockWaitEvidence[] = [];
   while (Date.now() < deadline) {
-    last = await attributableLockWaits(raw);
+    last = await attributableLockWaits(raw, blockerPid);
     if (tableHint) {
       const matching = last.filter(w => w.lock_table.includes(tableHint));
       if (matching.length >= expected) return matching;
@@ -1187,21 +1190,20 @@ describe("R4 Reader Session Controls — barrier proofs", () => {
       expect(lease.holderSessionId).toBe(mover.id);
       expect(lease.leaseVersion).toBe(8); // chooser invalidation matched no rows
     }
-    // ORDER B — CHOOSER/TERMINAL WINS (overlap): pin BOTH on their own
-    // earlier stages — resolver at the lease row (after keep supersede),
-    // transfer at the mover row; different rows, so the resolver finishes
-    // first (v8 kill), transfer takes over the dead lease (v9).
+    // ORDER B: The chooser now locks both active profiles before eviction.
+    // Pin it at the lease, then prove the transfer waits for THAT chooser
+    // on the mover's session. The raw connection must not hold the mover.
     {
       const { keep, mover, pending, resolve } = await build();
       const raw = await rawConn();
       try {
         await raw.beginTransaction();
         await raw.query("SELECT userId FROM readingLeases WHERE userId = ? FOR UPDATE", [userA]);
-        await raw.query("SELECT id FROM authSessions WHERE id = ? FOR UPDATE", [mover.id]);
         const resolveP = resolve();
-        await waitForLockWaiters(raw, 1, "IR-04k B chooser at lease row", "readingLeases");
+        const [chooser] = await waitForLockWaiters(raw, 1, "IR-04k B chooser at lease row", "readingLeases");
+        expect(Number(chooser.wait_pid)).toBeGreaterThan(0);
         const transferP = leaseService.transferLease({ sessionId: mover.id, userId: userA });
-        await waitForLockWaiters(raw, 1, "IR-04k B transfer at mover row", "authSessions"); // chooser already confirmed on readingLeases above
+        await waitForLockWaiters(raw, 1, "IR-04k B transfer behind chooser", "authSessions", chooser.wait_pid);
         await raw.commit();
         const [resolved, moved] = await Promise.all([resolveP, transferP]);
         expect(resolved.ok).toBe(true);
