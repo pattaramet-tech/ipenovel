@@ -1,39 +1,9 @@
 #!/usr/bin/env node
-// Release gate: compares the current `vitest run` result against
-// docs/test-baseline-snapshot.json (the known, pre-existing failing tests,
-// documented in docs/TEST_BASELINE.md) and fails closed when:
-//   1. A failure exists that is NOT in the baseline (a real regression), OR
-//   2. The test process crashed / produced no result / exited abnormally, OR
-//   3. A test file failed to collect at all (config/import error), OR
-//   4. A test file failed without any failing test (a beforeAll/afterAll hook
-//      or file-level setup error, even where every test was skipped), OR
-//   5. Total test count or file count dropped below the recorded floor
-//      (tests silently disappeared), OR
-//   6. A test that was previously recorded as FAILING is now SKIPPED
-//      instead of PASSING or FAILING (converting a failure into a skip to
-//      dodge this gate, explicitly forbidden), OR
-//   7. A recorded baseline failure is absent from the run (deleted or
-//      renamed - known debt may not silently vanish), OR
-//   8. A test "passed" with zero assertions (a silent early return), or
-//      without the assertion-count metadata the Vitest setup must record, OR
-//   9. The JSON report is missing, empty, malformed, incomplete or
-//      inconsistent, or carries a status the gate does not recognise.
-//
-// Every rule lives in the pure evaluator scripts/lib/qaGate.mjs and is proven
-// by `node --test scripts/lib/qaGate.test.mjs`. This script only runs vitest,
-// feeds the evaluator, and persists its sanitized per-case JSON (one line per
-// test: file, name, status, assertion count, reason code, summary - never a
-// message, stack, environment value or raw metadata) in the OS temp dir on
-// every run, passing or failing.
-//
-// This deliberately does NOT make the test suite look green. It is a
-// separate, additive check (`pnpm test:gate`) on top of `pnpm test`, which
-// keeps reporting its own real exit code and its own real failure count.
-// Never wrap this script's exit code with `|| true` and never treat a
-// "gate: PASS" message as "the test suite passed" - read the printed
-// summary, which always states the known-failure count explicitly.
-//
-// Usage: node scripts/release-gate-check.mjs [-- <extra vitest args>]
+// The canonical CLI runs the full coordinator. Every unit, integration and
+// scratch result must pass, including any former baseline failures.
+// Local usage: pnpm test:gate --merchant-fixture <absolute private JSON path>
+// The original baseline comparator remains available for diagnostics only.
+// Supplying Vitest filters always leaves the CLI gate closed.
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -180,13 +150,16 @@ if (isMain) {
   // on pipes once the event loop is empty; nothing is left pending here.
   if (process.env.DATABASE_URL || process.env.TEST_DATABASE_URL ||
       [".env", ".env.local", ".env.test", ".env.test.local"].some(f => fs.existsSync(path.join(defaultRepoRoot, f)))) {
-    console.error("[release-gate] Use a DB-free worktree. Use test:qa:db for disposable databases.");
+    console.error("[release-gate] Use a DB-free worktree. Use node scripts/qa-disposable.mjs for disposable databases.");
     process.exitCode = 1;
+  } else if (process.argv.length === 2 || process.argv[2] === "--merchant-fixture") {
+    await import("./qa-full.mjs");
   } else {
-    const { exitCode, result } = runReleaseGate({ extraArgs: parseExtraArgs(process.argv) });
+    // A filtered diagnostic run can identify problems, never authorize release.
+    const { result } = runReleaseGate({ extraArgs: parseExtraArgs(process.argv) });
     if (result.reportPath && process.env.GITHUB_ACTIONS === "true" && process.env.GITHUB_OUTPUT) {
       fs.appendFileSync(process.env.GITHUB_OUTPUT, "qa_report=" + result.reportPath + "\n");
     }
-    process.exitCode = exitCode;
+    process.exitCode = 1;
   }
 }

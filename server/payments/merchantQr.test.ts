@@ -66,6 +66,13 @@ describe("merchant QR template amount generation", () => {
       expect(result.slice(-4)).toBe(merchantQrCrc(result.slice(0, -4)));
     }
   );
+  it("decodes a re-priced synthetic QR back to the independent one-baht golden sample", async () => {
+    const previous = generateMerchantQrPayload(fixture.template, 2575);
+    const qr = await generateMerchantQr(previous, 100);
+    expect(qr.payload).toBe(fixture.oneBaht);
+    expect(decoded(qr.png)).toBe(fixture.oneBaht);
+    expect(decoded(await sharp(Buffer.from(qr.svg)).resize(800, 800).png().toBuffer())).toBe(fixture.oneBaht);
+  });
   it("replaces an existing amount without duplicates and is idempotent", () => {
     const result = generateMerchantQrPayload(fixture.oneBaht, 1999);
     expect(fields(result).filter(([t]) => t === "54")).toEqual([
@@ -192,6 +199,9 @@ describe("merchant QR template amount generation", () => {
 });
 
 const privatePath = process.env.MERCHANT_QR_FIXTURE_FILE;
+// The public project has no customer data. The coordinator independently
+// requires the reviewed local result and never adds it to the CI case count.
+if (process.env.IPE_QA_QR_PROJECT !== "public")
 describe.skipIf(!privatePath)("private user-provided K SHOP fixtures", () => {
   it("matches the bank-app sample byte for byte and independently decodes both images", async () => {
     const real = JSON.parse(readFileSync(privatePath!, "utf8"));

@@ -411,7 +411,7 @@ describe("Final Regression Tests - Production Readiness", () => {
     /** Removes the check-in row and any coupon a claim minted for `userId`. */
     async function removeCheckinRewardsFor(userId: number) {
       const database = await db.getDb();
-      if (!database) return;
+      if (!database) throw new Error("Missing regression test database during cleanup");
       await database.execute(sql`DELETE FROM dailyCheckins WHERE userId = ${userId}`);
       await database.execute(sql`DELETE FROM coupons WHERE ownerUserId = ${userId}`);
     }

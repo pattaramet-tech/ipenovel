@@ -1,0 +1,7 @@
+{
+  "sourceSha256": "00b4eee558bcab7f7fb58ce118f9ef540c27fa0f5ba166db4ae4b906ffff0f35",
+  "file": "server/payments/merchantQr.test.ts",
+  "name": "private user-provided K SHOP fixtures matches the bank-app sample byte for byte and independently decodes both images",
+  "status": "passed",
+  "assertions": 6
+}

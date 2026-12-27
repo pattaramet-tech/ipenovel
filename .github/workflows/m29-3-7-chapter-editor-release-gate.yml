@@ -159,7 +159,7 @@ jobs:
 
       - name: Full NQA and Workspace unit regression
         run: >-
-          pnpm exec vitest run -c vitest.config.ts
+          pnpm exec vitest run -c vitest.qa-unit.config.ts
           server/nqa
           server/workspace
           client/src/pages/workspaceChapterEditor.test.ts
@@ -210,18 +210,8 @@ jobs:
           pnpm exec vitest run -c vitest.integration.config.ts
           server/workspace
 
-      - name: Author payout policy unit and UI qualification
-        run: >-
-          pnpm exec vitest run -c vitest.config.ts
-          server/services/authorPayoutPolicy.test.ts
-          server/services/authorRefundEvidenceDomain.test.ts
-          server/services/authorAdjustmentDomain.test.ts
-          client/src/pages/AdminAuthorAdjustment.test.ts
-          client/src/pages/AdminAuthorRefundAudit.test.ts
-          server/services/authorOpeningBalanceDomain.test.ts
-          client/src/pages/AdminAuthorOpeningBalance.test.ts
-          server/services/authorPayoutDomain.test.ts
-          client/src/pages/AdminAuthorPayoutPage.test.ts
+      - name: Isolated workspace SQL qualification
+        run: env -u DATABASE_URL -u TEST_DATABASE_URL node scripts/qa-disposable.mjs mysql scratch
 
       - name: Author registration and approval integration qualification
         run: >-
@@ -297,6 +287,21 @@ jobs:
 
       - name: E2E authentication session matrix (local production server)
         run: node scripts/e2e-local-session-matrix.mjs
+
+      - name: Author payout policy unit and UI qualification
+        env:
+          PAYOUT_VISUAL_QA: "1"
+        run: >-
+          pnpm exec vitest run -c vitest.config.ts
+          server/services/authorPayoutPolicy.test.ts
+          server/services/authorRefundEvidenceDomain.test.ts
+          server/services/authorAdjustmentDomain.test.ts
+          client/src/pages/AdminAuthorAdjustment.test.ts
+          client/src/pages/AdminAuthorRefundAudit.test.ts
+          server/services/authorOpeningBalanceDomain.test.ts
+          client/src/pages/AdminAuthorOpeningBalance.test.ts
+          server/services/authorPayoutDomain.test.ts
+          client/src/pages/AdminAuthorPayoutPage.test.ts
 
       # IPE-135-R33/R34A artifact contract, through the real pipeline: the
       # preview target must stamp dist/build-target.json and build its own
@@ -461,7 +466,18 @@ jobs:
           server/notifications/s6DeliveryMergeGuard.integration.test.ts
           server/notifications/s6DeliveryInbox.integration.test.ts
 
+      - name: Isolated workspace SQL qualification
+        run: env -u DATABASE_URL -u TEST_DATABASE_URL node scripts/qa-disposable.mjs mariadb scratch
+
+      - name: Prepare Chromium and fresh payout CSS
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          VITE_PAYMENT_QR_IMAGE_URL=https://fixtures.invalid/payment.png pnpm exec vite build --outDir "$RUNNER_TEMP/qa-web"
+
       - name: Author payout policy unit and UI qualification
+        env:
+          PAYOUT_VISUAL_QA: "1"
+          PAYOUT_QA_ASSETS: ${{ runner.temp }}/qa-web/assets
         run: >-
           pnpm exec vitest run -c vitest.config.ts
           server/services/authorPayoutPolicy.test.ts

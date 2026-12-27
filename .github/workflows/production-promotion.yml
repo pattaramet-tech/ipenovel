@@ -44,7 +44,7 @@ jobs:
   authorize:
     name: Production promotion preflight
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       PRODUCTION_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
       PRODUCTION_ROLLBACK_SHA: ${{ inputs.rollback_sha }}
@@ -122,10 +122,20 @@ jobs:
         working-directory: candidate
         run: pnpm build
 
+      - name: Qualify gate and prepare disposable runners
+        working-directory: candidate
+        run: |
+          node --test scripts/lib/qaGate.test.mjs scripts/lib/qaRuntime.test.mjs scripts/lib/qaFull.test.mjs scripts/lib/qaMerchant.test.mjs
+          pnpm exec playwright install --with-deps chromium
+          docker pull mysql:8.0
+          docker pull mariadb:11.4.10
+
       - name: Run exact candidate release gate
         id: release_gate
         working-directory: candidate
         run: pnpm test:gate
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
 
       - name: Preserve sanitized test results even on a rejected candidate
         if: ${{ always() && steps.release_gate.outputs.qa_report != '' }}

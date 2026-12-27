@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { categories, episodes, novelCategories, novels } from "../drizzle/schema";
 import * as db from "./db";
+import { ensureVerifiedTestDb } from "./test-helpers/testDb";
 import { getDb, escapeLikePattern } from "./db";
 import { appRouter } from "./routers";
 import type { TrpcContext } from "./_core/context";
@@ -12,12 +13,7 @@ import { novelSearchInput, searchNovelCatalog } from "./services/novelSearchCata
 /**
  * Phase 4 - /novels pagination and payload reduction.
  *
- * Two tiers, following the repo's established convention (see
- * server/hybrid-access-regression.test.ts): pure logic and input-validation
- * tests run unconditionally (no DB required - rejection happens before any
- * query runs), while tests that need real rows are guarded with
- * `if (!db) return` so they no-op cleanly without a live DATABASE_URL but
- * run for real wherever one is configured.
+ * Input validation is DB-free. The SQL tier requires the verified test DB.
  *
  * IPE-NOVELS-02 (free badge): the DB tier also pins `freeEpisodeCount` to a
  * boolean 0/1 on every catalog path - the /novels card shows the Free badge
@@ -163,8 +159,9 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
   let badgeCategoryId: number;
 
   beforeAll(async () => {
+    await ensureVerifiedTestDb();
     const database = await getDb();
-    if (!database) return;
+    if (!database) throw new Error("Missing catalog test database");
 
     for (let i = 0; i < FIXTURE_COUNT; i++) {
       const novel: any = await db.createNovel({
@@ -248,7 +245,7 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
     // novels, so scope the cleanup by the captured NOVEL ids instead - and
     // only build the IN-lists from real positive numeric ids.
     const database = await getDb();
-    if (!database) return;
+    if (!database) throw new Error("Missing catalog test database");
     if (badgeCategoryId) {
       await database.delete(novelCategories).where(eq(novelCategories.categoryId, badgeCategoryId));
       await database.delete(categories).where(eq(categories.id, badgeCategoryId));
@@ -266,7 +263,7 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
 
   it("default page returns at most pageSize items", async () => {
     const database = await getDb();
-    if (!database) return;
+    if (!database) throw new Error("Missing catalog test database");
 
     const { items } = await db.getBrowseCatalog({ sort: "new", filter: "all", search: TAG, limit: 20, offset: 0 });
     expect(items.length).toBeLessThanOrEqual(20);
@@ -275,7 +272,7 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
 
   it("page 2 never repeats an id from page 1, and together they cover every fixture exactly once", async () => {
     const database = await getDb();
-    if (!database) return;
+    if (!database) throw new Error("Missing catalog test database");
 
     const pageSize = Math.ceil(FIXTURE_COUNT / 2);
     const page1 = await db.getBrowseCatalog({ sort: "new", filter: "all", search: TAG, limit: pageSize, offset: 0 });
@@ -291,7 +288,7 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
 
   it("hasNextPage is false once the last fixture row has been returned", async () => {
     const database = await getDb();
-    if (!database) return;
+    if (!database) throw new Error("Missing catalog test database");
 
     const { hasNextPage } = await db.getBrowseCatalog({ sort: "new", filter: "all", search: TAG, limit: FIXTURE_COUNT, offset: 0 });
     expect(hasNextPage).toBe(false);
@@ -299,7 +296,7 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
 
   it("hasNextPage is true when a full page plus at least one more fixture row exists", async () => {
     const database = await getDb();
-    if (!database) return;
+    if (!database) throw new Error("Missing catalog test database");
 
     const smallPage = await db.getBrowseCatalog({ sort: "new", filter: "all", search: TAG, limit: FIXTURE_COUNT - 1, offset: 0 });
     expect(smallPage.hasNextPage).toBe(true);
@@ -307,7 +304,7 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
 
   it("sort=new orders by createdAt desc with id desc as a tie-breaker", async () => {
     const database = await getDb();
-    if (!database) return;
+    if (!database) throw new Error("Missing catalog test database");
 
     const { items } = await db.getBrowseCatalog({ sort: "new", filter: "all", search: TAG, limit: FIXTURE_COUNT, offset: 0 });
     expect(items.length).toBe(FIXTURE_COUNT);
@@ -324,7 +321,7 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
 
   it("ordering (and therefore pagination) is stable/deterministic across repeated identical queries", async () => {
     const database = await getDb();
-    if (!database) return;
+    if (!database) throw new Error("Missing catalog test database");
 
     const first = await db.getBrowseCatalog({ sort: "new", filter: "all", search: TAG, limit: 20, offset: 0 });
     const second = await db.getBrowseCatalog({ sort: "new", filter: "all", search: TAG, limit: 20, offset: 0 });
@@ -333,7 +330,7 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
 
   it("search + filter + sort compose correctly together (isolated free-episode fixture)", async () => {
     const database = await getDb();
-    if (!database) return;
+    if (!database) throw new Error("Missing catalog test database");
 
     const { items } = await db.getBrowseCatalog({ sort: "popular", filter: "free", search: FREE_TAG, limit: 20, offset: 0 });
     expect(items.length).toBe(1);
@@ -344,18 +341,19 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
 
   it("search scoping itself is exact - the fixture tag never matches any other novel", async () => {
     const database = await getDb();
-    if (!database) return;
+    if (!database) throw new Error("Missing catalog test database");
 
     const { items } = await db.getBrowseCatalog({ sort: "new", filter: "all", search: TAG, limit: 1000, offset: 0 });
+    expect(items).toHaveLength(FIXTURE_COUNT);
     expect(items.every((n) => novelIds.includes(n.id))).toBe(true);
   });
 
   it("DTO returns only the lightweight fields the card needs - no heavy/internal columns", async () => {
     const database = await getDb();
-    if (!database) return;
+    if (!database) throw new Error("Missing catalog test database");
 
     const { items } = await db.getBrowseCatalog({ sort: "new", filter: "all", search: TAG, limit: 1, offset: 0 });
-    if (items.length === 0) return;
+    expect(items).toHaveLength(1);
 
     // IPE-135: the card renders the publish-derived "updated" time, so the
     // DTO deliberately adds two LIGHTWEIGHT time fields - `updatedAt` (raw
@@ -376,7 +374,7 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
 
   it("fixtures without published episodes keep displayUpdatedAt === createdAt; the published-episode fixture derives its display time (IPE-135-R5)", async () => {
     const database = await getDb();
-    if (!database) return;
+    if (!database) throw new Error("Missing catalog test database");
 
     const tagged = await db.getBrowseCatalog({ sort: "new", filter: "all", search: TAG, limit: FIXTURE_COUNT, offset: 0 });
     expect(tagged.items.length).toBe(FIXTURE_COUNT);
@@ -394,7 +392,7 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
     expect(free.items[0].displayUpdatedAt.getTime()).toBe(freeEpisodePublishedAt.getTime());
   });
 
-  describe.skipIf(!process.env.DATABASE_URL && !process.env.TEST_DATABASE_URL)("freeEpisodeCount on catalog cards", () => {
+  describe("freeEpisodeCount on catalog cards", () => {
     // An uncorrelated EXISTS returns the same value for every novel.
     // Check both values in a single result so unrelated rows cannot mask the bug.
     type Card = { id: number; freeEpisodeCount: number };
