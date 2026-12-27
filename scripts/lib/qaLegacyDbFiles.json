@@ -1,0 +1,19 @@
+{
+  "server/admin-archived-access.test.ts": 7,
+  "server/admin-novel-cover-upload.test.ts": 23,
+  "server/admin-novels-visibility.test.ts": 9,
+  "server/admin.test.ts": 13,
+  "server/browse-catalog-fix.test.ts": 5,
+  "server/browse-performance.test.ts": 8,
+  "server/bulk-upload.test.ts": 6,
+  "server/home-banners.test.ts": 11,
+  "server/home-catalog.test.ts": 29,
+  "server/homepage-ranking.test.ts": 4,
+  "server/multi-novel-zip-import.test.ts": 23,
+  "server/novel-title-matching.test.ts": 13,
+  "server/novels-browse-pagination.test.ts": 47,
+  "server/post-migration-qa.test.ts": 20,
+  "server/status-refactor-verification.test.ts": 10,
+  "server/story-status-sync.test.ts": 7,
+  "server/zip-import-preview-diff.test.ts": 11
+}

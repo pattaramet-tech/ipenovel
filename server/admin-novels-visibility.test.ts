@@ -1,6 +1,10 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as db from "./db";
-import { getDb } from "./db";
+import { catalogFixture } from "./test-helpers/qaCatalogFixture";
+
+const catalog = catalogFixture();
+afterAll(catalog.dispose);
+
 
 describe("Admin Novels Visibility", () => {
   let archivedNovelId: number;
@@ -8,26 +12,19 @@ describe("Admin Novels Visibility", () => {
 
   beforeAll(async () => {
     // Create test novels
-    archivedNovelId = await db.createNovel({
+    archivedNovelId = await catalog.create({
       title: "Test Admin Archived Novel",
       publicationStatus: "archived",
       storyStatus: "ongoing",
     });
 
-    publishedNovelId = await db.createNovel({
+    publishedNovelId = await catalog.create({
       title: "Test Admin Published Novel",
       publicationStatus: "published",
       storyStatus: "ongoing",
     });
   });
 
-  afterAll(async () => {
-    // Clean up test data
-    const database = await getDb();
-    if (database) {
-      await database.execute(`DELETE FROM novels WHERE title LIKE 'Test Admin %'`);
-    }
-  });
 
   describe("Public Queries (getAllNovels)", () => {
     it("should NOT return archived novels to public users", async () => {

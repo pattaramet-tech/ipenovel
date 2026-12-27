@@ -17,7 +17,7 @@ describe("Dashboard Metrics - Count Helpers", () => {
       openId: `test-dashboard-${Date.now()}`,
       name: "Dashboard Test User",
     });
-    testUserId = (userResult as any).insertId;
+    testUserId = userResult[0].insertId;
 
     // Create test novel
     const novelResult = await database.insert(novels).values({
@@ -25,7 +25,7 @@ describe("Dashboard Metrics - Count Helpers", () => {
       slug: `test-novel-dashboard-${Date.now()}`,
       author: "Test Author",
     });
-    testNovelId = (novelResult as any).insertId;
+    testNovelId = novelResult[0].insertId;
   });
 
   afterAll(async () => {
@@ -48,9 +48,9 @@ describe("Dashboard Metrics - Count Helpers", () => {
       subtotal: "100.00",
       totalAmount: "100.00",
       status: "pending",
-      paymentStatus: "pending",
+      paymentStatus: "unpaid",
     });
-    const orderId = (orderResult as any).insertId;
+    const orderId = orderResult[0].insertId;
 
     // Get count after
     const countAfter = await db.countAllOrders();
@@ -75,7 +75,7 @@ describe("Dashboard Metrics - Count Helpers", () => {
       slug: `new-test-novel-${Date.now()}`,
       author: "Test Author",
     });
-    const novelId = (novelResult as any).insertId;
+    const novelId = novelResult[0].insertId;
 
     // Get count after
     const countAfter = await db.countAllNovels();
@@ -96,16 +96,17 @@ describe("Dashboard Metrics - Count Helpers", () => {
       subtotal: "50.00",
       totalAmount: "50.00",
       status: "pending",
-      paymentStatus: "pending",
+      paymentStatus: "unpaid",
     });
-    const orderId = (orderResult as any).insertId;
+    const orderId = orderResult[0].insertId;
 
     // Create pending payment
     const paymentResult = await database.insert(payments).values({
+      ocrConfidence: 0,
       orderId,
       status: "pending",
     });
-    const paymentId = (paymentResult as any).insertId;
+    const paymentId = paymentResult[0].insertId;
 
     // Get count
     const pendingCount = await db.countPendingPayments();
@@ -130,14 +131,15 @@ describe("Dashboard Metrics - Count Helpers", () => {
       status: "approved",
       paymentStatus: "approved",
     });
-    const orderId = (orderResult as any).insertId;
+    const orderId = orderResult[0].insertId;
 
     // Create approved payment
     const paymentResult = await database.insert(payments).values({
+      ocrConfidence: 0,
       orderId,
       status: "approved",
     });
-    const paymentId = (paymentResult as any).insertId;
+    const paymentId = paymentResult[0].insertId;
 
     // Get count
     const approvedCount = await db.countApprovedPayments();
@@ -206,33 +208,34 @@ describe("Dashboard Metrics - Count Helpers", () => {
     const database = await getDb();
     if (!database) throw new Error("Database not available");
 
-    const before = await db.getDashboardAnalytics("custom_month", "2099-01");
-    const beforeMonthly = before.monthlySlips.find((row) => row.month === "2099-01") ?? {
-      month: "2099-01",
+    const before = await db.getDashboardAnalytics("custom_month", "2033-01");
+    const beforeMonthly = before.monthlySlips.find((row) => row.month === "2033-01") ?? {
+      month: "2033-01",
       orderPayments: 0,
       walletTopups: 0,
       total: 0,
     };
-    const createdAt = new Date("2099-01-10T10:00:00");
-    const slipSubmittedAt = new Date("2099-01-11T10:00:00");
+    const createdAt = new Date("2033-01-10T10:00:00");
+    const slipSubmittedAt = new Date("2033-01-11T10:00:00");
     const orderResult = await database.insert(orders).values({
       orderNumber: `TEST-DASHBOARD-SLIP-${Date.now()}`,
       userId: testUserId,
       subtotal: "20.00",
       totalAmount: "20.00",
       status: "pending",
-      paymentStatus: "pending",
+      paymentStatus: "unpaid",
       createdAt,
     });
-    const orderId = (orderResult as any).insertId;
+    const orderId = orderResult[0].insertId;
     const paymentResult = await database.insert(payments).values({
+      ocrConfidence: 0,
       orderId,
       status: "pending_review",
       slipImageUrl: "private://test-order-slip",
       slipSubmittedAt,
       createdAt,
     });
-    const paymentId = (paymentResult as any).insertId;
+    const paymentId = paymentResult[0].insertId;
     const topupResult = await database.insert(walletTopups).values({
       userId: testUserId,
       requestedAmount: "100.00",
@@ -241,10 +244,10 @@ describe("Dashboard Metrics - Count Helpers", () => {
       slipSubmittedAt,
       createdAt,
     });
-    const topupId = (topupResult as any).insertId;
+    const topupId = topupResult[0].insertId;
 
     try {
-      const analytics = await db.getDashboardAnalytics("custom_month", "2099-01");
+      const analytics = await db.getDashboardAnalytics("custom_month", "2033-01");
       expect(analytics.totalOrders).toBe(before.totalOrders + 1);
       expect(analytics.payments.total).toBe(before.payments.total + 1);
       expect(analytics.payments.pending).toBe(before.payments.pending + 1);
@@ -253,8 +256,8 @@ describe("Dashboard Metrics - Count Helpers", () => {
       expect(analytics.slips.orderPayments).toBe(before.slips.orderPayments + 1);
       expect(analytics.slips.walletTopups).toBe(before.slips.walletTopups + 1);
       expect(analytics.slips.total).toBe(before.slips.total + 2);
-      expect(analytics.monthlySlips.find((row) => row.month === "2099-01")).toEqual({
-        month: "2099-01",
+      expect(analytics.monthlySlips.find((row) => row.month === "2033-01")).toEqual({
+        month: "2033-01",
         orderPayments: beforeMonthly.orderPayments + 1,
         walletTopups: beforeMonthly.walletTopups + 1,
         total: beforeMonthly.total + 2,
@@ -270,8 +273,8 @@ describe("Dashboard Metrics - Count Helpers", () => {
     const database = await getDb();
     if (!database) throw new Error("Database not available");
 
-    const januaryBefore = await db.getDashboardSummary("custom_month", "2098-01");
-    const februaryBefore = await db.getDashboardSummary("custom_month", "2098-02");
+    const januaryBefore = await db.getDashboardSummary("custom_month", "2032-01");
+    const februaryBefore = await db.getDashboardSummary("custom_month", "2032-02");
 
     const januaryOrder = await database.insert(orders).values({
       orderNumber: `TEST-DASHBOARD-BOUNDARY-JAN-${Date.now()}`,
@@ -280,16 +283,17 @@ describe("Dashboard Metrics - Count Helpers", () => {
       totalAmount: "10.00",
       status: "approved",
       paymentStatus: "approved",
-      createdAt: new Date("2098-01-01T00:00:00"),
+      createdAt: new Date("2032-01-01T00:00:00"),
     });
-    const januaryOrderId = (januaryOrder as any).insertId;
+    const januaryOrderId = januaryOrder[0].insertId;
     const januaryPayment = await database.insert(payments).values({
+      ocrConfidence: 0,
       orderId: januaryOrderId,
       status: "approved",
       approvalSource: "manual",
-      createdAt: new Date("2098-01-01T00:00:00"),
+      createdAt: new Date("2032-01-01T00:00:00"),
     });
-    const januaryPaymentId = (januaryPayment as any).insertId;
+    const januaryPaymentId = januaryPayment[0].insertId;
 
     const februaryOrder = await database.insert(orders).values({
       orderNumber: `TEST-DASHBOARD-BOUNDARY-FEB-${Date.now()}`,
@@ -298,24 +302,25 @@ describe("Dashboard Metrics - Count Helpers", () => {
       totalAmount: "10.00",
       status: "approved",
       paymentStatus: "approved",
-      createdAt: new Date("2098-02-01T00:00:00"),
+      createdAt: new Date("2032-02-01T00:00:00"),
     });
-    const februaryOrderId = (februaryOrder as any).insertId;
+    const februaryOrderId = februaryOrder[0].insertId;
     const februaryPayment = await database.insert(payments).values({
+      ocrConfidence: 0,
       orderId: februaryOrderId,
       status: "approved",
       approvalSource: "manual",
-      createdAt: new Date("2098-02-01T00:00:00"),
+      createdAt: new Date("2032-02-01T00:00:00"),
     });
-    const februaryPaymentId = (februaryPayment as any).insertId;
+    const februaryPaymentId = februaryPayment[0].insertId;
 
     try {
-      const january = await db.getDashboardSummary("custom_month", "2098-01");
+      const january = await db.getDashboardSummary("custom_month", "2032-01");
       expect(january.totalOrders).toBe(januaryBefore.totalOrders + 1);
       expect(january.approvedPayments).toBe(januaryBefore.approvedPayments + 1);
       expect(january.paymentSources.transferCount).toBe(januaryBefore.paymentSources.transferCount + 1);
 
-      const february = await db.getDashboardSummary("custom_month", "2098-02");
+      const february = await db.getDashboardSummary("custom_month", "2032-02");
       expect(february.totalOrders).toBe(februaryBefore.totalOrders + 1);
       expect(february.approvedPayments).toBe(februaryBefore.approvedPayments + 1);
       expect(february.paymentSources.transferCount).toBe(februaryBefore.paymentSources.transferCount + 1);

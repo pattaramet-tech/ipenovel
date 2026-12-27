@@ -24,6 +24,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { createQaCommerceWorld, disposeQaCommerceWorld } from "./test-helpers/qaCommerceFixture";
 import * as db from "./db";
 import * as orderService from "./services/orderService";
 
@@ -93,7 +94,6 @@ beforeAll(async () => {
     code: `TESTCOMP${RUN_ID}`,
     discountType: "percentage",
     discountValue: "15",
-    isActive: true,
   });
   testCoupon = await db.getCouponByCode(`TESTCOMP${RUN_ID}`);
   expect(testCoupon?.id).toBeDefined();
@@ -259,13 +259,25 @@ describe("Comprehensive Flow Verification - 16 Critical Flows", () => {
   // ─────────────────────────────────────────────────────────────────────────────
   describe("Flow 8: Checkout with points", () => {
     it("should redeem points for discount", async () => {
-      // First, award some points to the user
-      // Note: Points system tested separately; this flow tests the redemption logic
-      // Skip this test if points table not available
-
-      // Points redemption is tested separately in critical-fixes.test.ts
-      // This is a placeholder to ensure flow structure is correct
-      expect(true).toBe(true);
+      const w = await createQaCommerceWorld();
+      try {
+        await db.recordPointsTransaction({ userId: w.buyer.id, type: "earn", amount: "10.00", balanceAfter: "10.00" });
+        const order = await w.conn.transaction(tx => orderService.createOrderFromCart(
+          String(w.buyer.id), [{ episodeId: w.paidEpisode.id, novelId: w.novel.id, price: w.paidEpisode.price }],
+          undefined, "5", undefined, tx,
+        ));
+        expect(Number(order.pointsDiscountAmount)).toBe(5);
+        expect(Number(order.totalAmount)).toBe(30);
+        expect(await db.getUserPointsBalance(w.buyer.id)).toBe("10.00");
+        const payment = await db.getPaymentByOrderId(order.id);
+        if (!payment) throw Error("Missing QA payment");
+        await orderService.approvePayment(payment.id, String(w.admin.id));
+        expect(await db.getUserPointsBalance(w.buyer.id)).toBe("5.00");
+        expect(await orderService.hasAccessToEpisode(w.buyer.id, w.paidEpisode.id)).toBe(true);
+        expect(await orderService.hasAccessToEpisode(w.otherUser.id, w.paidEpisode.id)).toBe(false);
+      } finally {
+        await disposeQaCommerceWorld(w);
+      }
     }, 10000);
   });
 
@@ -346,7 +358,9 @@ describe("Comprehensive Flow Verification - 16 Critical Flows", () => {
       const rejectUser = await db.getUserByOpenId(
         `test-comp-reject-${rejectUserId}`
       );
+      if (!rejectUser) throw Error("Missing QA account");
       const rejectCart = await db.getOrCreateCart(rejectUser.id);
+      if (!rejectCart) throw Error("Missing QA cart");
 
       await db.addToCart(rejectCart.id, testEpisode1.id, testNovel.id, "100.00");
       const items = await db.getCartItems(rejectCart.id);
@@ -417,7 +431,9 @@ describe("Comprehensive Flow Verification - 16 Critical Flows", () => {
       const blockUser = await db.getUserByOpenId(
         `test-comp-block-${blockUserId}`
       );
+      if (!blockUser) throw Error("Missing QA account");
       const blockCart = await db.getOrCreateCart(blockUser.id);
+      if (!blockCart) throw Error("Missing QA cart");
 
       await db.addToCart(blockCart.id, testEpisode1.id, testNovel.id, "100.00");
       const items = await db.getCartItems(blockCart.id);
@@ -471,7 +487,9 @@ describe("Comprehensive Flow Verification - 16 Critical Flows", () => {
       const couponUser = await db.getUserByOpenId(
         `test-comp-coupon-${couponUserId}`
       );
+      if (!couponUser) throw Error("Missing QA account");
       const couponCart = await db.getOrCreateCart(couponUser.id);
+      if (!couponCart) throw Error("Missing QA cart");
 
       await db.addToCart(couponCart.id, testEpisode1.id, testNovel.id, "100.00");
       const items = await db.getCartItems(couponCart.id);
@@ -513,6 +531,7 @@ describe("Comprehensive Flow Verification - 16 Critical Flows", () => {
       const orders = await db.getOrdersByUserId(testUser.id);
       const approvedOrder = orders.find((o: any) => o.status === "approved");
       expect(approvedOrder).toBeDefined();
+      if (!approvedOrder) throw Error("No approved order for history check");
 
       const history = await db.getOrderHistory(approvedOrder.id);
       const approvalEntry = history.find((h: any) => h.toStatus === "approved");
@@ -532,7 +551,9 @@ describe("Comprehensive Flow Verification - 16 Critical Flows", () => {
       const historyUser = await db.getUserByOpenId(
         `test-comp-history-${historyUserId}`
       );
+      if (!historyUser) throw Error("Missing QA account");
       const historyCart = await db.getOrCreateCart(historyUser.id);
+      if (!historyCart) throw Error("Missing QA cart");
 
       await db.addToCart(historyCart.id, testEpisode1.id, testNovel.id, "100.00");
       const items = await db.getCartItems(historyCart.id);
@@ -586,7 +607,7 @@ describe("Comprehensive Flow Verification - 16 Critical Flows", () => {
     });
 
     it("should load admin dashboard top-selling novels", async () => {
-      const topSelling = await db.getTopSellingNovels(10);
+      const topSelling = await db.getTopSellingNovels("all", 10);
       expect(Array.isArray(topSelling)).toBe(true);
     });
   });

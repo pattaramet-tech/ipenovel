@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { createPool, type Pool, type PoolConnection } from "mysql2/promise";
+import { createPool } from "mysql2";
+import type { Pool, PoolConnection } from "mysql2/promise";
 import { drizzle } from "drizzle-orm/mysql2";
 import { __setDbForTests } from "../db";
 import { assertAuthorEditorialWrite } from "./authorEditorialGrant";
@@ -50,8 +51,9 @@ async function seed(pool: Pool) {
 
 describe("IPE-070R4B author editorial SQL grant", () => {
   it.skipIf(!accepted)("allows only the owning editor and fails closed after revocation or transfer", async () => {
-    const pool = createPool(fixture!);
-    const db = drizzle(pool);
+    const client = createPool(fixture!);
+    const pool = client.promise();
+    const db = drizzle<Record<string, unknown>>(client);
     __setDbForTests(db);
     try {
       await seed(pool);
@@ -99,8 +101,9 @@ describe("IPE-070R4B author editorial SQL grant", () => {
   }, 60000);
 
   it.skipIf(!accepted)("a transfer that commits under the novel lock rejects the waiting author write", async () => {
-    const pool = createPool(fixture!);
-    const db = drizzle(pool);
+    const client = createPool(fixture!);
+    const pool = client.promise();
+    const db = drizzle<Record<string, unknown>>(client);
     __setDbForTests(db);
     let holder: PoolConnection | null = null;
     try {
@@ -136,8 +139,9 @@ describe("IPE-070R4B author editorial SQL grant", () => {
   }, 60000);
 
   it.skipIf(!accepted)("an author write waits on the work item and then locks the user row", async () => {
-    const pool = createPool(fixture!);
-    const db = drizzle(pool);
+    const client = createPool(fixture!);
+    const pool = client.promise();
+    const db = drizzle<Record<string, unknown>>(client);
     __setDbForTests(db);
     let holder: PoolConnection | null = null;
     try {
@@ -151,11 +155,18 @@ describe("IPE-070R4B author editorial SQL grant", () => {
       }).catch((error) => {
         failure = error;
       });
+      // Identify a waiter blocked by this transaction, not another lock wait.
+      const [version] = await holder.query("SELECT VERSION() AS engine") as unknown as [Array<{ engine: string }>];
+      const waits = /mariadb/i.test(version[0].engine)
+        ? "SELECT COUNT(*) AS waiting FROM information_schema.INNODB_LOCK_WAITS w " +
+          "JOIN information_schema.INNODB_TRX b ON b.trx_id=w.blocking_trx_id WHERE b.trx_mysql_thread_id=?"
+        : "SELECT COUNT(*) AS waiting FROM performance_schema.data_lock_waits w " +
+          "JOIN performance_schema.threads b ON b.THREAD_ID=w.BLOCKING_THREAD_ID WHERE b.PROCESSLIST_ID=?";
       const started = Date.now();
       let waiting = false;
       while (Date.now() - started < 5000) {
         const [rows] = await pool.query(
-          "SELECT COUNT(*) AS waiting FROM performance_schema.data_lock_waits",
+          waits, [holder.threadId],
         ) as unknown as [Array<{ waiting: number }>];
         if (Number(rows[0]?.waiting ?? 0) > 0) {
           waiting = true;

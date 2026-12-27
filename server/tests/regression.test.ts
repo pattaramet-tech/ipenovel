@@ -1,5 +1,7 @@
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeEach, beforeAll } from "vitest";
 import * as db from "../db";
+import { randomUUID } from "node:crypto";
+const fixtureCode = "QA" + randomUUID().replaceAll("-", "").toUpperCase();
 import * as orderService from "../services/orderService";
 
 /**
@@ -14,6 +16,7 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
   let testEpisode: any;
 
   beforeAll(async () => {
+    await db.createCoupon({ code: fixtureCode, discountType: "percentage", discountValue: "20" });
     // Setup test data
     const userOpenId = `regression-user-${Date.now()}`;
     const adminOpenId = `regression-admin-${Date.now()}`;
@@ -55,11 +58,19 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
         isFree: false,
         fileUrl: "https://example.com/test.pdf",
       });
-      const epId = (epResult as any)[0]?.insertId ?? (epResult as any).insertId;
+      const epId = epResult.id;
       createdEpisodes.push({ id: epId, novelId: testNovel.id, price: `${50 * i}.00`, isFree: false });
     }
     testEpisode = createdEpisodes[0];
   }, 30000);
+
+  // Independent buyers prevent an earlier purchase or pending cart from changing this case.
+  beforeEach(async () => {
+    const { createTestUser } = await import("../test-helpers/fixtures");
+    const buyer = await createTestUser();
+    testUser = await db.getUserByOpenId(buyer.openId);
+    if (!testUser) throw Error("Missing test buyer");
+  });
 
   // ============ AREA 1: MANUS AUTH ============
 
@@ -72,6 +83,7 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
     it("should have user context in procedures", async () => {
       // User can access protected procedures
       const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
       expect(cart.userId).toBe(testUser.id);
     });
 
@@ -87,6 +99,7 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
   describe("Area 2: Multi-Item Cart and Checkout", () => {
     it("should add multiple episodes to cart", async () => {
       const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
       // Clear cart before test to avoid duplicate constraint violations
       await db.clearCart(cart.id);
 
@@ -103,6 +116,7 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
 
     it("should prevent duplicate items in cart", async () => {
       const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
       // Clear cart before test
       await db.clearCart(cart.id);
       const episodes = await db.getEpisodesByNovelId(testNovel.id);
@@ -113,7 +127,7 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
         const itemsBefore = await db.getCartItems(cart.id);
 
         // Try to add same episode again
-        await db.addToCart(cart.id, episode.id, episode.novelId, episode.price.toString());
+        await expect(db.addToCart(cart.id, episode.id, episode.novelId, episode.price.toString())).rejects.toMatchObject({ cause: { code: "ER_DUP_ENTRY" } });
         const itemsAfter = await db.getCartItems(cart.id);
 
         // Should not have duplicates
@@ -124,6 +138,7 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
 
      it("should calculate correct checkout totals", async () => {
       const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
       // Clear cart before test
       await db.clearCart(cart.id);
       // Add items to cart before calculating totals
@@ -155,6 +170,7 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
 
     it("should create order with single orderNumber", async () => {
       const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
       await db.clearCart(cart.id);
       const episodes = await db.getEpisodesByNovelId(testNovel.id);
       const paidEpisodes = episodes.filter((e: any) => !e.isFree).slice(0, 2);
@@ -175,10 +191,12 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
 
     it("should create payment record with order", async () => {
       const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
       await db.clearCart(cart.id);
       const episodes = await db.getEpisodesByNovelId(testNovel.id);
       const paidEpisode = episodes.find((e: any) => !e.isFree);
 
+      expect(paidEpisode?.id).toBeGreaterThan(0);
       if (paidEpisode) {
         await db.addToCart(cart.id, paidEpisode.id, paidEpisode.novelId, paidEpisode.price.toString());
         const cartItems = await db.getCartItems(cart.id);
@@ -196,16 +214,19 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
   describe("Area 4: Admin Approve/Reject Flow", () => {
     it("should approve payment and change status", async () => {
       const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
       await db.clearCart(cart.id);
       const episodes = await db.getEpisodesByNovelId(testNovel.id);
       const paidEpisode = episodes.find((e: any) => !e.isFree);
 
+      expect(paidEpisode?.id).toBeGreaterThan(0);
       if (paidEpisode) {
         await db.addToCart(cart.id, paidEpisode.id, paidEpisode.novelId, paidEpisode.price.toString());
         const cartItems = await db.getCartItems(cart.id);
         const order = await orderService.createOrderFromCart(testUser.id, cartItems);
 
         const payment = await db.getPaymentByOrderId(order.id);
+        expect(payment?.id).toBeGreaterThan(0);
         if (payment) {
           await orderService.approvePayment(payment.id, testAdmin.id);
 
@@ -217,16 +238,19 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
 
     it("should reject payment with reason", async () => {
       const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
       await db.clearCart(cart.id);
       const episodes = await db.getEpisodesByNovelId(testNovel.id);
       const paidEpisode = episodes.find((e: any) => !e.isFree);
 
+      expect(paidEpisode?.id).toBeGreaterThan(0);
       if (paidEpisode) {
         await db.addToCart(cart.id, paidEpisode.id, paidEpisode.novelId, paidEpisode.price.toString());
         const cartItems = await db.getCartItems(cart.id);
         const order = await orderService.createOrderFromCart(testUser.id, cartItems);
 
         const payment = await db.getPaymentByOrderId(order.id);
+        expect(payment?.id).toBeGreaterThan(0);
         if (payment) {
           await orderService.rejectPayment(payment.id, testAdmin.id, "Invalid payment slip");
 
@@ -243,16 +267,19 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
   describe("Area 5: Purchases / Entitlement Creation", () => {
     it("should create purchase on approval", async () => {
       const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
       await db.clearCart(cart.id);
       const episodes = await db.getEpisodesByNovelId(testNovel.id);
       const paidEpisode = episodes.find((e: any) => !e.isFree);
 
+      expect(paidEpisode?.id).toBeGreaterThan(0);
       if (paidEpisode) {
         await db.addToCart(cart.id, paidEpisode.id, paidEpisode.novelId, paidEpisode.price.toString());
         const cartItems = await db.getCartItems(cart.id);
         const order = await orderService.createOrderFromCart(testUser.id, cartItems);
 
         const payment = await db.getPaymentByOrderId(order.id);
+        expect(payment?.id).toBeGreaterThan(0);
         if (payment) {
           await orderService.approvePayment(payment.id, testAdmin.id);
 
@@ -267,16 +294,19 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
 
     it("should not create purchase on rejection", async () => {
       const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
       await db.clearCart(cart.id);
       const episodes = await db.getEpisodesByNovelId(testNovel.id);
       const paidEpisode = episodes.find((e: any) => !e.isFree);
 
+      expect(paidEpisode?.id).toBeGreaterThan(0);
       if (paidEpisode) {
         await db.addToCart(cart.id, paidEpisode.id, paidEpisode.novelId, paidEpisode.price.toString());
         const cartItems = await db.getCartItems(cart.id);
         const order = await orderService.createOrderFromCart(testUser.id, cartItems);
 
         const payment = await db.getPaymentByOrderId(order.id);
+        expect(payment?.id).toBeGreaterThan(0);
         if (payment) {
           await orderService.rejectPayment(payment.id, testAdmin.id, "Test rejection");
 
@@ -292,10 +322,12 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
   describe("Area 6: My Novels Correctness", () => {
     it("should show only purchased episodes in My Novels", async () => {
       const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
       await db.clearCart(cart.id);
       const episodes = await db.getEpisodesByNovelId(testNovel.id);
       const paidEpisode = episodes.find((e: any) => !e.isFree);
 
+      expect(paidEpisode?.id).toBeGreaterThan(0);
       if (paidEpisode) {
         // Create and approve order
         await db.addToCart(cart.id, paidEpisode.id, paidEpisode.novelId, paidEpisode.price.toString());
@@ -303,6 +335,7 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
         const order = await orderService.createOrderFromCart(testUser.id, cartItems);
 
         const payment = await db.getPaymentByOrderId(order.id);
+        expect(payment?.id).toBeGreaterThan(0);
         if (payment) {
           await orderService.approvePayment(payment.id, testAdmin.id);
 
@@ -321,15 +354,18 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
       const episodes = await db.getEpisodesByNovelId(testNovel.id);
       const paidEpisode = episodes.find((e: any) => !e.isFree);
 
+      expect(paidEpisode?.id).toBeGreaterThan(0);
       if (paidEpisode) {
         // Create and approve order
         const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
         await db.clearCart(cart.id);
         await db.addToCart(cart.id, paidEpisode.id, paidEpisode.novelId, paidEpisode.price.toString());
         const cartItems = await db.getCartItems(cart.id);
         const order = await orderService.createOrderFromCart(testUser.id, cartItems);
 
         const payment = await db.getPaymentByOrderId(order.id);
+        expect(payment?.id).toBeGreaterThan(0);
         if (payment) {
           await orderService.approvePayment(payment.id, testAdmin.id);
 
@@ -343,11 +379,12 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
       const episodes = await db.getEpisodesByNovelId(testNovel.id);
       const paidEpisode = episodes.find((e: any) => !e.isFree);
 
+      expect(paidEpisode?.id).toBeGreaterThan(0);
       if (paidEpisode) {
         const hasAccess = await orderService.hasAccessToEpisode(testUser.id, paidEpisode.id);
         // May or may not have access depending on previous tests
         // Just verify the function works
-        expect(typeof hasAccess).toBe("boolean");
+        expect(hasAccess).toBe(false);
       }
     });
   });
@@ -356,41 +393,44 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
 
   describe("Area 8: Coupon and Points Correctness", () => {
     it("should apply coupon at checkout", async () => {
-      const coupon = await db.getCouponByCode("WELCOME20");
+      const coupon = await db.getCouponByCode(fixtureCode);
       expect(coupon).toBeDefined();
 
-      const result = await orderService.validateAndApplyCoupon("WELCOME20", "100.00");
+      const result = await orderService.validateAndApplyCoupon(fixtureCode, "100.00");
       expect(result.discountAmount).toBeDefined();
       expect(parseFloat(result.discountAmount)).toBeGreaterThan(0);
     });
 
     it("should record coupon usage on approval (not checkout)", async () => {
-      const coupon = await db.getCouponByCode("WELCOME20");
+      const coupon = await db.getCouponByCode(fixtureCode);
       const initialUsage = coupon?.usageCount || 0;
 
       const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
       await db.clearCart(cart.id);
       const episodes = await db.getEpisodesByNovelId(testNovel.id);
       const paidEpisode = episodes.find((e: any) => !e.isFree);
 
+      expect(paidEpisode?.id).toBeGreaterThan(0);
       if (paidEpisode) {
         await db.addToCart(cart.id, paidEpisode.id, paidEpisode.novelId, paidEpisode.price.toString());
         const cartItems = await db.getCartItems(cart.id);
 
         // Create order with coupon
-        const order = await orderService.createOrderFromCart(testUser.id, cartItems, "WELCOME20");
+        const order = await orderService.createOrderFromCart(testUser.id, cartItems, fixtureCode);
 
         // Check usage - should NOT be incremented yet
-        const couponAfterCheckout = await db.getCouponByCode("WELCOME20");
+        const couponAfterCheckout = await db.getCouponByCode(fixtureCode);
         expect(couponAfterCheckout?.usageCount).toBe(initialUsage);
 
         // Approve payment
         const payment = await db.getPaymentByOrderId(order.id);
+        expect(payment?.id).toBeGreaterThan(0);
         if (payment) {
           await orderService.approvePayment(payment.id, testAdmin.id);
 
           // Check usage - NOW should be incremented
-          const couponAfterApproval = await db.getCouponByCode("WELCOME20");
+          const couponAfterApproval = await db.getCouponByCode(fixtureCode);
           expect(couponAfterApproval?.usageCount).toBe(initialUsage + 1);
         }
       }
@@ -421,12 +461,15 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
       });
 
       const user2 = await db.getUserByOpenId(user2OpenId);
+      if (!user2) throw Error("Missing second user");
 
       // Add item to user1's cart
       const cart1 = await db.getOrCreateCart(testUser.id);
+      if (!cart1) throw Error("Missing QA cart");
       const episodes = await db.getEpisodesByNovelId(testNovel.id);
       const paidEpisode = episodes.find((e: any) => !e.isFree);
 
+      expect(paidEpisode?.id).toBeGreaterThan(0);
       if (paidEpisode) {
         await db.addToCart(cart1.id, paidEpisode.id, paidEpisode.novelId, paidEpisode.price.toString());
         const items = await db.getCartItems(cart1.id);
@@ -444,9 +487,11 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
     it("should prevent user from accessing other user's orders", async () => {
       // Create order for user1
       const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
       const episodes = await db.getEpisodesByNovelId(testNovel.id);
       const paidEpisode = episodes.find((e: any) => !e.isFree);
 
+      expect(paidEpisode?.id).toBeGreaterThan(0);
       if (paidEpisode) {
         await db.addToCart(cart.id, paidEpisode.id, paidEpisode.novelId, paidEpisode.price.toString());
         const cartItems = await db.getCartItems(cart.id);
@@ -464,15 +509,18 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
   describe("Area 10: Critical Blocker Fixes Verification", () => {
     it("should use correct payment ID lookup (Fix 1.1 & 1.2)", async () => {
       const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
       const episodes = await db.getEpisodesByNovelId(testNovel.id);
       const paidEpisode = episodes.find((e: any) => !e.isFree);
 
+      expect(paidEpisode?.id).toBeGreaterThan(0);
       if (paidEpisode) {
         await db.addToCart(cart.id, paidEpisode.id, paidEpisode.novelId, paidEpisode.price.toString());
         const cartItems = await db.getCartItems(cart.id);
         const order = await orderService.createOrderFromCart(testUser.id, cartItems);
 
         const payment = await db.getPaymentByOrderId(order.id);
+        expect(payment?.id).toBeGreaterThan(0);
         if (payment) {
           // Should find payment by ID
           const foundPayment = await db.getPaymentById(payment.id);
@@ -484,15 +532,18 @@ describe("REGRESSION TEST SUITE - Post Blocker Fixes", () => {
 
     it("should be idempotent on approval (Fix 1.2)", async () => {
       const cart = await db.getOrCreateCart(testUser.id);
+      if (!cart) throw Error("Missing QA cart");
       const episodes = await db.getEpisodesByNovelId(testNovel.id);
       const paidEpisode = episodes.find((e: any) => !e.isFree);
 
+      expect(paidEpisode?.id).toBeGreaterThan(0);
       if (paidEpisode) {
         await db.addToCart(cart.id, paidEpisode.id, paidEpisode.novelId, paidEpisode.price.toString());
         const cartItems = await db.getCartItems(cart.id);
         const order = await orderService.createOrderFromCart(testUser.id, cartItems);
 
         const payment = await db.getPaymentByOrderId(order.id);
+        expect(payment?.id).toBeGreaterThan(0);
         if (payment) {
           // Approve twice
           await orderService.approvePayment(payment.id, testAdmin.id);

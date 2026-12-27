@@ -1,133 +1,144 @@
-import { describe, it, expect } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import ts from "typescript";
+import { resolveAdminAccessState as access } from "../client/src/_core/hooks/adminAccess";
+import { appRouter } from "./routers";
+import * as db from "./db";
+import type { TrpcContext } from "./_core/context";
 
-/**
- * Hook Order Fix Tests
- * 
- * These tests verify that React hooks are called in the correct order
- * on Admin pages, preventing "Rendered more hooks than during the previous render" errors.
- */
+const pages = ["AdminDashboard", "AdminCouponsPage", "AdminBannersPage", "AdminDashboardNew"];
+const layout = readFileSync("client/src/components/AdminLayout.tsx", "utf8");
+const visitor = () => appRouter.createCaller({
+  req: { headers: {} } as TrpcContext["req"], res: {} as TrpcContext["res"],
+  user: null, authSession: null, authSessionExpiresAt: null,
+});
+
+// Inspect component bodies only. Event handlers have independent return paths.
+function inspect(name: string) {
+  const path = "client/src/pages/" + name + ".tsx";
+  const ast = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const component = ast.statements.find((node): node is ts.FunctionDeclaration =>
+    ts.isFunctionDeclaration(node) && node.name?.text === name);
+  if (!component?.body) throw Error("No component " + name);
+  let firstReturn = Infinity;
+  const hooks: ts.CallExpression[] = [];
+  function walk(node: ts.Node) {
+    if (ts.isFunctionLike(node)) return;
+    if (ts.isReturnStatement(node)) firstReturn = Math.min(firstReturn, node.getStart());
+    if (ts.isCallExpression(node) && /(?:^|\.)use[A-Z]/.test(node.expression.getText())) hooks.push(node);
+    ts.forEachChild(node, walk);
+  }
+  walk(component.body);
+  const queries = hooks.filter(h => h.expression.getText().endsWith(".useQuery"));
+  return { firstReturn, hooks, queries };
+}
+function verify(name: string) {
+  const { firstReturn, hooks, queries } = inspect(name);
+  expect(Number.isFinite(firstReturn)).toBe(true);
+  expect(queries.length).toBeGreaterThan(0);
+  expect(hooks.some(h => h.expression.getText() === "useAuth")).toBe(true);
+  for (const hook of hooks) expect(hook.getStart(), hook.getText()).toBeLessThan(firstReturn);
+}
 
 describe("Admin Pages Hook Order", () => {
   it("should declare all hooks before conditional returns", () => {
-    // This is a pattern verification test
-    // The fix ensures that:
-    // 1. useAuth() is called first
-    // 2. useState() hooks are called next
-    // 3. useQuery() hooks are called with enabled flags
-    // 4. useMutation() hooks are called
-    // 5. Auth checks happen AFTER all hooks are declared
-    
-    // Pattern:
-    // const { user, isAuthenticated } = useAuth();
-    // const [state, setState] = useState(...);
-    // const { data } = useQuery(undefined, { enabled: !!user && user.role === "admin" });
-    // const mutation = useMutation(...);
-    // if (!isAuthenticated) return <UnauthorizedUI />;
-    // if (user?.role !== "admin") return <ForbiddenUI />;
-    
-    expect(true).toBe(true);
+    pages.forEach(verify);
   });
 
   it("should use enabled flag on queries instead of conditional returns", () => {
-    // Queries should use: { enabled: !!user && user.role === "admin" }
-    // This prevents queries from running before auth is resolved
-    expect(true).toBe(true);
+    for (const page of pages) {
+      const { queries } = inspect(page);
+      expect(queries.length).toBeGreaterThan(0);
+      for (const q of queries) expect(q.arguments[1]?.getText()).toMatch(/enabled:\s*(?:shouldFetchAdminData|!!user && user.role === "admin"|false)/);
+    }
   });
 
   it("should not call hooks after early returns", () => {
-    // Anti-pattern (WRONG):
-    // if (!isAuthenticated) return <div>Not authenticated</div>;
-    // const { data } = useQuery(); // ❌ Called after early return
-    
-    // Correct pattern:
-    // const { data } = useQuery(undefined, { enabled: !!user && user.role === "admin" });
-    // if (!isAuthenticated) return <div>Not authenticated</div>; // ✓ After all hooks
-    
-    expect(true).toBe(true);
+    for (const name of pages) {
+      const { firstReturn, hooks } = inspect(name);
+      expect(hooks.filter(h => h.getStart() >= firstReturn)).toEqual([]);
+      expect(hooks.length).toBeGreaterThan(1);
+    }
   });
 });
 
 describe("Admin Pages Auth Transitions", () => {
   it("should show loading state while auth is resolving", () => {
-    // When isAuthenticated is undefined/loading, show loading UI
-    // Don't show unauthorized UI until auth is fully resolved
-    expect(true).toBe(true);
+    expect(access({ loading: true, user: null })).toBe("loading");
+    expect(layout).toContain('if (accessState === "loading")');
   });
 
   it("should show unauthorized UI when not authenticated", () => {
-    // When isAuthenticated === false, show login prompt
-    expect(true).toBe(true);
+    expect(access({ loading: false, user: null })).toBe("unauthenticated");
+    expect(layout).toContain('if (accessState === "unauthenticated")');
   });
 
   it("should show forbidden UI when user is not admin", () => {
-    // When isAuthenticated === true but user.role !== "admin", show forbidden message
-    expect(true).toBe(true);
+    expect(access({ loading: false, user: { role: "user" } })).toBe("forbidden");
+    expect(layout).toContain('if (accessState === "forbidden")');
   });
 
   it("should show admin UI when user is authenticated and admin", () => {
-    // When isAuthenticated === true and user.role === "admin", show admin content
-    expect(true).toBe(true);
+    expect(access({ loading: false, user: { role: "admin" } })).toBe("allowed");
+    expect(layout).toContain('accessState==="allowed"');
   });
 });
 
 describe("Admin Pages Query Behavior", () => {
   it("should not fetch data until user is admin", () => {
-    // Queries with enabled: !!user && user.role === "admin"
-    // should not fetch until both conditions are true
-    expect(true).toBe(true);
+    for (const role of ["user", "author"]) expect(access({ loading: false, user: { role } })).toBe("forbidden");
+    expect(inspect("AdminDashboard").queries.every(q => q.arguments[1].getText().includes("enabled: shouldFetchAdminData"))).toBe(true);
   });
 
   it("should refetch data when auth state changes", () => {
-    // When user becomes admin, queries should automatically refetch
-    expect(true).toBe(true);
+    const transitions = [null, { role: "admin" }, null];
+    expect(transitions.map(user => access({ user, loading: false }) === "allowed")).toEqual([false, true, false]);
+    expect(readFileSync("client/src/pages/AdminDashboard.tsx", "utf8")).toContain('resolveAdminAccessState({ loading: authLoading, user, authMeError }) === "allowed"');
   });
 
   it("should handle loading states correctly", () => {
-    // isLoading should reflect query state, not auth state
-    expect(true).toBe(true);
+    expect(access({ loading: true, user: { role: "admin" } })).toBe("loading");
+    expect(access({ loading: false, user: null, authMeError: Error("offline") })).toBe("error");
   });
 });
 
 describe("Admin Pages Fixed", () => {
   it("AdminDashboard should have correct hook order", () => {
-    // Fixed: useAuth, useState, useQuery (with enabled), useMutation, then auth checks
-    expect(true).toBe(true);
+    verify("AdminDashboard");
   });
 
   it("AdminCouponsPage should have correct hook order", () => {
-    // Fixed: useAuth, useState, useQuery (with enabled), useMutation, then auth checks
-    expect(true).toBe(true);
+    verify("AdminCouponsPage");
   });
 
   it("AdminBannersPage should have correct hook order", () => {
-    // Fixed: useAuth, useState, useLocation, useQuery (with enabled), useMutation, then auth checks
-    expect(true).toBe(true);
+    verify("AdminBannersPage");
   });
 
   it("AdminDashboardNew should have correct hook order", () => {
-    // Fixed: useAuth, useLocation, useQuery (with enabled), then auth checks
-    expect(true).toBe(true);
+    verify("AdminDashboardNew");
   });
 });
 
 describe("Core Flow Regression", () => {
-  it("should not break novel browsing", () => {
-    // Core flows should continue to work
-    expect(true).toBe(true);
+  it("should not break novel browsing", async () => {
+    const list = vi.spyOn(db, "getAllNovels").mockResolvedValue([]);
+    try {
+      await expect(visitor().novels.list()).resolves.toEqual([]);
+      expect(list).toHaveBeenCalledOnce();
+    } finally { list.mockRestore(); }
   });
 
-  it("should not break order/payment logic", () => {
-    // Core flows should continue to work
-    expect(true).toBe(true);
+  it("should not break order/payment logic", async () => {
+    await expect(visitor().orders.list()).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(visitor().orders.detail({ orderId: 1 })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
   });
 
-  it("should not break user authentication", () => {
-    // Core flows should continue to work
-    expect(true).toBe(true);
+  it("should not break user authentication", async () => {
+    await expect(visitor().auth.me()).resolves.toBeNull();
   });
 
-  it("should not break My Novels access", () => {
-    // Core flows should continue to work
-    expect(true).toBe(true);
+  it("should not break My Novels access", async () => {
+    await expect(visitor().myNovels.list()).rejects.toMatchObject({ code: "UNAUTHORIZED" });
   });
 });

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import * as dbHelpers from "./db";
-import { getDb } from "./db";
+import { ensureVerifiedTestDb } from "./test-helpers/testDb";
 import { appRouter } from "./routers";
 import type { TrpcContext } from "./_core/context";
 import { computeContentFlags, resolveSaleMode, normalizeEpisodeRange } from "./services/readerService";
@@ -21,9 +21,7 @@ import { computeContentFlags, resolveSaleMode, normalizeEpisodeRange } from "./s
  *    run unconditionally - no DB required, so they always provide real signal.
  * 2. End-to-end tests exercise the actual tRPC procedures (novels.episodes,
  *    reader.getEpisode, reader.getProgress/saveProgress) via appRouter.createCaller,
- *    following the existing repo convention (see server/tests/download.test.ts)
- *    of guarding on `if (!db) return` so they no-op cleanly in environments
- *    without a live DATABASE_URL, but run for real wherever one is configured.
+ *    using the verified disposable DB. Missing DB setup is an error.
  */
 
 function makeUserContext(userId: number, role: "user" | "admin" = "user"): TrpcContext {
@@ -39,6 +37,8 @@ function makeUserContext(userId: number, role: "user" | "admin" = "user"): TrpcC
       updatedAt: new Date(),
       lastSignedIn: new Date(),
     } as TrpcContext["user"],
+    authSession: null,
+    authSessionExpiresAt: null,
     req: { protocol: "https", headers: {} } as TrpcContext["req"],
     res: {} as TrpcContext["res"],
   };
@@ -131,8 +131,7 @@ describe("Hybrid Access - end-to-end (Cases A-E, requires a live DATABASE_URL)",
   const plaintextContent = "บทที่ 1\n\nเนื้อเรื่องทดสอบสำหรับ hybrid access regression suite";
 
   beforeEach(async () => {
-    const db = await getDb();
-    if (!db) return;
+    await ensureVerifiedTestDb();
 
     const ts = Date.now();
 
@@ -208,10 +207,10 @@ describe("Hybrid Access - end-to-end (Cases A-E, requires a live DATABASE_URL)",
     // Buyer purchases episodes A, B, C (order-based / legacy purchase path)
     // but never purchases D - D exists purely to prove unpurchased users
     // never receive content/fileUrl regardless of what the episode has.
-    const { generateOrderNumber } = await import("./services/orderService");
     for (const episodeId of [legacyFileOnlyEpisodeId, plaintextOnlyEpisodeId, hybridEpisodeId]) {
       const order: any = await dbHelpers.createOrder({
-        orderNumber: generateOrderNumber(),
+        discountAmount: "0.00",
+        pointsDiscountAmount: "0.00",
         userId: buyerUserId,
         subtotal: "99.00",
         totalAmount: "99.00",
@@ -221,9 +220,6 @@ describe("Hybrid Access - end-to-end (Cases A-E, requires a live DATABASE_URL)",
   });
 
   it("Case A: legacy fileUrl only - buyer sees hasLegacyFile + fileUrl, no content required", async () => {
-    const db = await getDb();
-    if (!db) return;
-
     const caller = appRouter.createCaller(makeUserContext(buyerUserId));
 
     const list = await caller.novels.episodes({ novelId });
@@ -248,9 +244,6 @@ describe("Hybrid Access - end-to-end (Cases A-E, requires a live DATABASE_URL)",
   });
 
   it("Case B: plaintext content only - buyer sees hasContent + content, no fileUrl", async () => {
-    const db = await getDb();
-    if (!db) return;
-
     const caller = appRouter.createCaller(makeUserContext(buyerUserId));
 
     const list = await caller.novels.episodes({ novelId });
@@ -269,9 +262,6 @@ describe("Hybrid Access - end-to-end (Cases A-E, requires a live DATABASE_URL)",
   });
 
   it("Case C: hybrid fileUrl + content - buyer sees both, gets content and fileUrl", async () => {
-    const db = await getDb();
-    if (!db) return;
-
     const caller = appRouter.createCaller(makeUserContext(buyerUserId));
 
     const list = await caller.novels.episodes({ novelId });
@@ -290,9 +280,6 @@ describe("Hybrid Access - end-to-end (Cases A-E, requires a live DATABASE_URL)",
   });
 
   it("Case D: unpurchased user never receives content or fileUrl for any hybrid episode", async () => {
-    const db = await getDb();
-    if (!db) return;
-
     const caller = appRouter.createCaller(makeUserContext(strangerUserId));
 
     const list = await caller.novels.episodes({ novelId });
@@ -316,9 +303,6 @@ describe("Hybrid Access - end-to-end (Cases A-E, requires a live DATABASE_URL)",
   });
 
   it("Case E: reading progress is denied without access, allowed with access", async () => {
-    const db = await getDb();
-    if (!db) return;
-
     const strangerCaller = appRouter.createCaller(makeUserContext(strangerUserId));
 
     const progress = await strangerCaller.reader.getProgress({ episodeId: hybridEpisodeId });

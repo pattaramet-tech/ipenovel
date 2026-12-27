@@ -308,7 +308,10 @@ describe("validateExportPackage", () => {
   });
 
   it("accepts a valid package", () => {
-    validateExportPackage(makePackage());
+    const pkg = makePackage();
+    const before = structuredClone(pkg);
+    expect(() => validateExportPackage(pkg)).not.toThrow();
+    expect(pkg).toStrictEqual(before);
   });
 });
 

@@ -195,6 +195,10 @@ const privatePath = process.env.MERCHANT_QR_FIXTURE_FILE;
 describe.skipIf(!privatePath)("private user-provided K SHOP fixtures", () => {
   it("matches the bank-app sample byte for byte and independently decodes both images", async () => {
     const real = JSON.parse(readFileSync(privatePath!, "utf8"));
+    // Reject accidental reuse of the committed synthetic sample. Never log payloads.
+    expect(typeof real.template === "string" && typeof real.oneBaht === "string").toBe(true);
+    expect(real.template !== fixture.template && real.oneBaht !== fixture.oneBaht).toBe(true);
+    expect(real.template !== real.oneBaht).toBe(true);
     const qr = await generateMerchantQr(real.template, 100);
     // Boolean comparisons keep merchant identifiers out of assertion logs.
     expect(qr.payload === real.oneBaht).toBe(true);

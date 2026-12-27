@@ -1,28 +1,18 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, afterAll } from "vitest";
 import * as db from "./db";
-import { getDb } from "./db";
+import { catalogFixture } from "./test-helpers/qaCatalogFixture";
+
+const catalog = catalogFixture();
+afterAll(catalog.dispose);
+
 
 describe("Novel Status Refactoring Verification", () => {
   let testNovelId: number;
 
-  beforeAll(async () => {
-    // Clean up any existing test data
-    const database = await getDb();
-    if (database) {
-      await database.execute(`DELETE FROM novels WHERE title LIKE 'Test%Status%'`);
-    }
-  });
 
-  afterAll(async () => {
-    // Clean up test data
-    const database = await getDb();
-    if (database) {
-      await database.execute(`DELETE FROM novels WHERE title LIKE 'Test%Status%'`);
-    }
-  });
 
   it("should create new novel with default statuses: published + ongoing", async () => {
-    const result = await db.createNovel({
+    const result = await catalog.create({
       title: "Test Novel - Default Status",
       author: "Test Author",
       description: "Test description",
@@ -38,7 +28,7 @@ describe("Novel Status Refactoring Verification", () => {
   });
 
   it("should create novel with explicit statuses", async () => {
-    const result = await db.createNovel({
+    const result = await catalog.create({
       title: "Test Novel - Explicit Status",
       author: "Test Author",
       publicationStatus: "archived",
@@ -56,7 +46,7 @@ describe("Novel Status Refactoring Verification", () => {
   });
 
   it("should update novel publication status independently", async () => {
-    const result = await db.createNovel({
+    const result = await catalog.create({
       title: "Test Novel - Update Publication",
     });
 
@@ -71,7 +61,7 @@ describe("Novel Status Refactoring Verification", () => {
   });
 
   it("should update novel story status independently", async () => {
-    const result = await db.createNovel({
+    const result = await catalog.create({
       title: "Test Novel - Update Story",
     });
 
@@ -87,13 +77,13 @@ describe("Novel Status Refactoring Verification", () => {
 
   it("should hide archived novels from public queries", async () => {
     // Create published novel
-    const publishedId = await db.createNovel({
+    const publishedId = await catalog.create({
       title: "Test Novel - Published Public",
       publicationStatus: "published",
     });
 
     // Create archived novel
-    const archivedId = await db.createNovel({
+    const archivedId = await catalog.create({
       title: "Test Novel - Archived Public",
       publicationStatus: "archived",
     });
@@ -113,21 +103,23 @@ describe("Novel Status Refactoring Verification", () => {
 
   it("should show published novels regardless of story status", async () => {
     // Create published + ongoing
-    const ongoingId = await db.createNovel({
+    const ongoingId = await catalog.create({
       title: "Test Novel - Published Ongoing",
       publicationStatus: "published",
       storyStatus: "ongoing",
     });
 
     // Create published + finished
-    const finishedId = await db.createNovel({
+    const finishedId = await catalog.create({
       title: "Test Novel - Published Finished",
       publicationStatus: "published",
       storyStatus: "finished",
     });
 
     // Get popular novels (public query)
-    const popular = await db.getPopularNovels(10);
+    // Request the whole top-ten pool so sampling cannot omit an eligible fixture.
+    const popular = await db.getPopularNovels(10, 10);
+    expect(popular.length).toBeLessThanOrEqual(10);
     const ongoingNovel = popular.find((n: any) => n.id === ongoingId);
     const finishedNovel = popular.find((n: any) => n.id === finishedId);
 
@@ -141,14 +133,14 @@ describe("Novel Status Refactoring Verification", () => {
 
   it("should hide archived novels regardless of story status", async () => {
     // Create archived + ongoing
-    const archivedOngoingId = await db.createNovel({
+    const archivedOngoingId = await catalog.create({
       title: "Test Novel - Archived Ongoing",
       publicationStatus: "archived",
       storyStatus: "ongoing",
     });
 
     // Create archived + finished
-    const archivedFinishedId = await db.createNovel({
+    const archivedFinishedId = await catalog.create({
       title: "Test Novel - Archived Finished",
       publicationStatus: "archived",
       storyStatus: "finished",
@@ -168,7 +160,7 @@ describe("Novel Status Refactoring Verification", () => {
   });
 
   it("should allow admin to access archived novels via publicOnly=false", async () => {
-    const archivedId = await db.createNovel({
+    const archivedId = await catalog.create({
       title: "Test Novel - Admin Access Archived",
       publicationStatus: "archived",
     });
@@ -187,7 +179,7 @@ describe("Novel Status Refactoring Verification", () => {
   });
 
   it("should preserve story status when changing publication status", async () => {
-    const novelId = await db.createNovel({
+    const novelId = await catalog.create({
       title: "Test Novel - Preserve Story Status",
       storyStatus: "finished",
     });
@@ -204,7 +196,7 @@ describe("Novel Status Refactoring Verification", () => {
   });
 
   it("should preserve publication status when changing story status", async () => {
-    const novelId = await db.createNovel({
+    const novelId = await catalog.create({
       title: "Test Novel - Preserve Publication Status",
       publicationStatus: "archived",
     });

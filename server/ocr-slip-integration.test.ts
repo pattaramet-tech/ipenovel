@@ -1,6 +1,25 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, afterAll, beforeAll, vi } from "vitest";
 import { extractSlipData, verifySlipData, type OrderPaymentContext } from "./ocr-slip-verification";
 import { getReviewReasonDescription } from "./ocr-slip-integration";
+
+/**
+ * The slip parser keeps only a transaction date that is neither in the future
+ * nor more than 90 real days old (buildDate in ocr-slip-verification.ts), so
+ * the slips below - dated 06/04/2569, the day of their payments - stop parsing
+ * once wall-clock time moves past that window. The clock is therefore pinned to
+ * that same day, after every slip time in this file, so every date stays
+ * exactly as written on any day the suite runs. Only Date is faked - nothing
+ * here schedules a timer.
+ */
+const PINNED_NOW = new Date(2026, 3, 6, 14, 10, 0); // 2026-04-06 14:10, local time
+
+beforeAll(() => {
+  vi.useFakeTimers({ toFake: ["Date"], now: PINNED_NOW });
+});
+
+afterAll(() => {
+  vi.useRealTimers();
+});
 
 describe("OCR Slip Integration - Core Logic", () => {
   describe("Auto-Approval Scenarios", () => {

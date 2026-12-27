@@ -3,11 +3,24 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { createTestNovel, createTestEpisode } from "../test-helpers/fixtures";
+import { ensureVerifiedTestDb } from "../test-helpers/testDb";
 import * as db from "../db";
 import * as orderService from "../services/orderService";
 import { generateOrderNumber, calculatePointsEarned, formatEpisodeNumber } from "../../shared/validation";
 
 describe("Phase 1-2: Core Features", () => {
+  let fixtureId: number;
+  async function fixtureNovels() {
+    if (!fixtureId) {
+      await ensureVerifiedTestDb();
+      fixtureId = (await createTestNovel()).id;
+      await createTestEpisode(fixtureId, { price: "99.00" });
+    }
+    const novel = await db.getNovelById(fixtureId);
+    if (!novel) throw Error("Missing paid-episode fixture");
+    return [novel];
+  }
   // ============ VALIDATION HELPERS ============
 
   describe("Validation Helpers", () => {
@@ -70,8 +83,7 @@ describe("Phase 1-2: Core Features", () => {
   // ============ NOVELS & EPISODES ============
 
   describe("Novels and Episodes", () => {
-    let novelId: number;
-    let episodeId: number;
+
 
     it("should retrieve all novels", async () => {
       const novels = await db.getAllNovels();
@@ -79,27 +91,19 @@ describe("Phase 1-2: Core Features", () => {
     });
 
     it("should create and retrieve a novel", async () => {
-      // This assumes novels are seeded or created via admin
-      const novels = await db.getAllNovels();
-      if (novels.length > 0) {
-        novelId = novels[0].id;
-        const novel = await db.getNovelById(novelId);
-        expect(novel?.id).toBe(novelId);
-      }
+      const [fixture] = await fixtureNovels();
+      const novel = await db.getNovelById(fixture.id);
+      expect(novel?.id).toBe(fixture.id);
     });
 
     it("should retrieve episodes by novel", async () => {
-      if (novelId) {
-        const episodes = await db.getEpisodesByNovelId(novelId);
-        expect(Array.isArray(episodes)).toBe(true);
-
-        if (episodes.length > 0) {
-          episodeId = episodes[0].id;
-          const episode = await db.getEpisodeById(episodeId);
-          expect(episode?.id).toBe(episodeId);
-          expect(episode?.novelId).toBe(novelId);
-        }
-      }
+      const [fixture] = await fixtureNovels();
+      const episodes = await db.getEpisodesByNovelId(fixture.id);
+      expect(Array.isArray(episodes)).toBe(true);
+      expect(episodes).toHaveLength(1);
+      const episode = await db.getEpisodeById(episodes[0].id);
+      expect(episode?.id).toBe(episodes[0].id);
+      expect(episode?.novelId).toBe(fixture.id);
     });
 
     it("should retrieve categories", async () => {
@@ -108,10 +112,9 @@ describe("Phase 1-2: Core Features", () => {
     });
 
     it("should retrieve categories by novel", async () => {
-      if (novelId) {
-        const categories = await db.getCategoriesByNovelId(novelId);
-        expect(Array.isArray(categories)).toBe(true);
-      }
+      const [fixture] = await fixtureNovels();
+      const categories = await db.getCategoriesByNovelId(fixture.id);
+      expect(Array.isArray(categories)).toBe(true);
     });
   });
 
@@ -135,14 +138,12 @@ describe("Phase 1-2: Core Features", () => {
       userId = user.id;
 
       // Get a paid episode
-      const novels = await db.getAllNovels();
-      if (novels.length > 0) {
-        const episodes = await db.getEpisodesByNovelId(novels[0].id);
-        const paidEpisode = episodes.find((e) => !e.isFree);
-        if (paidEpisode) {
-          episodeId = paidEpisode.id;
-        }
-      }
+      const novels = await fixtureNovels();
+      if (novels.length === 0) throw Error("Missing checkout fixture: novels.length > 0");
+      const episodes = await db.getEpisodesByNovelId(novels[0].id);
+      const paidEpisode = episodes.find((e) => !e.isFree);
+      if (!paidEpisode) throw Error("Missing checkout fixture: paidEpisode");
+      episodeId = paidEpisode.id;
     });
 
     it("should create or get cart for user", async () => {
@@ -153,60 +154,45 @@ describe("Phase 1-2: Core Features", () => {
     });
 
     it("should add item to cart", async () => {
-      if (episodeId && cartId) {
-        const episode = await db.getEpisodeById(episodeId);
-        if (episode) {
-          await db.addToCart(cartId, episodeId, episode.novelId, episode.price.toString());
-          const items = await db.getCartItems(cartId);
-          expect(items.length).toBeGreaterThan(0);
-          expect(items.some((i) => i.episodeId === episodeId)).toBe(true);
-        }
-      }
+      if (!episodeId || !cartId) throw Error("Missing checkout fixture: episodeId && cartId");
+      const episode = await db.getEpisodeById(episodeId);
+      if (!episode) throw Error("Missing checkout fixture: episode");
+      await db.addToCart(cartId, episodeId, episode.novelId, episode.price.toString());
+      const items = await db.getCartItems(cartId);
+      expect(items.length).toBeGreaterThan(0);
+      expect(items.some((i: { episodeId: number }) => i.episodeId === episodeId)).toBe(true);
     });
 
     it("should retrieve cart items", async () => {
-      if (cartId) {
-        const items = await db.getCartItems(cartId);
-        expect(Array.isArray(items)).toBe(true);
-      }
+      if (!cartId) throw Error("Missing checkout fixture: cartId");
+      const items = await db.getCartItems(cartId);
+      expect(Array.isArray(items)).toBe(true);
     });
 
     it("should prevent duplicate items in cart", async () => {
-      if (episodeId && cartId) {
-        const episode = await db.getEpisodeById(episodeId);
-        if (episode) {
-          // Try to add same episode again - should fail or be prevented
-          try {
-            await db.addToCart(cartId, episodeId, episode.novelId, episode.price.toString());
-            const items = await db.getCartItems(cartId);
-            // Count occurrences of this episode
-            const count = items.filter((i) => i.episodeId === episodeId).length;
-            expect(count).toBe(1); // Should still be only 1
-          } catch (error) {
-            // Expected to fail due to unique constraint
-            expect(error).toBeDefined();
-          }
-        }
-      }
+      if (!episodeId || !cartId) throw Error("Missing checkout fixture: episodeId && cartId");
+      const episode = await db.getEpisodeById(episodeId);
+      if (!episode) throw Error("Missing checkout fixture: episode");
+      await expect(db.addToCart(cartId, episodeId, episode.novelId, episode.price.toString()))
+        .rejects.toMatchObject({ cause: { code: "ER_DUP_ENTRY" } });
+      const items = await db.getCartItems(cartId);
+      expect(items.filter((i: { episodeId: number }) => i.episodeId === episodeId)).toHaveLength(1);
     });
 
     it("should remove item from cart", async () => {
-      if (cartId) {
-        const items = await db.getCartItems(cartId);
-        if (items.length > 0) {
-          await db.removeFromCart(items[0].id);
-          const remainingItems = await db.getCartItems(cartId);
-          expect(remainingItems.length).toBeLessThan(items.length);
-        }
-      }
+      if (!cartId) throw Error("Missing checkout fixture: cartId");
+      const items = await db.getCartItems(cartId);
+      if (items.length === 0) throw Error("Missing checkout fixture: items.length > 0");
+      await db.removeFromCart(items[0].id);
+      const remainingItems = await db.getCartItems(cartId);
+      expect(remainingItems.length).toBeLessThan(items.length);
     });
 
     it("should clear cart", async () => {
-      if (cartId) {
-        await db.clearCart(cartId);
-        const items = await db.getCartItems(cartId);
-        expect(items.length).toBe(0);
-      }
+      if (!cartId) throw Error("Missing checkout fixture: cartId");
+      await db.clearCart(cartId);
+      const items = await db.getCartItems(cartId);
+      expect(items.length).toBe(0);
     });
   });
 
@@ -225,17 +211,15 @@ describe("Phase 1-2: Core Features", () => {
       if (!user) throw new Error("User not created");
 
       // Get a paid episode
-      const novels = await db.getAllNovels();
-      if (novels.length > 0) {
-        const episodes = await db.getEpisodesByNovelId(novels[0].id);
-        if (episodes.length > 0) {
-          const episodeId = episodes[0].id;
+      const novels = await fixtureNovels();
+      if (novels.length === 0) throw Error("Missing checkout fixture: novels.length > 0");
+      const episodes = await db.getEpisodesByNovelId(novels[0].id);
+      if (episodes.length === 0) throw Error("Missing checkout fixture: episodes.length > 0");
+      const episodeId = episodes[0].id;
 
-          // Should not be purchased initially
-          const isPurchased = await orderService.isEpisodeAlreadyPurchased(user.id, episodeId);
-          expect(isPurchased).toBe(false);
-        }
-      }
+      // Should not be purchased initially
+      const isPurchased = await orderService.isEpisodeAlreadyPurchased(user.id, episodeId);
+      expect(isPurchased).toBe(false);
     });
 
     it("should check access to episode", async () => {
@@ -250,16 +234,14 @@ describe("Phase 1-2: Core Features", () => {
       if (!user) throw new Error("User not created");
 
       // Get a paid episode
-      const novels = await db.getAllNovels();
-      if (novels.length > 0) {
-        const episodes = await db.getEpisodesByNovelId(novels[0].id);
-        const paidEpisode = episodes.find(e => !e.isFree);
-        if (paidEpisode) {
-          // Should not have access initially
-          const hasAccess = await orderService.hasAccessToEpisode(user.id, paidEpisode.id);
-          expect(hasAccess).toBe(false);
-        }
-      }
+      const novels = await fixtureNovels();
+      if (novels.length === 0) throw Error("Missing checkout fixture: novels.length > 0");
+      const episodes = await db.getEpisodesByNovelId(novels[0].id);
+      const paidEpisode = episodes.find(e => !e.isFree);
+      if (!paidEpisode) throw Error("Missing checkout fixture: paidEpisode");
+      // Should not have access initially
+      const hasAccess = await orderService.hasAccessToEpisode(user.id, paidEpisode.id);
+      expect(hasAccess).toBe(false);
     });
   });
 
@@ -278,26 +260,25 @@ describe("Phase 1-2: Core Features", () => {
       if (!user) throw new Error("User not created");
 
       // Get a paid episode and add to cart
-      const novels = await db.getAllNovels();
-      if (novels.length > 0) {
-        const episodes = await db.getEpisodesByNovelId(novels[0].id);
-        const paidEpisode = episodes.find((e) => !e.isFree);
+      const novels = await fixtureNovels();
+      if (novels.length === 0) throw Error("Missing checkout fixture: novels.length > 0");
+      const episodes = await db.getEpisodesByNovelId(novels[0].id);
+      const paidEpisode = episodes.find((e) => !e.isFree);
 
-        if (paidEpisode) {
-          const cart = await db.getOrCreateCart(user.id);
-          await db.addToCart(cart!.id, paidEpisode.id, paidEpisode.novelId, paidEpisode.price.toString());
+      if (!paidEpisode) throw Error("Missing checkout fixture: paidEpisode");
+      const cart = await db.getOrCreateCart(user.id);
+      await db.addToCart(cart!.id, paidEpisode.id, paidEpisode.novelId, paidEpisode.price.toString());
 
-          const cartItems = await db.getCartItems(cart!.id);
-          expect(cartItems.length).toBeGreaterThan(0);
+      const cartItems = await db.getCartItems(cart!.id);
+      expect(cartItems.length).toBeGreaterThan(0);
 
-          // Create order from cart
-          const order = await orderService.createOrderFromCart(user.id, cartItems);
-          expect(order).toBeDefined();
-          expect(order.orderNumber).toMatch(/^\d{11}$/);
-          expect(order.orderId).toBeDefined();
-          expect(order.totalAmount).toBeDefined();
-        }
-      }
+      // Create order from cart
+      const order = await orderService.createOrderFromCart(String(user.id), cartItems);
+      expect(order).toBeDefined();
+      expect(order.orderNumber).toMatch(/^\d{11}$/);
+      expect(order.id).toBeGreaterThan(0);
+      expect((await db.getOrderById(order.id))?.userId).toBe(user.id);
+      expect(order.totalAmount).toBeDefined();
     });
 
     it("should retrieve user orders", async () => {

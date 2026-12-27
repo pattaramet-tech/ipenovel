@@ -1,5 +1,9 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterAll } from "vitest";
 import * as db from "./db";
+import { catalogFixture } from "./test-helpers/qaCatalogFixture";
+
+const catalog = catalogFixture();
+afterAll(catalog.dispose);
 
 describe("Novel Cover Upload", () => {
   describe("File validation", () => {
@@ -96,7 +100,7 @@ describe("Novel Cover Upload", () => {
         storyStatus: "ongoing" as const,
       };
 
-      const result = await db.createNovel(novelData);
+      const result = await catalog.readBack(novelData);
       expect(result).toBeDefined();
       expect(result.id).toBeGreaterThan(0);
       expect(result.title).toBe("Test Novel Cover");
@@ -112,7 +116,7 @@ describe("Novel Cover Upload", () => {
         storyStatus: "ongoing" as const,
       };
 
-      const novel = await db.createNovel(novelData);
+      const novel = await catalog.readBack(novelData);
       const newCoverUrl = "https://example.com/new-cover.jpg";
 
       await db.updateNovel(novel.id, { coverImageUrl: newCoverUrl });
@@ -130,7 +134,7 @@ describe("Novel Cover Upload", () => {
         storyStatus: "ongoing" as const,
       };
 
-      const novel = await db.createNovel(novelData);
+      const novel = await catalog.readBack(novelData);
       const originalCover = novel.coverImageUrl;
 
       await db.updateNovel(novel.id, { description: "Updated description" });
@@ -148,7 +152,7 @@ describe("Novel Cover Upload", () => {
         storyStatus: "ongoing" as const,
       };
 
-      const novel = await db.createNovel(novelData);
+      const novel = await catalog.readBack(novelData);
       expect(novel.coverImageUrl).toBe("https://example.com/cover.jpg");
 
       await db.updateNovel(novel.id, { coverImageUrl: "" });
@@ -165,21 +169,25 @@ describe("Novel Cover Upload", () => {
         storyStatus: "ongoing" as const,
       };
 
+      // No cover on the input or insert receipt. The stored default is an empty string.
       const result = await db.createNovel(novelData);
       expect(result).toBeDefined();
       expect(result.id).toBeGreaterThan(0);
       expect(result.coverImageUrl).toBeUndefined();
+      const stored = await db.getNovelById(result.id, false);
+      expect(stored?.coverImageUrl).toBe("");
+      await db.deleteNovel(result.id);
     });
 
     it("should handle multiple novels with different covers", async () => {
-      const novel1 = await db.createNovel({
+      const novel1 = await catalog.readBack({
         title: "Test Novel 1",
         coverImageUrl: "https://example.com/cover1.jpg",
         publicationStatus: "published" as const,
         storyStatus: "ongoing" as const,
       });
 
-      const novel2 = await db.createNovel({
+      const novel2 = await catalog.readBack({
         title: "Test Novel 2",
         coverImageUrl: "https://example.com/cover2.jpg",
         publicationStatus: "published" as const,

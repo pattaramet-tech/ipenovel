@@ -1,3 +1,7 @@
+import { novels } from "../drizzle/schema";
+import { eq } from "drizzle-orm";
+import { createTestUser } from "./test-helpers/fixtures";
+import { ensureVerifiedTestDb } from "./test-helpers/testDb";
 import { describe, it, expect } from "vitest";
 import * as db from "./db";
 
@@ -8,11 +12,34 @@ describe("Bulk Upload - Validation", () => {
       { title: `Valid Title ${Date.now()}` },
     ];
 
-    const result = await db.bulkCreateNovels(rows);
+    await ensureVerifiedTestDb();
+    const author = await createTestUser({ role: "author" });
+    const result = await db.bulkCreateNovels(rows, { userId: author.id });
+    expect(result.errors.map(row => row.error)).toEqual(["Title is required"]);
+    expect(result.success).toHaveLength(1);
+    expect(result.errors).toHaveLength(1);
 
     expect(result.success.length).toBeGreaterThanOrEqual(1);
     expect(result.errors.length).toBeGreaterThan(0);
     expect(result.errors[0].error).toContain("Title is required");
+    expect(result.errors[0].rowIndex).toBe(0);
+    const created = result.success[0];
+    expect(created.rowIndex).toBe(1);
+    expect(Number.isSafeInteger(created.novelId)).toBe(true);
+    expect(created.novelId).toBeGreaterThan(0);
+    const conn = await ensureVerifiedTestDb();
+    const persisted = await conn.select().from(novels).where(eq(novels.authorUserId, author.id));
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0]).toMatchObject({ id: created.novelId, title: rows[1].title, authorUserId: author.id });
+    expect(persisted[0].author).toBe((await db.getUserByOpenId(author.openId))?.name);
+  });
+
+  it("rejects a reader before inserting a novel even when the title is valid", async () => {
+    const conn = await ensureVerifiedTestDb();
+    const reader = await createTestUser({ role: "user" });
+    const title = "QA denied " + reader.id;
+    await expect(db.bulkCreateNovels([{ title }], { userId: reader.id })).rejects.toMatchObject({ statusCode: 403 });
+    expect(await conn.select().from(novels).where(eq(novels.title, title))).toEqual([]);
   });
 
   it("should validate episode CSV - missing required fields", async () => {
@@ -112,11 +139,11 @@ describe("Free Episode Behavior", () => {
     });
 
     // createEpisode returns raw drizzle result - get insertId from [0] or direct
-    const freeEpisodeId = (freeResult as any)[0]?.insertId ?? (freeResult as any).insertId;
+    const freeEpisodeId = freeResult.id;
     const freeEpisode = await db.getEpisodeById(freeEpisodeId);
 
     expect(freeEpisode?.isFree).toBe(true);
-    expect(freeEpisode?.price).toBe("0");
+    expect(freeEpisode?.price).toBe("0.00");
   });
 
   it("should mark episodes as paid when price > 0", async () => {
@@ -141,10 +168,10 @@ describe("Free Episode Behavior", () => {
       fileUrl: "https://example.com/paid.pdf",
     });
 
-    const paidEpisodeId = (paidResult as any)[0]?.insertId ?? (paidResult as any).insertId;
+    const paidEpisodeId = paidResult.id;
     const paidEpisode = await db.getEpisodeById(paidEpisodeId);
 
     expect(paidEpisode?.isFree).toBe(false);
-    expect(paidEpisode?.price).toBe("99");
+    expect(paidEpisode?.price).toBe("99.00");
   });
 });

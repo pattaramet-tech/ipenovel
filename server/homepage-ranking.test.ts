@@ -1,5 +1,7 @@
+import { createTestUser, createTestOrder } from "./test-helpers/fixtures";
+import { ensureVerifiedTestDb } from "./test-helpers/testDb";
 import { describe, it, expect } from "vitest";
-import { getDb } from "./db";
+
 import * as dbHelpers from "./db";
 
 /**
@@ -18,15 +20,18 @@ import * as dbHelpers from "./db";
  * - output shape (field set) is unchanged across all 4 ranking functions
  * - archived novels and unpublished episodes never leak into any section
  *
- * Requires a live DATABASE_URL - guarded with `if (!db) return` like every
- * other DB-integration test in this repo, so this is a genuine no-op (not
- * a false pass) in sandboxes without one.
+ * Uses the verified temporary database and independent accounts.
  */
+
+async function purchaseForRanking(novelId: number, episodeId: number) {
+  const buyer = await createTestUser();
+  const order = await createTestOrder(buyer.id);
+  await dbHelpers.createPurchase(buyer.id, novelId, episodeId, order.id);
+}
 
 describe("Homepage ranking functions (Phase 3 characterization)", () => {
   it("getPopularNovels: only published novels, correct purchase/wishlist counts, zero for novels with none, id tie-breaker", async () => {
-    const db = await getDb();
-    if (!db) return;
+    await ensureVerifiedTestDb();
 
     const ts = Date.now();
     const popular: any = await dbHelpers.createNovel({
@@ -58,7 +63,7 @@ describe("Homepage ranking functions (Phase 3 characterization)", () => {
     });
 
     // 2 distinct purchasers for `popular`, 0 for `quiet`.
-    await dbHelpers.createPurchase(900001, popular.id, episode.id, 700001);
+    await purchaseForRanking(popular.id, episode.id);
     const episode2: any = await dbHelpers.createEpisode({
       novelId: popular.id,
       episodeNumber: "2",
@@ -67,8 +72,8 @@ describe("Homepage ranking functions (Phase 3 characterization)", () => {
       isFree: true,
       isPublished: true,
     });
-    await dbHelpers.createPurchase(900002, popular.id, episode2.id, 700002);
-    await dbHelpers.addToWishlist(900003, popular.id);
+    await purchaseForRanking(popular.id, episode2.id);
+    await dbHelpers.addToWishlist((await createTestUser()).id, popular.id);
 
     const results = await dbHelpers.getPopularNovels(50, 50);
     const ids = results.map((n: any) => n.id);
@@ -93,8 +98,7 @@ describe("Homepage ranking functions (Phase 3 characterization)", () => {
   });
 
   it("getNewNovels/getFreeNovels/getFinishedNovels: only published, counts always 0 (never null), never exceed limit, correct shape", async () => {
-    const db = await getDb();
-    if (!db) return;
+    await ensureVerifiedTestDb();
 
     const ts = Date.now();
     const published: any = await dbHelpers.createNovel({
@@ -124,8 +128,8 @@ describe("Homepage ranking functions (Phase 3 characterization)", () => {
     // getFreeNovels/getFinishedNovels' counts (those fields are always 0
     // now that the unused subqueries were removed) or their ordering
     // (createdAt-only).
-    await dbHelpers.createPurchase(900010, published.id, freeEpisode.id, 700010);
-    await dbHelpers.addToWishlist(900011, published.id);
+    await purchaseForRanking(published.id, freeEpisode.id);
+    await dbHelpers.addToWishlist((await createTestUser()).id, published.id);
 
     const newNovels = await dbHelpers.getNewNovels(5);
     const newIds = newNovels.map((n: any) => n.id);
@@ -155,8 +159,7 @@ describe("Homepage ranking functions (Phase 3 characterization)", () => {
   });
 
   it("getFreeNovels excludes a published novel with zero free episodes", async () => {
-    const db = await getDb();
-    if (!db) return;
+    await ensureVerifiedTestDb();
 
     const ts = Date.now();
     const noFreeEpisodes: any = await dbHelpers.createNovel({
@@ -179,8 +182,7 @@ describe("Homepage ranking functions (Phase 3 characterization)", () => {
   });
 
   it("getLatestEpisodes: excludes an unpublished episode and an episode belonging to an archived novel (bug fix)", async () => {
-    const db = await getDb();
-    if (!db) return;
+    await ensureVerifiedTestDb();
 
     const ts = Date.now();
     const publishedNovel: any = await dbHelpers.createNovel({

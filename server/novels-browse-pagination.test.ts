@@ -394,7 +394,7 @@ describe("getBrowseCatalog - pagination correctness (DB required, isolated fixtu
     expect(free.items[0].displayUpdatedAt.getTime()).toBe(freeEpisodePublishedAt.getTime());
   });
 
-  describe.skipIf(!process.env.DATABASE_URL)("freeEpisodeCount on catalog cards", () => {
+  describe.skipIf(!process.env.DATABASE_URL && !process.env.TEST_DATABASE_URL)("freeEpisodeCount on catalog cards", () => {
     // An uncorrelated EXISTS returns the same value for every novel.
     // Check both values in a single result so unrelated rows cannot mask the bug.
     type Card = { id: number; freeEpisodeCount: number };

@@ -1,0 +1,118 @@
+import { resolve, relative } from "node:path";
+import { evaluateQaGate, buildCasesDocument } from "./qaGate.mjs";
+import { dbCases, financial, legacy, repeated, scratch } from "./qaProjects.mjs";
+
+import { readFileSync } from "node:fs";
+import ts from "typescript";
+
+// Runtime assertion counts cannot distinguish expect(true).toBe(true) from
+// real checks. Inspect executable calls, excluding comments and string samples.
+export function literalPasses(file, source) {
+  const hits = [];
+  if (!/expect\s*\(\s*(?:true|false|\d|["'`])/.test(source)) return hits;
+  const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+  function inspect(node) {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+        && ["toBe", "toEqual", "toStrictEqual"].includes(node.expression.name.text)) {
+      const call = node.expression.expression;
+      if (ts.isCallExpression(call) && ts.isIdentifier(call.expression) && call.expression.text === "expect") {
+        const actual = call.arguments[0], expected = node.arguments[0];
+        if (actual && expected && (ts.isLiteralExpression(actual) ||
+            actual.kind === ts.SyntaxKind.TrueKeyword || actual.kind === ts.SyntaxKind.FalseKeyword)
+            && actual.kind === expected.kind && actual.getText() === expected.getText()) {
+          hits.push(tree.getLineAndCharacterOfPosition(node.getStart()).line + 1);
+        }
+      }
+    }
+    ts.forEachChild(node, inspect);
+  }
+  inspect(tree);
+  return hits;
+}
+
+const plans = { financial, legacy, scratch };
+const pathOf = (root, name) => relative(root, name).replaceAll("\\", "/");
+const names = suite => suite.assertionResults.map(t => t.fullName).sort();
+const fail = message => { throw new Error(message); };
+
+// Preserve all occurrences of duplicate titles. An engine is never allowed to
+// supply missing cases for another engine, or to replace DB-free evidence.
+export function evaluateFull({ root, engine, unit, projects, snapshotText, readSource = f => readFileSync(f, "utf8") }) {
+  if (!["mysql", "mariadb"].includes(engine)) fail("Unknown engine");
+  const report = structuredClone(unit.report);
+  const blocking = [];
+  const files = new Map();
+  let extra = 0;
+  if (!Array.isArray(report.testResults) || !report.testResults.length) fail("No unit results");
+  for (const suite of report.testResults) {
+    const file = pathOf(root, suite.name);
+    if (dbCases.includes(file) || files.has(file)) fail("Unit overlap: " + file);
+    if (suite.qaSuiteError !== false || suite.status !== "passed" || !suite.assertionResults?.length ||
+        suite.assertionResults.some(t => t.status !== "passed" || !Number.isSafeInteger(t.meta?.qaAssertions) ||
+          t.meta.qaAssertions < 1)) blocking.push(file);
+    files.set(file, suite);
+  }
+  if (unit.exit !== 0 || report.success !== true || report.qaUnhandled !== 0) blocking.push("unit");
+  for (const [id, plan] of Object.entries(plans)) {
+    const { report: db, exit } = projects[id] ?? {};
+    if (db?.project !== id || db.engine !== engine || !Array.isArray(db.results)) fail("Wrong/missing project: " + id);
+    if (exit !== 0 || db.success !== true || db.unhandled !== 0) blocking.push(id);
+    const seen = new Set();
+    let count = 0;
+    for (const s of db.results) {
+      if (!Object.hasOwn(plan, s.file) || seen.has(s.file) || s.cases.length < plan[s.file]) fail("Inventory drift: " + s.file);
+      seen.add(s.file);
+      count += s.cases.length;
+      if (s.status !== "passed" || s.setupFailed !== false ||
+          s.cases.some(t => t.status !== "passed" || !Number.isSafeInteger(t.assertions) || t.assertions < 1)) {
+        blocking.push(s.file);
+      }
+      const suite = {
+        name: resolve(root, s.file), status: s.status, qaSuiteError: s.setupFailed,
+        assertionResults: s.cases.map(t => ({
+          fullName: t.name, status: t.status, meta: { qaAssertions: t.assertions },
+        })),
+      };
+      if (repeated.includes(s.file)) {
+        const original = files.get(s.file);
+        if (!original || JSON.stringify(names(original)) !== JSON.stringify(names(suite))) fail("Repeat mismatch: " + s.file);
+        continue;
+      }
+      if (s.file.endsWith(".integration.test.ts")) {
+        // These must pass, but may never inflate the original 8611-case floor.
+        extra += s.cases.length;
+        continue;
+      }
+      if (files.has(s.file)) fail("Double counted: " + s.file);
+      files.set(s.file, suite);
+      report.testResults.push(suite);
+      for (const t of s.cases) {
+        report.numTotalTests++;
+        if (t.status === "passed") report.numPassedTests++;
+        else if (t.status === "failed") report.numFailedTests++;
+        else report.numPendingTests++;
+      }
+      if (suite.status !== "passed") report.success = false;
+    }
+    if (count !== db.total || seen.size !== Object.keys(plan).length) fail("Incomplete project: " + id);
+  }
+  const literalChecks = [];
+  for (const file of new Set([...files.keys(), ...Object.keys(financial)])) {
+    if (!/^(server|client\/src)\/[\w./-]+\.test\.tsx?$/.test(file) || file.includes("..")) fail("Unexpected test path: " + file);
+    if (file.includes("/.env")) fail("Unexpected test path");
+    const lines = literalPasses(file, readSource(resolve(root, file)));
+    if (lines.length) {
+      blocking.push(file);
+      literalChecks.push({ file, lines });
+    }
+  }
+  const result = evaluateQaGate({
+    snapshotText, root, reportText: JSON.stringify(report),
+    exit: { status: report.success ? 0 : 1, signal: null, error: null },
+  });
+  if (report.numTotalTests < 8637 || files.size < 647 || extra < 148) blocking.push("inventory floor");
+  if (report.numPassedTests !== report.numTotalTests || report.numFailedTests || report.numPendingTests || report.numTodoTests) blocking.push("non-passing cases");
+  return { engine, ok: result.ok && blocking.length === 0, blocking, literalChecks, extra, files: files.size,
+    total: report.numTotalTests, passed: report.numPassedTests, failed: report.numFailedTests,
+    pending: report.numPendingTests, audit: buildCasesDocument(result) };
+}

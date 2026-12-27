@@ -1,22 +1,50 @@
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, onTestFinished } from "vitest";
 import * as db from "./db";
+import {
+  createQaFinancialWorld,
+  disposeQaFinancialWorld,
+  qaWalletLedger,
+  qaTopupLogRows,
+  type QaFinancialWorld,
+} from "./test-helpers/qaFinancialFixture";
 
 describe("Wallet OCR Production Safety Tests", () => {
-  let testUserId: number = 99998;
-  let testSlipUrl: string = "https://example.com/slip.jpg";
+  /**
+   * IPE-QA-01D: every case runs for its own real owner account with a fresh
+   * wallet (0.00) and its own real admin, and everything it creates is
+   * removed afterwards - nothing depends on a fixed user id or on another
+   * case's rows.
+   *
+   * The confidence columns on walletTopups are DECIMAL(5,2): the driver hands
+   * them back as fixed-decimal strings, so a persisted confidence of 45 reads
+   * "45.00" - each case asserts both the number and that exact stored text.
+   */
 
-  beforeAll(async () => {
-    testUserId = 99998;
-  });
+  const testSlipUrl: string = "https://example.com/slip.jpg";
+
+  /** A fresh world for one case, removed when the case ends. */
+  async function newWorld(): Promise<{ world: QaFinancialWorld; testUserId: number; adminId: number }> {
+    const world = await createQaFinancialWorld();
+    onTestFinished(() => disposeQaFinancialWorld(world));
+    return { world, testUserId: world.owner.id, adminId: world.admin.id };
+  }
+
+  /** A pending top-up for the owner, with the slip image attached. */
+  async function pendingTopup(testUserId: number, amount: string) {
+    return db.createWalletTopup(testUserId, amount, testSlipUrl);
+  }
 
   describe("Phase 1: Transactional Approval + Credit", () => {
     it("should credit wallet and approve in single transaction", async () => {
-      const topup = await db.createWalletTopup(testUserId, "300.00", testSlipUrl);
+      const { world, testUserId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "300.00");
       const balanceBefore = await db.getWalletBalance(testUserId);
+      expect(balanceBefore).toBe("0.00");
 
       // Simulate OCR auto-approval with transactional helper
       const result = await db.approveWalletTopupWithOCR(topup.id, {
         status: "approved",
+        slipSubmittedAt: new Date(),
         extractedData: JSON.stringify({
           reference: "TEST123",
           amount: "300.00",
@@ -41,16 +69,26 @@ describe("Wallet OCR Production Safety Tests", () => {
       const credited = parseFloat(balanceAfter) - parseFloat(balanceBefore);
 
       expect(result.status).toBe("approved");
+      expect(result.approvalSource).toBe("ocr_auto");
+      expect(result.ocrDecision).toBe("approved");
+      expect(result.creditedAmount).toBe("310.00");
       expect(credited).toBeCloseTo(310.0, 1);
+      // To the cent: one credit of creditedAmount, recorded against the top-up.
+      expect(balanceAfter).toBe("310.00");
+      expect((await qaWalletLedger(world, testUserId)).map((row) => [row.type, row.amount, row.referenceType, row.referenceId])).toEqual([
+        ["topup_approved", "310.00", "wallet_topup", topup.id],
+      ]);
     });
 
     it("should prevent double approval (idempotency)", async () => {
-      const topup = await db.createWalletTopup(testUserId, "100.00", testSlipUrl);
+      const { world, testUserId, adminId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "100.00");
       const balanceBefore = await db.getWalletBalance(testUserId);
+      expect(balanceBefore).toBe("0.00");
 
-      // First approval
-      await db.approveWalletTopupWithOCR(topup.id, {
-        status: "approved",
+      const approval = {
+        status: "approved" as const,
+        slipSubmittedAt: new Date(),
         extractedData: JSON.stringify({ reference: "TEST_IDEMPOTENT" }),
         ocrConfidence: 95,
         visionConfidence: 95,
@@ -60,63 +98,65 @@ describe("Wallet OCR Production Safety Tests", () => {
         ocrDecision: "approved",
         approvalSource: "ocr_auto",
         creditedAmount: "100.00",
-      });
+      };
+
+      // First approval
+      const first = await db.approveWalletTopupWithOCR(topup.id, approval);
 
       const balanceAfter1 = await db.getWalletBalance(testUserId);
       const credited1 = parseFloat(balanceAfter1) - parseFloat(balanceBefore);
 
-      // Second approval should fail
-      try {
-        await db.approveWalletTopupWithOCR(topup.id, {
-          status: "approved",
-          extractedData: JSON.stringify({ reference: "TEST_IDEMPOTENT" }),
-          ocrConfidence: 95,
-          visionConfidence: 95,
-          structuredConfidence: 95,
-          finalConfidence: 95,
-          duplicateStatus: JSON.stringify({ isDuplicate: false }),
-          ocrDecision: "approved",
-          approvalSource: "ocr_auto",
-          creditedAmount: "100.00",
-        });
-        throw new Error("Should have prevented double approval");
-      } catch (e: any) {
-        expect(e.message).toContain("already processed");
-      }
+      // OCR retries return the settled row. A manual second approval must reject.
+      const repeated = await db.approveWalletTopupWithOCR(topup.id, approval);
+      expect(first).toMatchObject({ id: topup.id, status: "approved", creditedAmount: "100.00" });
+      expect(repeated).toEqual(first);
+      await expect(db.approveWalletTopup(topup.id, adminId)).rejects.toThrow("already processed");
+      expect(await qaTopupLogRows(world, testUserId)).toHaveLength(1);
 
       const balanceAfter2 = await db.getWalletBalance(testUserId);
       expect(parseFloat(balanceAfter2)).toBe(parseFloat(balanceAfter1));
       expect(credited1).toBeCloseTo(100.0, 1);
+      // Whatever the repeat call did, it credited nothing more.
+      expect(balanceAfter2).toBe("100.00");
+      expect(await qaWalletLedger(world, testUserId)).toHaveLength(1);
+      expect(await db.getWalletTopupById(topup.id)).toMatchObject({ status: "approved", creditedAmount: "100.00" });
     });
   });
 
   describe("Phase 2: Admin Approval for pending_review", () => {
     it("should allow admin to approve pending_review topups", async () => {
-      const topup = await db.createWalletTopup(testUserId, "250.00", testSlipUrl);
+      const { world, testUserId, adminId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "250.00");
       const balanceBefore = await db.getWalletBalance(testUserId);
+      expect(balanceBefore).toBe("0.00");
 
       // Set to pending_review
       await db.updateWalletTopupWithOCRApproval(topup.id, {
         status: "pending_review",
         reviewReason: "LOW_CONFIDENCE",
       });
+      expect((await db.getWalletTopupById(topup.id)).status).toBe("pending_review");
 
       // Admin approves
-      const adminId = 1;
       await db.approveWalletTopup(topup.id, adminId);
 
       const updated = await db.getWalletTopupById(topup.id);
       expect(updated.status).toBe("approved");
       expect(updated.reviewedByUserId).toBe(adminId);
+      expect(updated.approvalSource).toBe("manual");
 
       const balanceAfter = await db.getWalletBalance(testUserId);
       const credited = parseFloat(balanceAfter) - parseFloat(balanceBefore);
       expect(credited).toBeCloseTo(260.0, 1);
+      expect(balanceAfter).toBe("260.00");
+      expect((await qaWalletLedger(world, testUserId)).map((row) => row.amount)).toEqual(["260.00"]);
     });
 
     it("should allow admin to reject pending_review topups", async () => {
-      const topup = await db.createWalletTopup(testUserId, "200.00", testSlipUrl);
+      const { world, testUserId, adminId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "200.00");
       const balanceBefore = await db.getWalletBalance(testUserId);
+      expect(balanceBefore).toBe("0.00");
 
       // Set to pending_review
       await db.updateWalletTopupWithOCRApproval(topup.id, {
@@ -125,21 +165,23 @@ describe("Wallet OCR Production Safety Tests", () => {
       });
 
       // Admin rejects
-      const adminId = 1;
       await db.rejectWalletTopup(topup.id, adminId, "Duplicate slip detected");
 
       const updated = await db.getWalletTopupById(topup.id);
       expect(updated.status).toBe("rejected");
       expect(updated.reviewedByUserId).toBe(adminId);
+      expect(updated.rejectionReason).toBe("Duplicate slip detected");
 
       const balanceAfter = await db.getWalletBalance(testUserId);
       expect(parseFloat(balanceAfter)).toBe(parseFloat(balanceBefore));
+      expect(await qaWalletLedger(world, testUserId)).toEqual([]);
     });
   });
 
   describe("Phase 3: OCR Error Fallback", () => {
     it("should set pending_review on OCR technical error", async () => {
-      const topup = await db.createWalletTopup(testUserId, "300.00", testSlipUrl);
+      const { testUserId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "300.00");
 
       // Simulate OCR error
       await db.updateWalletTopupWithOCRApproval(topup.id, {
@@ -151,10 +193,12 @@ describe("Wallet OCR Production Safety Tests", () => {
       const updated = await db.getWalletTopupById(topup.id);
       expect(updated.status).toBe("pending_review");
       expect(updated.reviewReason).toBe("OCR_PROCESSING_ERROR");
+      expect(updated.ocrDecision).toBe("needs_review");
     });
 
     it("should set pending_review on low confidence", async () => {
-      const topup = await db.createWalletTopup(testUserId, "250.00", testSlipUrl);
+      const { testUserId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "250.00");
 
       // Simulate low confidence
       await db.updateWalletTopupWithOCRApproval(topup.id, {
@@ -166,11 +210,14 @@ describe("Wallet OCR Production Safety Tests", () => {
 
       const updated = await db.getWalletTopupById(topup.id);
       expect(updated.status).toBe("pending_review");
-      expect(updated.ocrConfidence).toEqual(45);
+      expect(Number(updated.ocrConfidence)).toEqual(45);
+      expect(updated.ocrConfidence).toBe("45.00");
+      expect(updated.finalConfidence).toBe("45.00");
     });
 
     it("should set pending_review on amount mismatch", async () => {
-      const topup = await db.createWalletTopup(testUserId, "300.00", testSlipUrl);
+      const { testUserId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "300.00");
 
       // Simulate amount mismatch
       await db.updateWalletTopupWithOCRApproval(topup.id, {
@@ -185,12 +232,14 @@ describe("Wallet OCR Production Safety Tests", () => {
       const updated = await db.getWalletTopupById(topup.id);
       expect(updated.status).toBe("pending_review");
       expect(updated.reviewReason).toBe("AMOUNT_MISMATCH");
+      expect(JSON.parse(updated.extractedData!)).toMatchObject({ amount: "250.00", reference: "REF003" });
     });
   });
 
   describe("Phase 4: Confidence Metadata", () => {
     it("should store all confidence values correctly", async () => {
-      const topup = await db.createWalletTopup(testUserId, "300.00", testSlipUrl);
+      const { testUserId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "300.00");
 
       // R40R54R3: the staging helper can no longer write "approved" (that
       // requires the wallet credit in the authoritative approval path) -
@@ -204,14 +253,21 @@ describe("Wallet OCR Production Safety Tests", () => {
       });
 
       const updated = await db.getWalletTopupById(topup.id);
-      expect(updated.ocrConfidence).toEqual(92);
-      expect(updated.visionConfidence).toEqual(88);
-      expect(updated.structuredConfidence).toEqual(95);
-      expect(updated.finalConfidence).toEqual(91);
+      expect(Number(updated.ocrConfidence)).toEqual(92);
+      expect(Number(updated.visionConfidence)).toEqual(88);
+      expect(Number(updated.structuredConfidence)).toEqual(95);
+      expect(Number(updated.finalConfidence)).toEqual(91);
+      expect([updated.ocrConfidence, updated.visionConfidence, updated.structuredConfidence, updated.finalConfidence]).toEqual([
+        "92.00",
+        "88.00",
+        "95.00",
+        "91.00",
+      ]);
     });
 
     it("should handle low confidence values", async () => {
-      const topup = await db.createWalletTopup(testUserId, "300.00", testSlipUrl);
+      const { testUserId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "300.00");
 
       // Simulate approval with confidence below typical threshold
       await db.updateWalletTopupWithOCRApproval(topup.id, {
@@ -222,20 +278,28 @@ describe("Wallet OCR Production Safety Tests", () => {
       });
 
       const updated = await db.getWalletTopupById(topup.id);
-      expect(updated.finalConfidence).toEqual(75);
+      expect(Number(updated.finalConfidence)).toEqual(75);
+      expect(updated.finalConfidence).toBe("75.00");
       expect(updated.status).toBe("pending_review");
+      // Below the auto-approval threshold, the top-up is still waiting and uncredited.
+      expect(updated.reviewReason).toBe("LOW_CONFIDENCE");
+      expect(await db.getWalletBalance(testUserId)).toBe("0.00");
     });
   });
 
   describe("Phase 5: OCR Decision Tracking", () => {
     it("should track OCR decision (approved vs needs_review)", async () => {
-      const topup1 = await db.createWalletTopup(testUserId, "300.00", testSlipUrl);
-      const topup2 = await db.createWalletTopup(testUserId, "300.00", testSlipUrl);
+      const { testUserId } = await newWorld();
+      const topup1 = await pendingTopup(testUserId, "300.00");
+      const topup2 = await pendingTopup(testUserId, "300.00");
 
       // Auto-approved - R40R54R3: an "approved" decision must come from the
       // authoritative transactional approval, not the staging helper.
       await db.approveWalletTopupWithOCR(topup1.id, {
         status: "approved",
+        slipSubmittedAt: new Date(),
+        extractedData: JSON.stringify({ reference: "QA_DECISION00001" }),
+        approvalSource: "ocr_auto",
         ocrDecision: "approved",
         creditedAmount: "300.00",
       });
@@ -252,15 +316,22 @@ describe("Wallet OCR Production Safety Tests", () => {
 
       expect(updated1.ocrDecision).toBe("approved");
       expect(updated2.ocrDecision).toBe("needs_review");
+      // The decisions match what happened to the top-ups: one credited, one waiting.
+      expect(updated1.status).toBe("approved");
+      expect(updated2.status).toBe("pending_review");
+      expect(await db.getWalletBalance(testUserId)).toBe("300.00");
     });
 
     it("should track approval source (ocr_auto vs manual)", async () => {
-      const topup1 = await db.createWalletTopup(testUserId, "300.00", testSlipUrl);
-      const topup2 = await db.createWalletTopup(testUserId, "300.00", testSlipUrl);
+      const { testUserId } = await newWorld();
+      const topup1 = await pendingTopup(testUserId, "300.00");
+      const topup2 = await pendingTopup(testUserId, "300.00");
 
       // OCR auto-approval - R40R54R3: authoritative approval path
       await db.approveWalletTopupWithOCR(topup1.id, {
         status: "approved",
+        slipSubmittedAt: new Date(),
+        extractedData: JSON.stringify({ reference: "QA_SOURCE000001" }),
         approvalSource: "ocr_auto",
         ocrDecision: "approved",
         creditedAmount: "300.00",
@@ -269,6 +340,8 @@ describe("Wallet OCR Production Safety Tests", () => {
       // Manual approval - R40R54R3: authoritative approval path
       await db.approveWalletTopupWithOCR(topup2.id, {
         status: "approved",
+        slipSubmittedAt: new Date(),
+        extractedData: JSON.stringify({ reference: "QA_SOURCE000002" }),
         approvalSource: "manual",
         ocrDecision: "approved",
         creditedAmount: "300.00",
@@ -279,12 +352,15 @@ describe("Wallet OCR Production Safety Tests", () => {
 
       expect(updated1.approvalSource).toBe("ocr_auto");
       expect(updated2.approvalSource).toBe("manual");
+      // Both were credited once, whatever the source.
+      expect(await db.getWalletBalance(testUserId)).toBe("600.00");
     });
   });
 
   describe("Phase 6: Extracted Data Persistence", () => {
     it("should persist extracted OCR data as JSON", async () => {
-      const topup = await db.createWalletTopup(testUserId, "300.00", testSlipUrl);
+      const { testUserId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "300.00");
       const extractedData = {
         reference: "REF004",
         amount: "300.00",
@@ -306,10 +382,13 @@ describe("Wallet OCR Production Safety Tests", () => {
       expect(parsed.reference).toBe("REF004");
       expect(parsed.amount).toBe("300.00");
       expect(parsed.merchant).toBe("Test Bank");
+      // The whole extraction round-trips, not only the three fields above.
+      expect(parsed).toEqual(extractedData);
     });
 
     it("should persist duplicate status as JSON", async () => {
-      const topup = await db.createWalletTopup(testUserId, "300.00", testSlipUrl);
+      const { testUserId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "300.00");
       const duplicateStatus = {
         isDuplicate: true,
         type: "REFERENCE",
@@ -329,17 +408,22 @@ describe("Wallet OCR Production Safety Tests", () => {
       expect(parsed.isDuplicate).toBe(true);
       expect(parsed.type).toBe("REFERENCE");
       expect(parsed.reference).toBe("DUP_REF_001");
+      expect(parsed).toEqual(duplicateStatus);
+      expect(updated.reviewReason).toBe("DUPLICATE_REFERENCE");
     });
   });
 
   describe("Phase 7: Bonus Calculation with OCR", () => {
     it("should credit correct bonus amount when auto-approved", async () => {
-      const topup = await db.createWalletTopup(testUserId, "500.00", testSlipUrl);
+      const { world, testUserId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "500.00");
       const balanceBefore = await db.getWalletBalance(testUserId);
+      expect(balanceBefore).toBe("0.00");
 
       // Auto-approve with bonus
       await db.approveWalletTopupWithOCR(topup.id, {
         status: "approved",
+        slipSubmittedAt: new Date(),
         extractedData: JSON.stringify({ reference: "REF005" }),
         ocrConfidence: 95,
         visionConfidence: 95,
@@ -355,14 +439,19 @@ describe("Wallet OCR Production Safety Tests", () => {
       const credited = parseFloat(balanceAfter) - parseFloat(balanceBefore);
 
       expect(credited).toBeCloseTo(520.0, 1);
+      expect(balanceAfter).toBe("520.00");
+      expect((await qaWalletLedger(world, testUserId)).map((row) => row.amount)).toEqual(["520.00"]);
     });
 
     it("should credit correct bonus for 250-499 range", async () => {
-      const topup = await db.createWalletTopup(testUserId, "300.00", testSlipUrl);
+      const { world, testUserId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "300.00");
       const balanceBefore = await db.getWalletBalance(testUserId);
+      expect(balanceBefore).toBe("0.00");
 
       await db.approveWalletTopupWithOCR(topup.id, {
         status: "approved",
+        slipSubmittedAt: new Date(),
         extractedData: JSON.stringify({ reference: "REF006" }),
         ocrConfidence: 90,
         visionConfidence: 90,
@@ -378,11 +467,14 @@ describe("Wallet OCR Production Safety Tests", () => {
       const credited = parseFloat(balanceAfter) - parseFloat(balanceBefore);
 
       expect(credited).toBeCloseTo(310.0, 1);
+      expect(balanceAfter).toBe("310.00");
+      expect((await qaWalletLedger(world, testUserId)).map((row) => row.amount)).toEqual(["310.00"]);
     });
   });
 
   describe("Phase 8: Review Reason Tracking", () => {
     it("should track various review reasons", async () => {
+      const { testUserId } = await newWorld();
       const reasons = [
         "LOW_CONFIDENCE",
         "AMOUNT_MISMATCH",
@@ -393,7 +485,7 @@ describe("Wallet OCR Production Safety Tests", () => {
       ];
 
       for (const reason of reasons) {
-        const topup = await db.createWalletTopup(testUserId, "100.00", testSlipUrl);
+        const topup = await pendingTopup(testUserId, "100.00");
         await db.updateWalletTopupWithOCRApproval(topup.id, {
           status: "pending_review",
           reviewReason: reason,
@@ -401,13 +493,21 @@ describe("Wallet OCR Production Safety Tests", () => {
 
         const updated = await db.getWalletTopupById(topup.id);
         expect(updated.reviewReason).toBe(reason);
+        expect(updated.status).toBe("pending_review");
       }
+      // Every reason landed on its own top-up; none of them moved any money.
+      const staged = await db.getWalletTopupsByUserId(testUserId);
+      expect(staged).toHaveLength(reasons.length);
+      expect([...staged].map((topup) => topup.reviewReason).sort()).toEqual([...reasons].sort());
+      expect(staged.every((topup) => topup.status === "pending_review")).toBe(true);
+      expect(await db.getWalletBalance(testUserId)).toBe("0.00");
     });
   });
 
   describe("Phase 9: Status Transitions", () => {
     it("should allow pending -> pending_review transition", async () => {
-      const topup = await db.createWalletTopup(testUserId, "100.00", testSlipUrl);
+      const { testUserId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "100.00");
       expect(topup.status).toBe("pending");
 
       await db.updateWalletTopupWithOCRApproval(topup.id, {
@@ -417,35 +517,46 @@ describe("Wallet OCR Production Safety Tests", () => {
 
       const updated = await db.getWalletTopupById(topup.id);
       expect(updated.status).toBe("pending_review");
+      expect(await db.getWalletBalance(testUserId)).toBe("0.00");
     });
 
     it("should allow pending_review -> approved transition", async () => {
-      const topup = await db.createWalletTopup(testUserId, "100.00", testSlipUrl);
+      const { testUserId, adminId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "100.00");
       await db.updateWalletTopupWithOCRApproval(topup.id, {
         status: "pending_review",
       });
+      expect((await db.getWalletTopupById(topup.id)).status).toBe("pending_review");
 
-      await db.approveWalletTopup(topup.id, 1);
+      await db.approveWalletTopup(topup.id, adminId);
       const updated = await db.getWalletTopupById(topup.id);
       expect(updated.status).toBe("approved");
+      expect(updated.reviewedByUserId).toBe(adminId);
+      expect(await db.getWalletBalance(testUserId)).toBe("100.00");
     });
 
     it("should allow pending_review -> rejected transition", async () => {
-      const topup = await db.createWalletTopup(testUserId, "100.00", testSlipUrl);
+      const { testUserId, adminId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "100.00");
       await db.updateWalletTopupWithOCRApproval(topup.id, {
         status: "pending_review",
       });
+      expect((await db.getWalletTopupById(topup.id)).status).toBe("pending_review");
 
-      await db.rejectWalletTopup(topup.id, 1, "Invalid slip");
+      await db.rejectWalletTopup(topup.id, adminId, "Invalid slip");
       const updated = await db.getWalletTopupById(topup.id);
       expect(updated.status).toBe("rejected");
+      expect(updated.reviewedByUserId).toBe(adminId);
+      expect(await db.getWalletBalance(testUserId)).toBe("0.00");
     });
   });
 
   describe("Phase 10: Comprehensive OCR Workflow", () => {
     it("should complete full OCR workflow: pending -> pending_review -> approved", async () => {
-      const topup = await db.createWalletTopup(testUserId, "250.00", testSlipUrl);
+      const { world, testUserId, adminId } = await newWorld();
+      const topup = await pendingTopup(testUserId, "250.00");
       const balanceBefore = await db.getWalletBalance(testUserId);
+      expect(balanceBefore).toBe("0.00");
 
       // Step 1: OCR runs, detects low confidence
       await db.updateWalletTopupWithOCRApproval(topup.id, {
@@ -463,19 +574,24 @@ describe("Wallet OCR Production Safety Tests", () => {
 
       let updated = await db.getWalletTopupById(topup.id);
       expect(updated.status).toBe("pending_review");
-      expect(updated.ocrConfidence).toEqual(72);
+      expect(Number(updated.ocrConfidence)).toEqual(72);
+      expect(updated.ocrConfidence).toBe("72.00");
+      // Held for review: nothing has been credited yet.
+      expect(await db.getWalletBalance(testUserId)).toBe("0.00");
 
       // Step 2: Admin reviews and approves
-      await db.approveWalletTopup(topup.id, 1);
+      await db.approveWalletTopup(topup.id, adminId);
 
       updated = await db.getWalletTopupById(topup.id);
       expect(updated.status).toBe("approved");
-      expect(updated.reviewedByUserId).toBe(1);
+      expect(updated.reviewedByUserId).toBe(adminId);
 
       // Step 3: Verify wallet was credited
       const balanceAfter = await db.getWalletBalance(testUserId);
       const credited = parseFloat(balanceAfter) - parseFloat(balanceBefore);
       expect(credited).toBeCloseTo(260.0, 1);
+      expect(balanceAfter).toBe("260.00");
+      expect((await qaWalletLedger(world, testUserId)).map((row) => [row.type, row.amount])).toEqual([["topup_approved", "260.00"]]);
     });
   });
 });

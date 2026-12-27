@@ -1,13 +1,25 @@
 import { describe, it, expect } from "vitest";
 import * as db from "./db";
+import { appRouter } from "./routers";
+import type { TrpcContext } from "./_core/context";
+
+function caller(role?: "user") {
+  const now = new Date();
+  const user = role ? { id: 34, name: "QA", authorName: null, email: null, openId: "qa",
+    role, loginMethod: "test", passwordHash: null, createdAt: now, updatedAt: now, lastSignedIn: now } : null;
+  return appRouter.createCaller({
+    req: { headers: {} } as TrpcContext["req"], res: {} as TrpcContext["res"],
+    user, authSession: null, authSessionExpiresAt: null,
+  });
+}
 
 /**
  * Admin Route Protection Tests
  */
 describe("Admin Route Protection", () => {
-  it("should have admin procedures defined", () => {
-    // Admin procedures are protected by adminProcedure middleware
-    expect(true).toBe(true);
+  it("should have admin procedures defined", async () => {
+    await expect(caller().admin.dashboard.summary()).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(caller("user").admin.dashboard.summary()).rejects.toMatchObject({ code: "FORBIDDEN" });
   });
 });
 
@@ -75,9 +87,9 @@ describe("Category CRUD Operations", () => {
  * Entitlement Repair Tests
  */
 describe("Entitlement Repair", () => {
-  it("should have entitlement repair procedures", () => {
-    // Entitlement repair is tested through integration tests
-    expect(true).toBe(true);
+  it("should have entitlement repair procedures", async () => {
+    await expect(caller().admin.entitlements.repair({ orderId: 1 })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(caller("user").admin.entitlements.repair({ orderId: 1 })).rejects.toMatchObject({ code: "FORBIDDEN" });
   });
 });
 

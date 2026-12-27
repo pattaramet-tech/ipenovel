@@ -1,218 +1,140 @@
-import { describe, it, expect, beforeEach } from "vitest";
-import * as dbHelpers from "../db";
-import { getDb } from "../db";
-import { episodes, purchases } from "../../drizzle/schema";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import express from "express";
+import { once } from "node:events";
 import { eq } from "drizzle-orm";
+import { episodes, purchases } from "../../drizzle/schema";
+import download from "../routes/downloadRoute";
+import {
+  createQaCommerceWorld, createQaPendingOrder, disposeQaCommerceWorld, type QaCommerceWorld,
+} from "../test-helpers/qaCommerceFixture";
 
 describe("Download Route - /api/download/:episodeId", () => {
-  let testUserId: number;
-  let testNovelId: number;
-  let paidEpisodeId: number;
-  let freeEpisodeId: number;
-  const testFileUrl = "https://docs.google.com/document/d/test123/edit";
-
-  beforeEach(async () => {
-    const db = await getDb();
-    if (!db) return;
-
-    const ts = Date.now();
-
-    // Use db helpers which return { id } correctly
-    await dbHelpers.upsertUser({
-      openId: `test-dl-user-${ts}`,
-      name: "Test DL User",
-      email: `test-dl-${ts}@example.com`,
-      role: "user",
+  let world: QaCommerceWorld;
+  const testFileUrl = "https://example.invalid/qa/paid";
+  const freeUrl = "https://example.invalid/qa/free";
+  beforeAll(async () => {
+    world = await createQaCommerceWorld();
+    const { buyer, conn, paidEpisode, freeEpisode, novel } = world;
+    const order = await createQaPendingOrder(world);
+    await conn.update(episodes).set({ fileUrl: testFileUrl }).where(eq(episodes.id, paidEpisode.id));
+    await conn.update(episodes).set({ fileUrl: freeUrl }).where(eq(episodes.id, freeEpisode.id));
+    // Direct legacy entitlement, scoped exclusively to this buyer and order.
+    await conn.insert(purchases).values({
+      userId: buyer.id, novelId: novel.id, episodeId: paidEpisode.id, orderId: order.id,
     });
-    const testUser = await dbHelpers.getUserByOpenId(`test-dl-user-${ts}`);
-    if (!testUser) throw new Error("Test user not created");
-    testUserId = testUser.id;
-
-    // Create novel using db helper
-    const novelResult: any = await dbHelpers.createNovel({
-      title: `Test DL Novel ${ts}`,
-      author: "Test Author",
-      description: "Test Description",
-    });
-    testNovelId = (novelResult as any).id;
-
-    // Create paid episode with unique episodeNumber per test run
-    const paidEpResult: any = await db.insert(episodes).values({
-      novelId: testNovelId,
-      episodeNumber: `paid-${ts}`,
-      title: "Paid Episode",
-      isFree: false,
-      price: "99.99",
-      fileUrl: testFileUrl,
-    });
-    // drizzle mysql2 returns [ResultSetHeader, ...] - use insertId from [0]
-    paidEpisodeId = (paidEpResult as any)[0]?.insertId ?? (paidEpResult as any).insertId;
-    if (!paidEpisodeId) throw new Error("paidEpisodeId not created");
-
-    // Create free episode with unique episodeNumber per test run
-    const freeEpResult: any = await db.insert(episodes).values({
-      novelId: testNovelId,
-      episodeNumber: `free-${ts}`,
-      title: "Free Episode",
-      isFree: true,
-      price: "0.00",
-      fileUrl: testFileUrl,
-    });
-    freeEpisodeId = (freeEpResult as any)[0]?.insertId ?? (freeEpResult as any).insertId;
-    if (!freeEpisodeId) throw new Error("freeEpisodeId not created");
-
-    // Create a real order for the purchase (orderId FK is required)
-    const { generateOrderNumber } = await import("../services/orderService");
-    const order: any = await dbHelpers.createOrder({
-      orderNumber: generateOrderNumber(),
-      userId: testUserId,
-      subtotal: "99.99",
-      totalAmount: "99.99",
-    });
-    const orderId = (order as any).id;
-    if (!orderId) throw new Error("orderId not created");
-
-    // Create purchase for paid episode
-    await db.insert(purchases).values({
-      userId: testUserId,
-      novelId: testNovelId,
-      episodeId: paidEpisodeId,
-      orderId,
-      grantedAt: new Date(),
-    });
+    const rows = await conn.select().from(purchases).where(eq(purchases.episodeId, paidEpisode.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].userId).toBe(buyer.id);
   });
+
+  afterAll(async () => {
+    if (world) await disposeQaCommerceWorld(world);
+  });
+
+  // Only the authenticated identity is injected. Exercise the real router,
+  // DB predicates, headers and HTTP status. Never follow external redirects.
+  async function request(episodeId: number, userId?: number) {
+    const app = express();
+    app.use("/api", (req, _res, next) => {
+      if (userId) Object.assign(req, { user: { id: userId } });
+      next();
+    }, download);
+    const server = app.listen(0, "127.0.0.1");
+    try {
+      await once(server, "listening");
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw Error("Missing test port");
+      const res = await fetch(`http://127.0.0.1:${addr.port}/api/download/${episodeId}`, {
+        redirect: "manual", signal: AbortSignal.timeout(3000),
+      });
+      const body = await res.text();
+      return { status: res.status, location: res.headers.get("location"), type: res.headers.get("content-type"), body };
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
+    }
+  }
 
   describe("Authentication", () => {
     it("should reject unauthenticated access with 401", async () => {
-      // This test would be in integration tests with actual HTTP requests
-      // For unit tests, we verify the logic exists
-      expect(true).toBe(true);
+      expect(await request(world.paidEpisode.id)).toMatchObject({ status: 401, location: null });
     });
   });
 
   describe("Authorization - Paid Episodes", () => {
     it("entitled user should be able to access paid episode", async () => {
-      const db = await getDb();
-      if (!db) return;
-
-      const purchase = await db
-        .select()
-        .from(purchases)
-        .where(eq(purchases.episodeId, paidEpisodeId))
-        .limit(1);
-
-      expect(purchase.length).toBe(1);
-      expect(purchase[0]?.userId).toBe(testUserId);
+      const rows = await world.conn.select().from(purchases).where(eq(purchases.episodeId, world.paidEpisode.id));
+      expect(rows).toHaveLength(1);
+      expect(rows[0].userId).toBe(world.buyer.id);
+      expect(await request(world.paidEpisode.id, world.buyer.id)).toMatchObject({ status: 302, location: testFileUrl });
     });
 
     it("non-entitled user should not be able to access paid episode", async () => {
-      const db = await getDb();
-      if (!db) return;
-
-      const otherUserId = testUserId + 1000;
-      const purchase = await db
-        .select()
-        .from(purchases)
-        .where(eq(purchases.episodeId, paidEpisodeId))
-        .limit(1);
-
-      // Verify other user has no purchase
-      const otherUserPurchase = purchase.filter((p) => p.userId === otherUserId);
-      expect(otherUserPurchase.length).toBe(0);
+      const res = await request(world.paidEpisode.id, world.otherUser.id);
+      expect(res).toMatchObject({ status: 403, location: null });
+      expect(res.body).not.toContain(testFileUrl);
     });
   });
 
   describe("Free Episodes", () => {
     it("any authenticated user can access free episode", async () => {
-      const db = await getDb();
-      if (!db) return;
-
-      const episode = await db
-        .select()
-        .from(episodes)
-        .where(eq(episodes.id, freeEpisodeId))
-        .limit(1);
-
-      expect(episode.length).toBe(1);
-      expect(episode[0]?.isFree).toBe(true);
+      const rows = await world.conn.select().from(episodes).where(eq(episodes.id, world.freeEpisode.id));
+      expect(rows).toHaveLength(1);
+      expect(rows[0].isFree).toBe(true);
+      expect(await request(world.freeEpisode.id, world.otherUser.id)).toMatchObject({ status: 302, location: freeUrl });
     });
   });
 
   describe("Episode Existence", () => {
     it("should return 404 for non-existent episode", async () => {
-      const db = await getDb();
-      if (!db) return;
-
-      const episode = await db
-        .select()
-        .from(episodes)
-        .where(eq(episodes.id, 999999))
-        .limit(1);
-
-      expect(episode.length).toBe(0);
+      expect(await request(-1, world.buyer.id)).toMatchObject({ status: 404, location: null });
     });
   });
 
   describe("fileUrl Validation", () => {
     it("should return 404 if episode has no fileUrl", async () => {
-      const db = await getDb();
-      if (!db) return;
-
-      const ts = Date.now();
-
-      // Create episode without fileUrl (empty string)
-      const noFileResult: any = await db.insert(episodes).values({
-        novelId: testNovelId,
-        episodeNumber: `nofile-${ts}`,
-        title: "No File Episode",
-        isFree: false,
-        price: "50.00",
-        fileUrl: "",
-      });
-      const noFileEpisodeId = (noFileResult as any)[0]?.insertId ?? (noFileResult as any).insertId;
-
-      const episode = await db
-        .select()
-        .from(episodes)
-        .where(eq(episodes.id, noFileEpisodeId))
-        .limit(1);
-
-      expect(episode.length).toBe(1);
-      expect(episode[0]?.fileUrl).toBe("");
+      const { conn, paidEpisode, buyer } = world;
+      await conn.update(episodes).set({ fileUrl: "" }).where(eq(episodes.id, paidEpisode.id));
+      try {
+        const rows = await conn.select().from(episodes).where(eq(episodes.id, paidEpisode.id));
+        expect(rows).toHaveLength(1);
+        expect(rows[0].fileUrl).toBe("");
+        expect(await request(paidEpisode.id, buyer.id)).toMatchObject({ status: 404, location: null });
+      } finally {
+        await conn.update(episodes).set({ fileUrl: testFileUrl }).where(eq(episodes.id, paidEpisode.id));
+      }
     });
   });
 
   describe("Redirect Behavior", () => {
     it("should redirect to correct fileUrl for authorized access", async () => {
-      const db = await getDb();
-      if (!db) return;
-
-      const episode = await db
-        .select()
-        .from(episodes)
-        .where(eq(episodes.id, paidEpisodeId))
-        .limit(1);
-
-      expect(episode.length).toBe(1);
-      expect(episode[0]?.fileUrl).toBe(testFileUrl);
+      const res = await request(world.paidEpisode.id, world.buyer.id);
+      expect(res.status).toBe(302);
+      expect(res.location).toBe(testFileUrl);
     });
 
     it("should not force PDF content-type", async () => {
-      // This test verifies the route doesn't set Content-Type: application/pdf
-      // Verified through code review of downloadRoute.ts
-      expect(true).toBe(true);
+      const res = await request(world.paidEpisode.id, world.buyer.id);
+      expect(res.status).toBe(302);
+      expect(res.type).not.toMatch(/application\/pdf/i);
     });
   });
 
   describe("Logging", () => {
     it("should log successful access", async () => {
-      // Verified through code review - logging exists in downloadRoute.ts
-      expect(true).toBe(true);
+      const info = vi.spyOn(console, "info");
+      try {
+        expect((await request(world.paidEpisode.id, world.buyer.id)).status).toBe(302);
+        expect(info).toHaveBeenCalledWith(expect.stringContaining(`User ${world.buyer.id} redirected to episode ${world.paidEpisode.id}`));
+      } finally { info.mockRestore(); }
     });
 
     it("should log denied access", async () => {
-      // Verified through code review - logging exists in downloadRoute.ts
-      expect(true).toBe(true);
+      const warn = vi.spyOn(console, "warn");
+      try {
+        expect((await request(world.paidEpisode.id, world.otherUser.id)).status).toBe(403);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining(`Access denied for user ${world.otherUser.id} to episode ${world.paidEpisode.id}`));
+      } finally { warn.mockRestore(); }
     });
   });
 });

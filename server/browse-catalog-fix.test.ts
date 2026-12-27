@@ -5,7 +5,7 @@ import { episodes, novels } from "../drizzle/schema";
 import * as db from "./db";
 import { getDb } from "./db";
 
-describe.skipIf(!process.env.DATABASE_URL)("Browse Catalog - Archived Novel Filtering", () => {
+describe.skipIf(!process.env.DATABASE_URL && !process.env.TEST_DATABASE_URL)("Browse Catalog - Archived Novel Filtering", () => {
   const tag = `Test Browse ${randomUUID()}`;
   let archivedNovelId: number;
   let publishedNovelId: number;

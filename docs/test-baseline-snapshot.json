@@ -1,7 +1,8 @@
 {
   "meta": {
-    "minimumExpectedTotalTests": 1379,
-    "minimumExpectedFileCount": 87,
+    "minimumExpectedTotalTests": 8611,
+    "minimumExpectedFileCount": 647,
+    "qa01": "Inventory floor from main 1a6117e, unit-only. Retired an obsolete legacy-pending-chain title. The replacement journal-prefix check must stay green and has no exemption.",
     "recordedAt": "2026-07-19T22:51:08.019Z",
     "recordedIn": "no-DATABASE_URL sandbox (Claude Code) - NOT a real-DB CI run",
     "note": "The `failures` list below is UNCHANGED from the prior baseline (docs/TEST_BASELINE.md) - it was NOT reduced or updated to reflect fixes made in this pass, even where a fix is believed genuine (e.g. status-sync.test.ts's 10 failures now no-op cleanly instead of throwing), because that has not been verified against a real database yet. Per the explicit rule for this task: baseline updates are deferred until full-suite determinism is proven with TEST_DATABASE_URL. See docs/TEST_BASELINE.md's follow-up section.",
@@ -1012,11 +1013,6 @@
     {
       "file": "server/migration-0024-content-downgrade-static.test.ts",
       "name": "migration 0024 - safety invariants unchanged drizzle/meta/_journal.json is byte-identical to the branch point (no entry, timestamp, or ordering changed)",
-      "category": "STALE_STATIC_BASE_SHA_PREDATES_MIGRATION_0031"
-    },
-    {
-      "file": "server/migration-legacy-pending-chain-static.test.ts",
-      "name": "journal and timestamps are untouched by this repair drizzle/meta/_journal.json is byte-identical to the base commit (no journal entry or timestamp changed)",
       "category": "STALE_STATIC_BASE_SHA_PREDATES_MIGRATION_0031"
     },
     {

@@ -123,8 +123,18 @@ jobs:
         run: pnpm build
 
       - name: Run exact candidate release gate
+        id: release_gate
         working-directory: candidate
         run: pnpm test:gate
+
+      - name: Preserve sanitized test results even on a rejected candidate
+        if: ${{ always() && steps.release_gate.outputs.qa_report != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: qa-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.release_gate.outputs.qa_report }}
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Upload Production promotion manifest
         uses: actions/upload-artifact@v7

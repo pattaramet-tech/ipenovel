@@ -1,0 +1,68 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { resolve } from "node:path";
+import { evaluateFull, literalPasses } from "./qaFull.mjs";
+import { dbCases, repeated, financial, legacy, scratch } from "./qaProjects.mjs";
+
+function input() {
+  const root = process.cwd();
+  const projects = {};
+  const testCases = n => Array.from({length: n}, (_, i) => ({ name: "case " + i, status: "passed", assertions: 1 }));
+  for (const [project, inventory] of Object.entries({ financial, legacy, scratch })) {
+    const results = Object.entries(inventory).map(([file, n]) => ({
+      file, status: "passed", setupFailed: false, cases: testCases(n),
+    }));
+    projects[project] = { exit: 0, report: {
+      project, engine: "mysql", results, success: true, unhandled: 0,
+      total: results.reduce((a, s) => a + s.cases.length, 0),
+    }};
+  }
+  const suite = (file, n) => ({
+    name: resolve(root, file), status: "passed", qaSuiteError: false,
+    assertionResults: testCases(n).map(t => ({ fullName: t.name, status: t.status, meta: { qaAssertions: t.assertions } })),
+  });
+  const tests = repeated.map(f => suite(f, financial[f]));
+  const n = 647 - dbCases.length - repeated.length;
+  const required = 8637 - Object.values({ ...financial, ...legacy, ...scratch }).reduce((a,b) => a+b,0) + 148;
+  for (let i = 0; i < n; i++) tests.push(suite("server/u" + i + ".test.ts", i ? 1 : required - n + 1));
+  const total = tests.reduce((a,t) => a + t.assertionResults.length, 0);
+  const unit = { exit: 0, report: {
+    testResults: tests, numTotalTests: total, numPassedTests: total,
+    numFailedTests: 0, numPendingTests: 0, qaUnhandled: 0, success: true,
+  }};
+  const snapshotText = JSON.stringify({ meta: { minimumExpectedTotalTests: 8637, minimumExpectedFileCount: 647 },
+    failures: [{file:"server/u0.test.ts", name:"case 0", category:"DB_FIXTURE_MISSING"}] });
+  return { root, engine: "mysql", projects, unit, snapshotText, readSource: () => "" };
+}
+
+test("count the 647 files with all original and added cases exactly once and keep integration separate", () => {
+  const r = evaluateFull(input());
+  assert.deepEqual([r.ok, r.total, r.files, r.extra], [true, 8637, 647, 148]);
+});
+for (const [name, mutate] of [
+  ["missing engine result", p => delete p.projects.legacy],
+  ["wrong engine", p => p.projects.scratch.report.engine = "mariadb"],
+  ["truncated result", p => p.projects.financial.report.results.pop()],
+  ["duplicate file", p => p.projects.legacy.report.results.push(p.projects.legacy.report.results[0])],
+  ["mismatched repeated title", p => p.unit.report.testResults[0].assertionResults[0].fullName = "new"],
+]) test(name, () => { const p = input(); mutate(p); assert.throws(() => evaluateFull(p)); });
+for (const [name, mutate] of [
+  ["masked unhandled error", p => p.projects.legacy.report.unhandled++],
+  ["literal equality hiding a false pass", p => p.readSource = f => f.endsWith("u0.test.ts") ? "expect(true).toBe(true)" : ""],
+  ["unit zero assertions", p => p.unit.report.testResults[0].assertionResults[0].meta.qaAssertions = 0],
+  ["masked skip with successful unit exit", p => p.unit.report.testResults[0].assertionResults[0].status = "pending"],
+  ["unit hook failure", p => p.unit.report.testResults[0].qaSuiteError = true],
+  ["zero assertions", p => p.projects.scratch.report.results[0].cases[0].assertions = 0],
+  ["failed SQL process", p => p.projects.financial.exit = 1],
+  ["missing unit metadata", p => delete p.unit.report.testResults[0].assertionResults[0].meta],
+  ["skipped integration test", p => p.projects.financial.report.results.find(s => s.file.endsWith(".integration.test.ts")).cases[0].status = "pending"],
+  ["setup error", p => p.projects.scratch.report.results[0].setupFailed = true],
+]) test(name, () => { const p = input(); mutate(p); assert.equal(evaluateFull(p).ok, false); });
+
+test("ignore examples and real comparisons but detect standalone literal assertions", () => {
+  const src = [
+    "// expect(true).toBe(true);", "'expect(true).toBe(true)'", "expect(isValid).toBe(true);",
+    "expect(false).toEqual(false);", "expect(1).toStrictEqual(1);", "expect(true, 'guard').toBe(true);",
+  ].join("\n");
+  assert.deepEqual(literalPasses("demo.test.ts", src), [4, 5, 6]);
+});
