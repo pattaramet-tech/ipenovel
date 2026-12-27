@@ -10,6 +10,11 @@
  * auth.me: the same cookies ask auth.sessions.list for the one current row,
  * which must be active.
  *
+ * IPE-SESSION-01-R1A: the local session matrix (scripts/e2e-local-session-
+ * matrix.mjs) opts its server child alone into READER_SESSION_CONTROLS, the
+ * switch under which the SDK adopts a v1 fixture cookie into a registry row;
+ * without it every valid fixture state was refused with session_slot_missing.
+ *
  * The network cases run against a real local node:http server, so the exact
  * Cookie header the verification sends is asserted, not mocked. No browser,
  * no real session and no database is needed; the browser-side behaviour of
@@ -546,6 +551,15 @@ describe("verifyStorageStateSession confirms the reader slot with auth.sessions.
     const result = await verify(target);
     return { result, target, message: result.ok ? "" : result.message };
   };
+  /**
+   * The row auth.sessions.list returns for an ADOPTED v1 cookie: what the
+   * local matrix server (READER_SESSION_CONTROLS=true) holds for each of its
+   * fixture sessions once their first authenticated request has run
+   * adoptLegacySession (createdVia "adoption"). The list request itself
+   * takes the active-row path, so lastSeenAt is already set.
+   */
+  const adoptedFixtureRow = (overrides: object = {}) =>
+    sessionRow({ clientLabel: "Chrome · Linux", createdVia: "adoption", ...overrides });
 
   it("valid: the current row is active, beside the account's other active sessions", async () => {
     const target = await server(() => ({
@@ -586,6 +600,25 @@ describe("verifyStorageStateSession confirms the reader slot with auth.sessions.
     });
     expect(urls(admin)).toEqual(ME_THEN_LIST);
   });
+
+  it.each([
+    ["reader", "user", { id: 7, role: "user" }],
+    ["admin", "admin", { id: 1, role: "admin" }],
+  ] as const)(
+    "local fixture: the row adopted for a v1 cookie is the current active row of the %s state",
+    async (_label, kind, user) => {
+      const target = await server(
+        () => ({ body: sessionsList([adoptedFixtureRow()]) }),
+        () => ({ body: signedIn(user.role, user.id) })
+      );
+      expect(await verify(target, kind)).toEqual({
+        ok: true,
+        user,
+        expiresAtMs: NOW + 30 * DAY_MS,
+      });
+      expect(urls(target)).toEqual(ME_THEN_LIST);
+    }
+  );
 
   it("both requests carry the same scoped cookies, and nothing else", async () => {
     const target = await server(() => ({ body: activeList() }));
@@ -651,6 +684,19 @@ describe("verifyStorageStateSession confirms the reader slot with auth.sessions.
   ] as const)("no current: refused with %s", async (_case, body) => {
     const { result } = await checked(() => ({ body }));
     expect(result).toMatchObject({ ok: false, code: "session_slot_missing" });
+  });
+
+  it.each([
+    ["a missing row", sessionsList([], false), "session_slot_missing"],
+    ["a pending row", sessionsList([adoptedFixtureRow({ status: "pending_choice" })]), "session_slot_pending"],
+  ] as const)("admin state too: refused for %s", async (_case, body, code) => {
+    // A global admin is never allocated a pending row (IPE-SESSION-01), but
+    // that exemption is the registry's: the checker stays role-blind, so an
+    // admin state whose current row is missing or pending is refused exactly
+    // like a reader's.
+    const target = await server(() => ({ body }), () => ({ body: signedIn("admin", 1) }));
+    expect(await verify(target, "admin")).toMatchObject({ ok: false, code });
+    expect(urls(target)).toEqual(ME_THEN_LIST);
   });
 
   it.each([
@@ -1163,6 +1209,47 @@ describe("gate, capture script and smoke specs are wired to the session checks",
         `gh secret set ${githubSecretNameFor("staging", kind)} --repo pattaramet-tech/ipenovel`
       );
     }
+  });
+});
+
+describe("the local session matrix opts its server child alone into the reader session controls", () => {
+  const repoRoot = path.resolve(__dirname, "..");
+  /** Comments are stripped, so a sentence naming the flag never counts as code. */
+  const code = (relative: string) =>
+    fs
+      .readFileSync(path.join(repoRoot, relative), "utf8")
+      .replace(/\r\n/g, "\n")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/(^|[^:])\/\/.*$/gm, "$1");
+
+  // The matrix server runs from dist/ against the disposable database with
+  // v1 fixture cookies that have no registry row. The SDK adopts those only
+  // while the controls are on (server/_core/sdk.ts resolveRegistryRow); with
+  // them off, auth.sessions.list has no current row and every VALID fixture
+  // state is refused with session_slot_missing.
+
+  it("starts the server with READER_SESSION_CONTROLS=true once every guard has passed", () => {
+    const matrix = code("scripts/e2e-local-session-matrix.mjs");
+    const lastGuard = matrix.indexOf("port ${port} is busy");
+    const serverEnv = matrix.indexOf("const serverEnv = {");
+    const flag = matrix.indexOf('READER_SESSION_CONTROLS: "true"');
+    expect(lastGuard).toBeGreaterThan(-1);
+    expect(serverEnv).toBeGreaterThan(lastGuard);
+    expect(flag).toBeGreaterThan(serverEnv);
+    expect(flag).toBeLessThan(matrix.indexOf("};", serverEnv));
+    expect(matrix.indexOf("startServer(port, serverEnv)")).toBeGreaterThan(flag);
+  });
+
+  it("overrides an inherited value for that child only, and never mutates process.env", () => {
+    const matrix = code("scripts/e2e-local-session-matrix.mjs");
+    // The child's env is spread over the inherited one, so the flag wins.
+    expect(matrix).toContain(
+      'env: { ...process.env, ...env, NODE_ENV: "production", PORT: String(port) }'
+    );
+    // Written exactly once, in that env: the fixture, Playwright and capture
+    // children inherit whatever the runner had, and process.env is never
+    // assigned (a mutation would be a second occurrence).
+    expect(matrix.match(/READER_SESSION_CONTROLS/g)).toHaveLength(1);
   });
 });
 

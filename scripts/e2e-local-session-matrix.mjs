@@ -4,7 +4,8 @@
  * Proves, on a real server, everything the staging auth gates rely on:
  *
  *   1. a production server is started from dist/ against the disposable
- *      ipenovel_test database on loopback (anything else is refused);
+ *      ipenovel_test database on loopback (anything else is refused), with
+ *      READER_SESSION_CONTROLS=true for that child alone - see serverEnv;
  *   2. two throwaway accounts (reader, admin) and their sessions are seeded by
  *      scripts/e2e-local-session-fixtures.ts - no real account is involved;
  *   3. Playwright runs the session spec and the real auth/admin smoke specs:
@@ -166,6 +167,14 @@ async function main() {
     DATABASE_URL: process.env.DATABASE_URL.trim(),
     JWT_SECRET: jwtSecret,
     VITE_APP_ID: appId,
+    // The local v1 fixture cookies have no registry row, and the SDK adopts
+    // them only while the reader session controls are on; with them off,
+    // auth.sessions.list answers no current row and every VALID state is
+    // refused with session_slot_missing. For this child alone: startServer
+    // spreads `env` over process.env, so an inherited "false" is overridden
+    // here and nothing global is mutated - the fixture, Playwright and
+    // capture children keep whatever they inherited.
+    READER_SESSION_CONTROLS: "true",
   };
 
   console.log(`[session-matrix] database=${serverDatabase.host}:${serverDatabase.port}/${serverDatabase.database} server=${origin}`);
