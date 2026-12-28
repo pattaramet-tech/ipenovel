@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, vi } from "vitest";
 import { eq, and } from "drizzle-orm";
 import { appRouter } from "./routers";
 import type { TrpcContext } from "./_core/context";
@@ -29,6 +29,8 @@ import { coupons, couponUsages, sportsMatchRewards, dailyCheckins, orders, payme
 
 function userContext(userId: number): TrpcContext {
   return {
+    authSession: null,
+    authSessionExpiresAt: null,
     user: {
       id: userId,
       openId: `coupon-owner-${userId}`,
@@ -273,6 +275,91 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
 
     await cleanupSportsReward(couponId);
     await deleteFixtures({ couponIds: [globalCoupon.id], userIds: [userA.id, userB.id] });
+  });
+
+  it("loads a full cart in one select without exposing or duplicating campaign coupons", async () => {
+    const database = getTestDb();
+    const owner = await createTestUser();
+    const other = await createTestUser();
+    const prefix = uniqueTestTag("BATCH").toUpperCase();
+    const code = (i: number) => prefix + "-" + i;
+    const orderIds: number[] = [];
+    const couponIds: number[] = [];
+    try {
+      // A distinct month per award preserves the monthly owner constraint.
+      const awards = Array.from({ length: 25 }, (_, i) => ({
+        code: code(i),
+        discountType: "flat" as const,
+        discountValue: "5.00",
+        scope: "user" as const,
+        ownerUserId: owner.id,
+        minPurchaseAmount: String(i * 10),
+        campaignMonth: i < 4 ? "2026-0" + (i + 1) : null,
+      }));
+      await database.insert(coupons).values(awards);
+      const inserted = await database.select({ id: coupons.id }).from(coupons)
+        .where(eq(coupons.ownerUserId, owner.id));
+      couponIds.push(...inserted.map(row => row.id));
+      expect(couponIds).toHaveLength(25);
+
+      const reservations = [
+        { userId: owner.id, status: "rejected", i: 0 },
+        { userId: owner.id, status: "pending", i: 0 },
+        { userId: owner.id, status: "cancelled", i: 1 },
+        { userId: other.id, status: "approved", i: 2 },
+        { userId: owner.id, status: "rejected", i: 3 },
+      ] as const;
+      for (const entry of reservations) {
+        const [header] = await database.insert(orders).values({
+          orderNumber: uniqueTestTag("r3"),
+          userId: entry.userId,
+          status: entry.status,
+          couponCodeSnapshot: code(entry.i),
+        });
+        orderIds.push(header.insertId);
+      }
+      const listed = async (userId?: number) => (await db.getActiveCouponsForCart("15", userId))
+        .filter(c => c.code.startsWith(prefix));
+      const select = vi.spyOn(database, "select");
+      try {
+        const cart = await listed(owner.id);
+        expect(select).toHaveBeenCalledTimes(1);
+        expect(cart.map(c => c.code)).toEqual(awards.filter((_, i) => i !== 0 && i !== 3).map(a => a.code));
+        expect(cart[0]).toMatchObject({ canUse: true, needMoreAmount: "0.00", discountValue: "5.00" });
+        expect(cart[1]).toMatchObject({ canUse: false, needMoreAmount: "5.00" });
+        expect(await listed(other.id)).toEqual([]);
+        expect(await listed()).toEqual([]);
+      } finally {
+        select.mockRestore();
+      }
+    } finally {
+      await deleteFixtures({ orderIds, couponIds, userIds: [owner.id, other.id] });
+    }
+  });
+
+  it("keeps sports-first reward precedence and denies conflicting personal owners in the cart", async () => {
+    const database = getTestDb();
+    const owner = await createTestUser();
+    const other = await createTestUser();
+    const { couponId, code } = await createSportsRewardCoupon(owner.id);
+    const visible = async (userId: number) => (await db.getActiveCouponsForCart("100", userId))
+      .some(c => c.id === couponId);
+    try {
+      await database.insert(dailyCheckins).values({
+        userId: other.id, couponId, status: "void", checkinDate: "2026-01-01",
+      });
+      expect(await visible(owner.id)).toBe(true);
+      expect(await visible(other.id)).toBe(false);
+      await database.update(coupons).set({ scope: "user", ownerUserId: other.id })
+        .where(eq(coupons.id, couponId));
+      expect(await visible(owner.id)).toBe(false);
+      expect(await visible(other.id)).toBe(false);
+      await expect(orderService.validateAndApplyCoupon(code, "100.00", undefined, other.id)).rejects.toThrow(/owner_mismatch/);
+    } finally {
+      await database.delete(dailyCheckins).where(eq(dailyCheckins.couponId, couponId));
+      await cleanupSportsReward(couponId);
+      await deleteFixtures({ userIds: [owner.id, other.id] });
+    }
   });
 
   it("9a. Slip checkout + manual approval records coupon usage for the owner", async () => {
