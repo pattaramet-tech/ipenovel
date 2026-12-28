@@ -8,6 +8,18 @@ import { join } from "node:path";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 
+test("promotion keeps candidate setup files isolated from the control plane", () => {
+  const workflow = readFileSync(join(root, ".github/workflows/production-promotion.yml"), "utf8");
+  const checkout = workflow.indexOf("path: qualification/candidate");
+  const guard = workflow.indexOf("test ! -e qualification && test ! -L qualification");
+  assert.ok(guard >= 0 && guard < checkout);
+  assert.match(workflow, /ref: \$\{\{ inputs\.candidate_sha \}\}\s+path: qualification\/candidate\s+fetch-depth: 0/);
+  assert.ok(workflow.includes('test "$(git -C qualification/candidate rev-parse HEAD)" = "$PRODUCTION_CANDIDATE_SHA"'));
+  assert.match(workflow, /cache-dependency-path: qualification\/candidate\/pnpm-lock\.yaml/);
+  const dirs = Array.from(workflow.matchAll(/working-directory:\s*(\S+)/g), m => m[1]);
+  assert.deepEqual(dirs, Array(5).fill("qualification/candidate"));
+});
+
 test("disposable runner refuses external targets before Docker or migration", () => {
   for (const key of ["TEST_DATABASE_URL", "DATABASE_URL", "DOCKER_HOST", "DOCKER_CONTEXT"]) {
     const result = spawnSync(process.execPath, ["scripts/qa-disposable.mjs", "mysql"], {
@@ -122,7 +134,7 @@ test("CI receives the private report path on a rejected partial run", () => {
     assert.ok(report.cases.length >= 8);
     assert.ok(report.cases.every(row => row.status === "passed" && row.assertions > 0));
     const workflow = readFileSync(join(root, ".github/workflows/production-promotion.yml"), "utf8");
-    assert.match(workflow, /id: release_gate\s+working-directory: candidate\s+run: pnpm test:gate/);
+    assert.match(workflow, /id: release_gate\s+working-directory: qualification\/candidate\s+run: pnpm test:gate/);
     assert.match(workflow, /always\(\) && steps\.release_gate\.outputs\.qa_report != ''/);
     assert.match(workflow, /path: \$\{\{ steps\.release_gate\.outputs\.qa_report \}\}/);
   } finally {

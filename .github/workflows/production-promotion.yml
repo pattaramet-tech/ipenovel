@@ -91,12 +91,20 @@ jobs:
       - name: Run SHA-bound Production preflight
         run: node scripts/production-promotion-preflight.mjs
 
+      # Vitest 2 can resolve relative setup files from the checkout's parent.
+      # Keep the candidate under a fresh directory without control-plane files.
+      - name: Require an unused qualification directory
+        run: test ! -e qualification && test ! -L qualification
+
       - name: Checkout exact candidate
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.candidate_sha }}
-          path: candidate
+          path: qualification/candidate
           fetch-depth: 0
+
+      - name: Verify exact candidate revision
+        run: test "$(git -C qualification/candidate rev-parse HEAD)" = "$PRODUCTION_CANDIDATE_SHA"
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v6
@@ -108,22 +116,22 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-          cache-dependency-path: candidate/pnpm-lock.yaml
+          cache-dependency-path: qualification/candidate/pnpm-lock.yaml
 
       - name: Install exact candidate dependencies
-        working-directory: candidate
+        working-directory: qualification/candidate
         run: pnpm install --frozen-lockfile
 
       - name: Typecheck exact candidate
-        working-directory: candidate
+        working-directory: qualification/candidate
         run: pnpm check
 
       - name: Build exact candidate
-        working-directory: candidate
+        working-directory: qualification/candidate
         run: pnpm build
 
       - name: Qualify gate and prepare disposable runners
-        working-directory: candidate
+        working-directory: qualification/candidate
         run: |
           node --test scripts/lib/qaGate.test.mjs scripts/lib/qaRuntime.test.mjs scripts/lib/qaFull.test.mjs scripts/lib/qaMerchant.test.mjs
           pnpm exec playwright install --with-deps chromium
@@ -132,7 +140,7 @@ jobs:
 
       - name: Run exact candidate release gate
         id: release_gate
-        working-directory: candidate
+        working-directory: qualification/candidate
         run: pnpm test:gate
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
