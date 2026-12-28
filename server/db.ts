@@ -5892,6 +5892,7 @@ export async function creditWalletBalance(userId: number, amount: string, refere
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
+  if (["topup", "wallet_topup"].includes(referenceType)) throw new Error("Use transactional top-up approval");
   const account = await getOrCreateWalletAccount(userId);
   const currentBalance = parseFloat(account.balance);
   const creditAmount = parseFloat(amount);
@@ -5915,6 +5916,28 @@ export async function creditWalletBalance(userId: number, amount: string, refere
   return newBalance;
 }
 
+// Call only after locking the subject. Under REPEATABLE READ a snapshot may
+// predate a competing settlement. Use a current, user-indexed locking read.
+async function assertTopupNotCredited(tx: any, topupId: number, userId: number) {
+  const match = and(
+    eq(walletTransactions.type, "topup_approved"),
+    inArray(walletTransactions.referenceType, ["topup", "wallet_topup"]),
+    eq(walletTransactions.referenceId, topupId),
+  );
+  const [credit] = await tx.select({ id: walletTransactions.id }).from(walletTransactions)
+    .where(and(eq(walletTransactions.userId, userId), match)).limit(1).for("update");
+  if (credit) throw new Error("This top-up has already been credited. Cannot repair.");
+  const [log] = await tx.select({ id: topupLogs.id }).from(topupLogs)
+    .where(and(eq(topupLogs.userId, userId), inArray(topupLogs.reference,
+      [`topup-${topupId}`, `topup-${topupId}-repair`]))).limit(1).for("update");
+  if (log) throw new Error("Top-up already logged. Manual reconciliation required.");
+  // Historical corruption can point to another owner. Avoid a full-table
+  // locking scan on referenceId (legacy schema has no index on that column).
+  const [other] = await tx.select({ id: walletTransactions.id }).from(walletTransactions)
+    .where(and(match, ne(walletTransactions.userId, userId))).limit(1);
+  if (other) throw new Error("Top-up owner mismatch. Manual reconciliation required.");
+}
+
 export async function approveWalletTopup(topupId: number, adminUserId: number | null, outerTx?: any) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
@@ -5926,7 +5949,10 @@ export async function approveWalletTopup(topupId: number, adminUserId: number | 
       throw new Error("Wallet top-up not found");
     }
     const topup = topupResult[0];
-    if (topup.status === "approved") throw new Error("Wallet top-up already processed by another request");
+    if (topup.status !== "pending" && topup.status !== "pending_review") {
+      throw new Error("Wallet top-up already processed by another request");
+    }
+    await assertTopupNotCredited(tx, topupId, topup.userId);
     const snapshot = parseProviderSnapshot(topup.extractedData);
     if (snapshot.bankTransactionReference) await claimProviderTransaction(tx, "wallet", topupId, snapshot);
 
@@ -6044,8 +6070,13 @@ export async function rejectWalletTopup(topupId: number, adminUserId: number, re
   // source (active merge, completed merge without release, compensation
   // donor) must not gain inbox rows from a top-up outcome.
   return await withAccountMergeWalletTopupMutationGuard(topupId, undefined, async (tx) => {
-    const topup = await tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1);
+    const topup = await tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1).for("update");
     if (!topup || topup.length === 0) throw new Error("Wallet top-up not found");
+
+    if (topup[0].status !== "pending" && topup[0].status !== "pending_review") {
+      throw new Error("Wallet top-up cannot be rejected - already processed or not in pending state");
+    }
+    await assertTopupNotCredited(tx, topupId, topup[0].userId);
 
     // Conditional update - only reject if still pending or pending_review (idempotency)
     const updateResult = await tx
@@ -6120,9 +6151,9 @@ export async function repairWalletTopupCredit(
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  return await db.transaction(async (tx) => {
+  return await withAccountMergeWalletTopupMutationGuard(topupId, undefined, async (tx) => {
     // Step 1: Fetch topup
-    const topupResult = await tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1);
+    const topupResult = await tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1).for("update");
     if (!topupResult || topupResult.length === 0) {
       throw new Error("Wallet top-up not found");
     }
@@ -6133,25 +6164,17 @@ export async function repairWalletTopupCredit(
       throw new Error(`Cannot repair top-up with status ${topup.status}. Only approved top-ups can be repaired.`);
     }
 
-    // Step 3: Check if already credited
-    const existingTransaction = await tx
-      .select()
-      .from(walletTransactions)
-      .where(
-        and(
-          eq(walletTransactions.referenceType, "topup"),
-          eq(walletTransactions.referenceId, topupId),
-          eq(walletTransactions.type, "topup_approved" as any)
-        )
-      )
-      .limit(1);
-
-    if (existingTransaction && existingTransaction.length > 0) {
-      throw new Error("This top-up has already been credited. Cannot repair.");
+    // A missing reference alone is not evidence of a missing credit.
+    await assertTopupNotCredited(tx, topupId, topup.userId);
+    const principal = Math.round(Number(topup.requestedAmount) * 100);
+    const bonus = Math.round(Number(topup.bonusAmount) * 100);
+    if (!topup.approvedAt || !topup.creditedAmount || !(principal > 0) || !(bonus >= 0) ||
+        Math.round(Number(topup.creditedAmount) * 100) !== principal + bonus) {
+      throw new Error("Unverified top-up amount or date. Manual reconciliation required.");
     }
 
     // Step 4: Get or create wallet account
-    let account = await tx.select().from(walletAccounts).where(eq(walletAccounts.userId, topup.userId)).limit(1);
+    let account = await tx.select().from(walletAccounts).where(eq(walletAccounts.userId, topup.userId)).limit(1).for("update");
     if (!account || account.length === 0) {
       await tx.insert(walletAccounts).values({
         userId: topup.userId,
@@ -6159,12 +6182,31 @@ export async function repairWalletTopupCredit(
         createdAt: new Date(),
         updatedAt: new Date(),
       });
-      account = await tx.select().from(walletAccounts).where(eq(walletAccounts.userId, topup.userId)).limit(1);
+      account = await tx.select().from(walletAccounts).where(eq(walletAccounts.userId, topup.userId)).limit(1).for("update");
       if (!account || account.length === 0) {
         throw new Error("Failed to create wallet account");
       }
     }
 
+    const proof = parseProviderSnapshot(topup.extractedData);
+    if (proof.bankTransactionReference) await claimProviderTransaction(tx, "wallet", topupId, proof);
+    const history = await tx.select({
+      before: walletTransactions.balanceBefore, after: walletTransactions.balanceAfter,
+      type: walletTransactions.type, ref: walletTransactions.referenceId,
+      kind: walletTransactions.referenceType,
+    }).from(walletTransactions).where(eq(walletTransactions.userId, topup.userId))
+      .orderBy(asc(walletTransactions.id)).for("update");
+    let previous = 0;
+    for (const row of history) {
+      if (Number(row.before) !== previous || (row.type === "topup_approved" &&
+          (row.ref == null || !["topup", "wallet_topup"].includes(row.kind)))) {
+        throw new Error("Ambiguous wallet history. Manual reconciliation required.");
+      }
+      previous = Number(row.after);
+    }
+    if (Number(account[0].balance) !== previous) {
+      throw new Error("Wallet balance mismatch. Manual reconciliation required.");
+    }
     // Step 5: Calculate credit amount
     const creditAmount = topup.creditedAmount || topup.requestedAmount;
     const currentBalance = parseFloat(account[0].balance);
@@ -6193,7 +6235,7 @@ export async function repairWalletTopupCredit(
     const absAmount = Math.abs(parseFloat(creditAmount)).toFixed(2);
     await tx.insert(topupLogs).values({
       userId: topup.userId,
-      amount: absAmount,
+      amount: topup.requestedAmount,
       bonus: topup.bonusAmount || "0.00",
       total: absAmount,
       method: "slip",
@@ -8473,7 +8515,7 @@ export async function approveWalletTopupWithOCR(
   // REAL DATABASE TRANSACTION: All operations succeed or all rollback
   return await db.transaction(async (tx) => {
     // Step 1: Fetch topup INSIDE transaction for consistency
-    const topupResult = await tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1);
+    const topupResult = await tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1).for("update");
     if (!topupResult || topupResult.length === 0) {
       throw new Error("Wallet top-up not found");
     }
@@ -8481,6 +8523,10 @@ export async function approveWalletTopupWithOCR(
 
     // Step 2: Only proceed if status is pending or pending_review (idempotency)
     if (ocrData.status === "approved") {
+      if (topup.status !== "pending") return topup;
+      await assertTopupNotCredited(tx, topupId, topup.userId);
+      const proof = parseProviderSnapshot(topup.extractedData);
+      if (proof.bankTransactionReference) await claimProviderTransaction(tx, "wallet", topupId, proof);
       // For auto-approval: only update if still pending
       const updateResult = await tx
         .update(walletTopups)
@@ -8508,7 +8554,7 @@ export async function approveWalletTopupWithOCR(
       const affectedRows = (resultHeader as any)?.affectedRows || 0;
       if (affectedRows === 0) {
         // Already processed - return existing topup without crediting again
-        const existing = await tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1);
+        const existing = await tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1).for("update");
         return existing[0];
       }
     } else {
@@ -8546,11 +8592,11 @@ export async function approveWalletTopupWithOCR(
         // Stale OCR outcome racing a terminal transition: return the current
         // row UNCHANGED so the caller sees the authoritative settled state
         // instead of reverting an approved/rejected/cancelled topup.
-        const existing = await tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1);
+        const existing = await tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1).for("update");
         return existing[0];
       }
       
-      const updated = await tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1);
+      const updated = await tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1).for("update");
       return updated[0];
     }
 
@@ -8559,7 +8605,7 @@ export async function approveWalletTopupWithOCR(
       const creditAmount = ocrData.creditedAmount;
       
       // Get or create wallet account
-      let account = await tx.select().from(walletAccounts).where(eq(walletAccounts.userId, topup.userId)).limit(1);
+      let account = await tx.select().from(walletAccounts).where(eq(walletAccounts.userId, topup.userId)).limit(1).for("update");
       if (!account || account.length === 0) {
         await tx.insert(walletAccounts).values({
           userId: topup.userId,
@@ -8567,7 +8613,7 @@ export async function approveWalletTopupWithOCR(
           createdAt: new Date(),
           updatedAt: new Date(),
         });
-        account = await tx.select().from(walletAccounts).where(eq(walletAccounts.userId, topup.userId)).limit(1);
+        account = await tx.select().from(walletAccounts).where(eq(walletAccounts.userId, topup.userId)).limit(1).for("update");
         if (!account || account.length === 0) {
           throw new Error("Failed to create wallet account");
         }
@@ -8620,7 +8666,7 @@ export async function approveWalletTopupWithOCR(
     }
 
     // Return updated topup
-    const updated = await tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1);
+    const updated = await tx.select().from(walletTopups).where(eq(walletTopups.id, topupId)).limit(1).for("update");
     return updated[0];
   });
 }

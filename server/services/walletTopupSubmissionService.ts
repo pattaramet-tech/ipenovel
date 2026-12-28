@@ -652,26 +652,6 @@ async function handleOCRError(
 }
 
 /**
- * Credit wallet idempotently - never double-credit
- */
-async function creditWalletIdempotent(userId: number, topupId: number, amount: string): Promise<void> {
-  // Check if wallet transaction already exists for this topup
-  const existingTransaction = await db.getWalletTransactionByReference(
-    userId,
-    "wallet_topup",
-    topupId.toString()
-  );
-
-  if (existingTransaction) {
-    // Already credited, return idempotently
-    return;
-  }
-
-  // Credit wallet in transaction
-  await db.creditWalletBalance(userId, amount, "wallet_topup", parseInt(topupId.toString()));
-}
-
-/**
  * Get existing references for wallet (for duplicate detection)
  */
 async function getExistingReferencesForWallet(userId: number): Promise<string[]> {

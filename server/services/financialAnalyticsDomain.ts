@@ -204,7 +204,7 @@ export function aggregateSales(input:SalesInput,range:SalesRange,detailDay?:stri
     if(t.at===null){issue("TOPUP_APPROVAL_DATE_UNKNOWN",safeAmount(t.requestedAmount));continue;}
     const relevant=inSalesRange(t.at,range);
     if(!relevant&&!t.wallet.some(w=>inSalesRange(w.at,range)))continue;
-    const principal=safeAmount(t.requestedAmount),bonus=safeAmount(t.bonusAmount),credits=t.wallet.filter(w=>w.type==="topup_approved"&&w.referenceType==="topup"&&w.referenceId===t.id);
+    const principal=safeAmount(t.requestedAmount),bonus=safeAmount(t.bonusAmount),credits=t.wallet.filter(w=>w.type==="topup_approved"&&(w.referenceType==="topup"||w.referenceType==="wallet_topup")&&w.referenceId===t.id);
     const uid=canonical(t.userId);
     if(principal<=0||bonus<0||t.creditedAmount===null||safeAmount(t.creditedAmount)!==principal+bonus||credits.length!==1||!same(credits[0].userId,t.userId)||safeAmount(credits[0].amount)!==principal+bonus||credits[0].at===null||credits[0].at>range.asOf){
       if(relevant||t.wallet.some(w=>inSalesRange(w.at,range)))issue("TOPUP_CREDIT_UNVERIFIED",principal);continue;

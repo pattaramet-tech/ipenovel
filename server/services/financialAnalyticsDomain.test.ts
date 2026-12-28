@@ -32,6 +32,19 @@ describe("financial snapshot",()=>{
  it("caps chapter refund using previous history",()=>{const debit=ledger(1,2,"100.00","debit","episode_purchase",1,prev);const c:ChapterFact={id:1,userId:1,novelId:1,episodeId:2,pricePaid:"100.00",at:prev,walletTransactionId:1,debit};const old=ledger(2,2,"30.00","refund","episode_purchase",1,prev+10), latest=ledger(3,2,"50.00","refund","episode_purchase"), excess=ledger(4,2,"30.00","refund","episode_purchase",1,d+10);const result=aggregateSales(input({chapters:[c],ledger:[old,latest,excess]}),range);expect(result.totals.chapterRefund).toBe(5000);expect(result.totals.novelNet).toBe(-5000);});
  it("resolves only completed merge with both receipts and separates internal transfers",()=>{const w=ledger(1,1,"100.00","debit","order",2), adj=ledger(2,1,"50.00","adjust","account_merge_financial",2);const result=aggregateSales(input({orders:[order({source:"wallet",wallet:[w]})],ledger:[w,adj],merges:[{sourceUserId:2,targetUserId:1,status:"completed",dataReceipt:1,financialReceipt:1}]}),range);expect(result.totals.walletOrders).toBe(10000);expect(result.totals.cashReceipts).toBe(0);expect(result.totals.internalAdjustment).toBe(5000);expect(result.customers[0].userId).toBe(1);const uncertain=aggregateSales(input({orders:[order({source:"wallet",wallet:[w]})],ledger:[w],merges:[{sourceUserId:2,targetUserId:1,status:"completed",dataReceipt:null,financialReceipt:1}]}),range);expect(uncertain.totals.walletOrders).toBe(0);expect(uncertain.totals.unknownChannelOrders).toBe(10000);});
  it("separates missing point proof without subtracting discounts again",()=>{const r=aggregateSales(input({orders:[order({pointsDiscountAmount:"10.00",totalAmount:"90.00"})]}),range);expect(r.totals.pointsDiscount).toBe(1000);expect(r.totals.pointsUsed).toBe(0);expect(r.totals.novelNet).toBe(9000);expect(r.issues.map(i=>i.code)).toContain("ORDER_POINTS_LEDGER_MISMATCH");});
+ it("counts an OCR alias once and rejects mixed duplicate or wrong-owner credits",()=>{
+   const credit=ledger(11,1,"105.00","topup_approved","wallet_topup");
+   const compute=(wallet:LedgerFact[])=>aggregateSales(input({ledger:wallet,topups:[{
+     id:1,userId:1,requestedAmount:"100.00",bonusAmount:"5.00",creditedAmount:"105.00",
+     at:d,status:"approved",wallet
+   }]}),range);
+   expect(compute([credit]).totals).toMatchObject({cashReceipts:10000,topupBonus:500,topups:1});
+   for(const rows of [[credit,{...credit,id:12,referenceType:"topup"}],[{...credit,userId:2}]]){
+     const result=compute(rows);
+     expect(result.totals.cashReceipts).toBe(0);
+     expect(result.issues.map(i=>i.code)).toContain("TOPUP_CREDIT_UNVERIFIED");
+   }
+ });
  it("requires matching topup principal and bonus credit",()=>{const r=aggregateSales(input({topups:[{id:1,userId:1,requestedAmount:"100.00",bonusAmount:"5.00",creditedAmount:"105.00",at:d,status:"approved",wallet:[ledger(1,1,"110.00","topup_approved","topup")]}]}),range);expect(r.totals.cashReceipts).toBe(0);expect(r.issues[0].code).toBe("TOPUP_CREDIT_UNVERIFIED");});
  it("never silently counts an invalid or inconsistent source",()=>{const r=aggregateSales(input({orders:[order({totalAmount:"0.01"})]}),range);expect(r.totals.novelNet).toBe(0);expect(r.issues).toEqual([{code:"ORDER_MONEY_MISMATCH",count:1,amount:1}]);});
  it("classifies legacy signed admin adjustments without treating them as sales",()=>{
