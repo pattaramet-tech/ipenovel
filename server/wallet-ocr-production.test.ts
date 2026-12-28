@@ -1,3 +1,5 @@
+import { eq } from "drizzle-orm";
+import { walletTopups, walletTransactions, topupLogs } from "../drizzle/schema";
 import { describe, it, expect, onTestFinished } from "vitest";
 import * as db from "./db";
 import {
@@ -33,6 +35,86 @@ describe("Wallet OCR Production Safety Tests", () => {
   async function pendingTopup(testUserId: number, amount: string) {
     return db.createWalletTopup(testUserId, amount, testSlipUrl);
   }
+
+  describe("IPE-FIN-02 duplicate and ambiguous credits", () => {
+    async function subject() {
+      const f = await newWorld();
+      const { id } = await pendingTopup(f.testUserId, "100.00");
+      const repair = () => db.repairWalletTopupCredit(id, f.adminId, "synthetic reconciliation");
+      const approve = () => db.approveWalletTopup(id, f.adminId);
+      const ocr = () => db.approveWalletTopupWithOCR(id, {
+        status: "approved", creditedAmount: "100.00", approvalSource: "ocr_auto",
+        slipSubmittedAt: new Date(), ocrDecision: "approved",
+      });
+      const mark = () => f.world.conn.update(walletTopups).set({
+        status: "approved", approvedAt: new Date(), creditedAmount: "100.00", bonusAmount: "0.00",
+      }).where(eq(walletTopups.id, id));
+      return { ...f, id, repair, approve, ocr, mark };
+    }
+
+    for (const path of ["approve", "ocr"] as const) {
+      it("refuses repair after " + path + " and preserves exact balance and logs", async () => {
+        const f = await subject();
+        await f[path]();
+        const before = await qaWalletLedger(f.world, f.testUserId);
+        expect(before).toHaveLength(1);
+        expect(before[0].referenceType).toBe(path === "ocr" ? "wallet_topup" : "topup");
+        await expect(f.repair()).rejects.toThrow(/already been credited/);
+        await expect(db.rejectWalletTopup(f.id, f.adminId, "late")).rejects.toThrow();
+        expect(await qaWalletLedger(f.world, f.testUserId)).toEqual(before);
+        expect(await db.getWalletBalance(f.testUserId)).toBe("100.00");
+        expect(await qaTopupLogRows(f.world, f.testUserId)).toHaveLength(1);
+      });
+    }
+    it("serializes concurrent repairs for one approved, genuinely uncredited fixture", async () => {
+      const f = await subject();
+      await f.mark();
+      const results = await Promise.allSettled([f.repair(), f.repair()]);
+      expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
+      expect(await db.getWalletBalance(f.testUserId)).toBe("100.00");
+      expect(await qaWalletLedger(f.world, f.testUserId)).toHaveLength(1);
+      expect(await qaTopupLogRows(f.world, f.testUserId)).toHaveLength(1);
+    });
+    it("manual vs OCR vs repair leaves exactly one settlement", async () => {
+      const f = await subject();
+      await Promise.allSettled([f.approve(), f.ocr(), f.repair()]);
+      expect(await db.getWalletBalance(f.testUserId)).toBe("100.00");
+      expect(await qaWalletLedger(f.world, f.testUserId)).toHaveLength(1);
+      expect(await qaTopupLogRows(f.world, f.testUserId)).toHaveLength(1);
+    });
+    for (const scenario of ["wrong owner", "unlinked", "gap", "audit only", "bad amount"] as const) {
+      it("blocks repair with " + scenario + " evidence", async () => {
+        const f = await subject();
+        await f.mark();
+        const conn = f.world.conn;
+        if (scenario === "audit only") {
+          await conn.insert(topupLogs).values({userId:f.testUserId, amount:"100.00", total:"100.00",
+            method:"slip", reference:"topup-" + f.id});
+        } else if (scenario === "bad amount") {
+          await conn.update(walletTopups).set({creditedAmount:"200.00"}).where(eq(walletTopups.id, f.id));
+        } else {
+          await conn.insert(walletTransactions).values({
+            userId:scenario === "wrong owner" ? f.adminId : f.testUserId, type:"topup_approved",
+            referenceType:"wallet_topup", referenceId:scenario === "unlinked" ? null : scenario === "gap" ? f.id+1 : f.id,
+            amount:"100.00", balanceBefore:scenario === "gap" ? "310.00" : "0.00", balanceAfter:"100.00",
+          });
+        }
+        await expect(f.repair()).rejects.toThrow(/reconciliation required/);
+        expect(await db.getWalletBalance(f.testUserId)).toBe("0.00");
+        expect(await qaTopupLogRows(f.world, f.testUserId)).toHaveLength(scenario === "audit only" ? 1 : 0);
+      });
+    }
+    it("cannot credit, auto-credit or reject a stale pending row with a prior credit", async () => {
+      const f = await subject();
+      await f.world.conn.insert(walletTransactions).values({userId:f.testUserId, type:"topup_approved",
+        referenceType:"wallet_topup",referenceId:f.id,amount:"100.00",balanceBefore:"0.00",balanceAfter:"100.00"});
+      await expect(f.approve()).rejects.toThrow(/already been credited/);
+      await expect(f.ocr()).rejects.toThrow(/already been credited/);
+      await expect(db.rejectWalletTopup(f.id,f.adminId,"duplicate")).rejects.toThrow(/already been credited/);
+      expect(await qaWalletLedger(f.world, f.testUserId)).toHaveLength(1);
+      expect(await qaTopupLogRows(f.world, f.testUserId)).toHaveLength(0);
+    });
+  });
 
   describe("Phase 1: Transactional Approval + Credit", () => {
     it("should credit wallet and approve in single transaction", async () => {

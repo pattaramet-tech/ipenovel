@@ -82,13 +82,13 @@ export async function loadSalesInput(db:Executor,r:SalesRange):Promise<SalesInpu
   const topupSelect=sql`SELECT t.id,t.userId,t.requestedAmount,t.bonusAmount,t.creditedAmount,t.status,UNIX_TIMESTAMP(t.approvedAt) AS at FROM walletTopups t`;
   const topupRows=await rows<RawTopup>(db,sql`${topupSelect} WHERE ${topupFilter(r,[])}`);
   const topupSeen=new Set(topupRows.map(t=>t.id));
-  const missingTopups=Array.from(new Set(movementIds("topup",["topup_approved"]))).filter(id=>!topupSeen.has(id));
+  const missingTopups=Array.from(new Set([...movementIds("topup",["topup_approved"]),...movementIds("wallet_topup",["topup_approved"])])).filter(id=>!topupSeen.has(id));
   if(missingTopups.length)topupRows.push(...await rows<RawTopup>(db,sql`${topupSelect} WHERE t.status='approved' AND ${refs(sql`t.id`,missingTopups)}`));
   if(topupRows.length>MAX_ROWS)throw new Error("SALES_REPORT_TOO_LARGE");
   const tf=topupFilter(r,missingTopups);
   const topupLedger=group((await rows<RawLedger>(db,sql`
     SELECT ${ledgerFields} FROM walletTopups t
-    INNER JOIN walletTransactions w ON w.referenceType='topup' AND w.referenceId=t.id
+    INNER JOIN walletTransactions w ON w.referenceType IN ('topup','wallet_topup') AND w.referenceId=t.id
     WHERE ${tf} AND w.type='topup_approved' AND UNIX_TIMESTAMP(w.createdAt) <= ${r.asOf}`)).map(ledger),w=>w.referenceId!);
   const chapters=await rows<Omit<ChapterFact,"debit"|"at">&{at:unknown;debitId:number|null;debitUserId:number;debitType:string;debitReferenceType:string|null;debitReferenceId:number|null;debitAmount:unknown;debitAt:unknown}>(db,sql`
     SELECT ep.id,ep.userId,ep.novelId,ep.episodeId,ep.pricePaid,ep.walletTransactionId,UNIX_TIMESTAMP(ep.purchasedAt) AS at,
