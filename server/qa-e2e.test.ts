@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeEach, beforeAll, afterAll } from "vitest";
 import * as db from "./db";
 import * as orderService from "./services/orderService";
 
@@ -44,7 +44,8 @@ describe("E2E QA - Critical Business Flows", () => {
       author: "Test Author",
       description: "Test novel for QA",
     });
-    testNovel = novelResult;
+    testNovel = await db.getNovelById(novelResult.id);
+    if (!testNovel) throw Error("Missing QA novel");
 
     // Create paid episode 1
     const ep1Result: any = await db.createEpisode({
@@ -56,7 +57,7 @@ describe("E2E QA - Critical Business Flows", () => {
       fileUrl: "https://example.com/test-ep1.pdf",
     });
     testEpisode1 = {
-      id: (ep1Result as any)[0]?.insertId ?? (ep1Result as any).insertId,
+      id: ep1Result.id,
       novelId: testNovel.id,
       price: "50.00",
     };
@@ -71,43 +72,53 @@ describe("E2E QA - Critical Business Flows", () => {
       fileUrl: "https://example.com/test-ep2.pdf",
     });
     testEpisode2 = {
-      id: (ep2Result as any)[0]?.insertId ?? (ep2Result as any).insertId,
+      id: ep2Result.id,
       novelId: testNovel.id,
       price: "75.00",
     };
 
     // Create test coupon
-    const couponResult: any = await db.createCoupon({
+    await db.createCoupon({
       code: `TESTQA${userTs}`,
       discountType: "percentage",
       discountValue: "10",
-      isActive: true,
+
     });
-    testCoupon = couponResult;
+    testCoupon = await db.getCouponByCode("TESTQA" + userTs);
+    if (!testCoupon) throw Error("Missing QA coupon");
 
     // Get or create cart
     testCart = await db.getOrCreateCart(testUser.id);
   }, 60000);
+
+  // Independent buyers prevent an earlier purchase or pending cart from changing this case.
+  beforeEach(async () => {
+    const { createTestUser } = await import("./test-helpers/fixtures");
+    const buyer = await createTestUser();
+    testUser = await db.getUserByOpenId(buyer.openId);
+    if (!testUser) throw Error("Missing test buyer");
+    testCart = await db.getOrCreateCart(testUser.id);
+  });
 
   // ============ FLOW 1: Browse/Catalog Filtering and Sorting ============
 
   describe("Flow 1: Browse/Catalog Filtering and Sorting", () => {
     it("Test should filter novels by status", async () => {
       const novels = await db.getCatalogNovels({
-        filter: "published",
+        filter: "all",
         offset: 0,
         limit: 10,
       });
       expect(Array.isArray(novels)).toBe(true);
       // All novels should have status "published" if filter works
       novels.forEach((n: any) => {
-        if (n.status) expect(n.status).toBe("published");
+        expect(n.publicationStatus).toBe("published");
       });
     });
 
     it("Test should search novels by title", async () => {
       const novels = await db.getCatalogNovels({
-        searchTerm: "Test Novel",
+        search: testNovel.title,
         offset: 0,
         limit: 10,
       });
@@ -119,7 +130,7 @@ describe("E2E QA - Critical Business Flows", () => {
 
     it("Test should sort novels by creation date", async () => {
       const novels = await db.getCatalogNovels({
-        sortBy: "new",
+        sort: "new",
         offset: 0,
         limit: 10,
       });
@@ -129,8 +140,8 @@ describe("E2E QA - Critical Business Flows", () => {
 
     it("Test should handle combined filter and search", async () => {
       const novels = await db.getCatalogNovels({
-        filter: "published",
-        searchTerm: "Test",
+        filter: "all",
+        search: "Test",
         offset: 0,
         limit: 10,
       });
@@ -205,12 +216,12 @@ describe("E2E QA - Critical Business Flows", () => {
         testEpisode1.price
       );
       // Try to add same episode again
-      await db.addToCart(
+      await expect(db.addToCart(
         testCart.id,
         testEpisode1.id,
         testEpisode1.novelId,
         testEpisode1.price
-      );
+      )).rejects.toMatchObject({ cause: { code: "ER_DUP_ENTRY" } });
       const items = await db.getCartItems(testCart.id);
       expect(items.length).toBe(1);
     });
@@ -287,12 +298,18 @@ describe("E2E QA - Critical Business Flows", () => {
         testCoupon.code
       );
 
-      // Check coupon usage was recorded
+      expect(await db.getCouponUsageByOrderId(order.id)).toHaveLength(0);
+      const pending = await db.getPaymentByOrderId(order.id);
+      if (!pending) throw Error("Missing coupon payment");
+      await orderService.approvePayment(pending.id, String(testAdmin.id));
+      // Record usage only at approval.
       const coupon = await db.getCouponByCode(testCoupon.code);
       expect(coupon?.usageCount).toBeGreaterThan(0);
 
       // Check couponUsages table was updated
-      const usage = await db.getCouponUsageByOrderId(order.id);
+      const usages = await db.getCouponUsageByOrderId(order.id);
+      expect(usages).toHaveLength(1);
+      const [usage] = usages;
       expect(usage).toBeDefined();
       expect(usage?.couponId).toBe(testCoupon.id);
     });
@@ -675,7 +692,11 @@ describe("E2E QA - Critical Business Flows", () => {
         testCoupon.code
       );
 
-      // Check coupon usage was recorded
+      expect(await db.getCouponUsageByOrderId(order.id)).toHaveLength(0);
+      const pending = await db.getPaymentByOrderId(order.id);
+      if (!pending) throw Error("Missing coupon payment");
+      await orderService.approvePayment(pending.id, String(testAdmin.id));
+      // Record usage only at approval.
       const usages = await db.getCouponUsageByUserId(testUser.id);
       const usage = usages.find((u: any) => u.orderId === order.id);
       expect(usage).toBeDefined();
@@ -699,7 +720,7 @@ describe("E2E QA - Critical Business Flows", () => {
         fileUrl: "", // Empty initially
       });
       const episodeId =
-        (epResult as any)[0]?.insertId ?? (epResult as any).insertId;
+        epResult.id;
 
       // Simulate file upload and update
       const newFileUrl = "https://example.com/uploaded-file.pdf";
@@ -716,25 +737,29 @@ describe("E2E QA - Critical Business Flows", () => {
   describe("Flow 14: Admin Can See Inactive Banners", () => {
     it("Test should return all banners for admin (including inactive)", async () => {
       // Create active banner
-      const activeBanner: any = await db.createBanner({
+      await db.createBanner({
         title: "Test Active Banner",
         imageUrl: "https://example.com/active.jpg",
         linkUrl: "/test",
-        isActive: true,
+
       });
 
       // Create inactive banner
-      const inactiveBanner: any = await db.createBanner({
+      await db.createBanner({
         title: "Test Inactive Banner",
         imageUrl: "https://example.com/inactive.jpg",
         linkUrl: "/test",
-        isActive: false,
+
       });
 
+      const inactive = (await db.getAllBannersAdmin()).find(b => b.title === "Test Inactive Banner");
+      if (!inactive) throw Error("Missing QA banner");
+      await db.updateBanner(inactive.id, { isActive: false });
       // Admin should see all banners
       const allBanners = await db.getAllBannersAdmin();
       expect(Array.isArray(allBanners)).toBe(true);
       expect(allBanners.length).toBeGreaterThanOrEqual(2);
+      expect(allBanners.find(b => b.id === inactive.id)?.isActive).toBe(false);
 
       // Regular user should only see active banners
       const activeBanners = await db.getAllBanners();

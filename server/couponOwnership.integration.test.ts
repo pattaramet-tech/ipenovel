@@ -4,7 +4,7 @@ import { appRouter } from "./routers";
 import type { TrpcContext } from "./_core/context";
 import * as db from "./db";
 import * as orderService from "./services/orderService";
-import { getTestDb } from "./test-helpers/testDb";
+import { ensureVerifiedTestDb, getTestDb } from "./test-helpers/testDb";
 import {
   createTestUser,
   createTestNovel,
@@ -103,13 +103,12 @@ async function cleanupDailyCheckinReward(userId: number) {
 }
 
 describe.sequential("Coupon ownership enforcement (real disposable test database)", () => {
-  beforeAll(() => {
-    if (!process.env.TEST_DATABASE_URL) return;
+  beforeAll(async () => {
+    await ensureVerifiedTestDb();
     expect(process.env.OCR_ENABLED).toBe("false");
   });
 
   it("1. User A can use User A's own reward coupon", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const userA = await createTestUser();
     const { couponId, code } = await createSportsRewardCoupon(userA.id);
 
@@ -121,7 +120,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   });
 
   it("2. User B knows User A's reward coupon code but cannot use it - and cannot tell it apart from a nonexistent code", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const userA = await createTestUser();
     const userB = await createTestUser();
     const { couponId, code } = await createSportsRewardCoupon(userA.id);
@@ -149,7 +147,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   });
 
   it("3. An unauthenticated caller (no userId) cannot use a personal/reward coupon", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const userA = await createTestUser();
     const { couponId, code } = await createSportsRewardCoupon(userA.id);
 
@@ -162,7 +159,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   });
 
   it("4. A global coupon (no owner) is usable by anyone, logged in or not", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const userA = await createTestUser();
     const coupon = await createTestCoupon({ discountValue: "20.00" });
 
@@ -176,7 +172,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   });
 
   it("5. Legacy Daily Check-in reward coupon is usable only by its claiming user", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const userA = await createTestUser();
     const userB = await createTestUser();
 
@@ -217,7 +212,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   });
 
   it("6. Legacy Sports Match reward coupon is usable only by its winning user", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const userA = await createTestUser();
     const userB = await createTestUser();
     const { couponId, code } = await createSportsRewardCoupon(userA.id);
@@ -236,7 +230,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   });
 
   it("7. used/expired/void/inactive coupons are all rejected", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const expired = await createTestCoupon({ expiresAt: new Date("2020-01-01") });
     const inactive = await createTestCoupon({ isActive: false });
     const usedUp = await createTestCoupon({ maxUsageCount: 1 });
@@ -261,7 +254,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   });
 
   it("8. The cart's active-coupons list never includes another user's personal/reward coupon, and fails closed with no userId", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const userA = await createTestUser();
     const userB = await createTestUser();
     const { couponId, code } = await createSportsRewardCoupon(userA.id);
@@ -284,7 +276,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   });
 
   it("9a. Slip checkout + manual approval records coupon usage for the owner", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const userA = await createTestUser();
     const admin = await createTestUser({ role: "admin" });
     const { couponId, code } = await createSportsRewardCoupon(userA.id);
@@ -322,7 +313,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   }, 30000);
 
   it("9b. Wallet checkout rejects a coupon that belongs to another user, creating no order/payment/usage", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const userA = await createTestUser();
     const userB = await createTestUser();
     const { couponId, code } = await createSportsRewardCoupon(userA.id);
@@ -345,7 +335,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   }, 30000);
 
   it("10. Two concurrent finalizations of the same single-use coupon (different orders) - only one succeeds in recording usage", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const userA = await createTestUser();
     const coupon = await createTestCoupon({ maxUsageCount: 1 });
     const orderX = await createTestOrder(userA.id);
@@ -373,7 +362,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   }, 30000);
 
   it("11. A rejected coupon attempt during checkout leaves no Order, Payment, or coupon usage behind", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const userA = await createTestUser();
     const userB = await createTestUser();
     const { couponId, code } = await createSportsRewardCoupon(userA.id);
@@ -398,7 +386,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   }, 30000);
 
   it("12. Two simultaneous retries finalizing the SAME already-created order resolve idempotently - one couponUsages row, usageCount incremented once, one purchase, points credited once", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const userA = await createTestUser();
     const admin = await createTestUser({ role: "admin" });
     // Unlimited-use coupon (maxUsageCount: null) - this scenario is about
@@ -488,7 +475,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   }, 30000);
 
   it("14. Two different orders for the SAME owner racing to consume one single-use reward coupon - exactly one wins, the loser's order/payment fully rolls back", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const owner = await createTestUser();
     const admin = await createTestUser({ role: "admin" });
     const { couponId, code } = await createSportsRewardCoupon(owner.id);
@@ -585,7 +571,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   }, 30000);
 
   it("13. Existing coupons are never deleted or status-changed by this feature", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const coupon = await createTestCoupon();
     const [row] = await getTestDb().select().from(coupons).where(eq(coupons.id, coupon.id));
     // A pre-existing coupon (created with no scope/ownerUserId at all, the
@@ -599,7 +584,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   });
 
   it("admin.coupons: creating a user-specific coupon requires a real, server-verified owner", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const owner = await createTestUser();
     const tag = uniqueTestTag("owned");
 
@@ -632,7 +616,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   });
 
   it("admin.coupons: scope='user' without an owner, and scope='global' with an owner, are both rejected", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const owner = await createTestUser();
     const tag = uniqueTestTag("badscope");
 
@@ -654,7 +637,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   });
 
   it("admin.coupons: cannot delete a coupon with usage history, and cannot change its scope/owner after use - deactivate instead", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const owner = await createTestUser();
     const otherUser = await createTestUser();
     const coupon = await createTestCoupon();
@@ -677,7 +659,6 @@ describe.sequential("Coupon ownership enforcement (real disposable test database
   });
 
   it("admin.coupons: cannot delete a reward coupon even with zero usage - deactivate instead", async () => {
-    if (!process.env.TEST_DATABASE_URL) return;
     const owner = await createTestUser();
     const { couponId } = await createSportsRewardCoupon(owner.id);
 

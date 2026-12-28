@@ -382,6 +382,10 @@ describe("updateAdminUserProfile", () => {
       // @ts-expect-error - email is not part of this function's parameter type at all.
       email: "hacked@example.com",
     });
+    const write = vi.mocked(db.updateAdminUserFields);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0][0]).toMatchObject({ userId: 1, name: "New" });
+    expect(write.mock.calls[0][0]).not.toHaveProperty("email");
   });
 
   // ---- PR #45 P1 finding: actor revalidation inside the transaction ----

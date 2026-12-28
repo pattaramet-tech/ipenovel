@@ -1,5 +1,14 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as db from "./db";
+import { catalogFixture } from "./test-helpers/qaCatalogFixture";
+
+const catalog = catalogFixture();
+beforeAll(async () => {
+  for (let i = 0; i < 12; i++) {
+    await catalog.seed({ title: "QA Search Sample " + i, publicationStatus: "published" }, i % 2 === 0);
+  }
+});
+afterAll(catalog.dispose);
 
 /**
  * Tests for Browse page performance optimizations
@@ -16,6 +25,7 @@ describe("Browse Page Performance", () => {
 
     // Should return array of lightweight novel objects
     expect(Array.isArray(result)).toBe(true);
+    expect(result.length).toBeGreaterThan(0);
     
     // Each result should have only the lightweight fields
     if (result.length > 0) {
@@ -43,6 +53,7 @@ describe("Browse Page Performance", () => {
     });
 
     expect(Array.isArray(result)).toBe(true);
+    expect(result.length).toBeGreaterThan(0);
     // Ranking itself (purchase count, then wishlist count, then recency, then
     // id) is covered by server/novels-browse-pagination.test.ts - this test
     // only checks the query executes and returns the lightweight shape.
@@ -57,6 +68,7 @@ describe("Browse Page Performance", () => {
     });
 
     expect(Array.isArray(result)).toBe(true);
+    expect(result.length).toBeGreaterThan(0);
     
     // All results should have at least one free episode
     result.forEach((novel) => {
@@ -73,11 +85,7 @@ describe("Browse Page Performance", () => {
       offset: 0,
     });
 
-    if (allNovels.length === 0) {
-      // Skip test if no novels exist
-      expect(true).toBe(true);
-      return;
-    }
+    expect(allNovels.length).toBeGreaterThan(0);
 
     // Take the first novel's title and search for it
     const firstNovel = allNovels[0];
@@ -130,6 +138,8 @@ describe("Browse Page Performance", () => {
     const page2Ids = page2.map((n) => n.id);
     
     const overlap = page1Ids.filter((id) => page2Ids.includes(id));
+    expect(page1).toHaveLength(5);
+    expect(page2).toHaveLength(5);
     expect(overlap.length).toBe(0);
   });
 
@@ -149,6 +159,7 @@ describe("Browse Page Performance", () => {
     });
 
     // Should return the same novels in the same order
+    expect(result1.length).toBeGreaterThan(0);
     expect(result1.length).toBe(result2.length);
     result1.forEach((novel, index) => {
       expect(novel.id).toBe(result2[index].id);
@@ -164,11 +175,7 @@ describe("Browse Page Performance", () => {
       offset: 0,
     });
 
-    if (freeNovels.length === 0) {
-      // Skip test if no free novels exist
-      expect(true).toBe(true);
-      return;
-    }
+    expect(freeNovels.length).toBeGreaterThan(0);
 
     // Use first free novel's title for search
     const searchTerm = freeNovels[0].title.substring(0, 2);
@@ -182,6 +189,7 @@ describe("Browse Page Performance", () => {
     });
 
     expect(Array.isArray(result)).toBe(true);
+    expect(result.length).toBeGreaterThan(0);
     
     // All results should have free episodes
     result.forEach((novel) => {

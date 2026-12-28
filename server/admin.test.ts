@@ -1,13 +1,36 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as db from "./db";
+import { appRouter } from "./routers";
+import type { TrpcContext } from "./_core/context";
+
+import { catalogFixture } from "./test-helpers/qaCatalogFixture";
+
+const catalog = catalogFixture();
+let novelId: number;
+beforeAll(async () => {
+  novelId = await catalog.seed({
+    title: "QA admin episode parent", author: "QA", publicationStatus: "published",
+  });
+});
+afterAll(() => catalog.dispose());
+
+function caller(role?: "user") {
+  const now = new Date();
+  const user = role ? { id: 34, name: "QA", authorName: null, email: null, openId: "qa",
+    role, loginMethod: "test", passwordHash: null, createdAt: now, updatedAt: now, lastSignedIn: now } : null;
+  return appRouter.createCaller({
+    req: { headers: {} } as TrpcContext["req"], res: {} as TrpcContext["res"],
+    user, authSession: null, authSessionExpiresAt: null,
+  });
+}
 
 /**
  * Admin Route Protection Tests
  */
 describe("Admin Route Protection", () => {
-  it("should have admin procedures defined", () => {
-    // Admin procedures are protected by adminProcedure middleware
-    expect(true).toBe(true);
+  it("should have admin procedures defined", async () => {
+    await expect(caller().admin.dashboard.summary()).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(caller("user").admin.dashboard.summary()).rejects.toMatchObject({ code: "FORBIDDEN" });
   });
 });
 
@@ -40,16 +63,14 @@ describe("Episode CRUD Operations", () => {
   });
 
   it("should create an episode", async () => {
-    const novels = await db.getAllNovels();
-    if (novels.length > 0) {
-      const result = await db.createEpisode({
-        novelId: novels[0].id,
-        episodeNumber: "999",
-        title: `Test Episode ${Date.now()}`,
-        price: "9.99",
-      });
-      expect(result).toBeDefined();
-    }
+    const result = await db.createEpisode({
+      novelId,
+      episodeNumber: "999",
+      title: `Test Episode ${Date.now()}`,
+      price: "9.99",
+    });
+    expect(result).toBeDefined();
+    expect(result.id).toBeGreaterThan(0);
   });
 });
 
@@ -75,9 +96,9 @@ describe("Category CRUD Operations", () => {
  * Entitlement Repair Tests
  */
 describe("Entitlement Repair", () => {
-  it("should have entitlement repair procedures", () => {
-    // Entitlement repair is tested through integration tests
-    expect(true).toBe(true);
+  it("should have entitlement repair procedures", async () => {
+    await expect(caller().admin.entitlements.repair({ orderId: 1 })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(caller("user").admin.entitlements.repair({ orderId: 1 })).rejects.toMatchObject({ code: "FORBIDDEN" });
   });
 });
 
@@ -91,11 +112,9 @@ describe("Core Flow Regression Tests", () => {
   });
 
   it("should not break episode retrieval", async () => {
-    const novels = await db.getAllNovels();
-    if (novels.length > 0) {
-      const episodes = await db.getEpisodesByNovelId(novels[0].id);
-      expect(Array.isArray(episodes)).toBe(true);
-    }
+    const episodes = await db.getEpisodesByNovelId(novelId);
+    expect(Array.isArray(episodes)).toBe(true);
+    expect(episodes).toContainEqual(expect.objectContaining({ novelId, title: "QA chapter" }));
   });
 
   it("should not break cart operations", () => {

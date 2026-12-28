@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import * as db from "../db";
+import { randomUUID } from "node:crypto";
+const fixtureCode = "QA" + randomUUID().replaceAll("-", "").toUpperCase();
 import * as orderService from "../services/orderService";
 
 /**
@@ -13,6 +15,7 @@ let sharedPaidEpisodeId: number;
 let sharedPaidEpisodePrice: string;
 
 beforeAll(async () => {
+    await db.createCoupon({ code: fixtureCode, discountType: "percentage", discountValue: "20" });
   // Create a novel and paid episode for use across tests
   const ts = Date.now();
   const novel: any = await db.createNovel({
@@ -26,13 +29,13 @@ beforeAll(async () => {
     novelId: sharedNovelId,
     episodeNumber: `ep-cf-${ts}`,
     title: "Paid Episode CF",
-    price: "99.00",
+    price: "100.00",
     isFree: false,
     fileUrl: "https://example.com/test.pdf",
   });
-  // drizzle mysql2 returns [ResultSetHeader, ...]
-  sharedPaidEpisodeId = (epResult as any)[0]?.insertId ?? (epResult as any).insertId;
-  sharedPaidEpisodePrice = "99.00";
+  // createEpisode returns the normalized row id.
+  sharedPaidEpisodeId = epResult.id;
+  sharedPaidEpisodePrice = "100.00";
 }, 30000);
 
 describe("CRITICAL FIXES - GROUP 1", () => {
@@ -46,13 +49,14 @@ describe("CRITICAL FIXES - GROUP 1", () => {
       if (!user) throw new Error("User not created");
 
       const order = await db.createOrder({
-        orderNumber: orderService.generateOrderNumber(),
+        discountAmount: "0.00", pointsDiscountAmount: "0.00",
         userId: user.id,
         subtotal: "100.00",
         totalAmount: "100.00",
       });
       const orderId = (order as any).id;
 
+      await db.createOrderItems([{ orderId, novelId: sharedNovelId, episodeId: sharedPaidEpisodeId, unitPrice: "100.00", discountAmount: "0.00", finalPrice: "100.00" }]);
       await db.createPayment(orderId);
       const foundPaymentByOrder = await db.getPaymentByOrderId(orderId);
       const paymentId = foundPaymentByOrder?.id;
@@ -71,18 +75,19 @@ describe("CRITICAL FIXES - GROUP 1", () => {
       if (!user) throw new Error("User not created");
 
       const order = await db.createOrder({
-        orderNumber: orderService.generateOrderNumber(),
+        discountAmount: "0.00", pointsDiscountAmount: "0.00",
         userId: user.id,
         subtotal: "100.00",
         totalAmount: "100.00",
       });
       const orderId = (order as any).id;
 
+      await db.createOrderItems([{ orderId, novelId: sharedNovelId, episodeId: sharedPaidEpisodeId, unitPrice: "100.00", discountAmount: "0.00", finalPrice: "100.00" }]);
       await db.createPayment(orderId);
       const foundPayment = await db.getPaymentByOrderId(orderId);
       const paymentId = foundPayment?.id;
 
-      const result = await orderService.approvePayment(paymentId!, user.id);
+      const result = await orderService.approvePayment(paymentId!, String(user.id));
       expect(result.message).toContain("approved");
 
       const approvedPayment = await db.getPaymentById(paymentId);
@@ -100,10 +105,10 @@ describe("CRITICAL FIXES - GROUP 1", () => {
       if (!user) throw new Error("User not created");
 
       const order = await db.createOrder({
-        orderNumber: orderService.generateOrderNumber(),
+        discountAmount: "0.00", pointsDiscountAmount: "0.00",
         userId: user.id,
-        subtotal: "99.00",
-        totalAmount: "99.00",
+        subtotal: "100.00",
+        totalAmount: "100.00",
       });
       const orderId = (order as any).id;
 
@@ -123,12 +128,12 @@ describe("CRITICAL FIXES - GROUP 1", () => {
       const foundPayment1 = await db.getPaymentByOrderId(orderId);
       const paymentId = foundPayment1?.id;
 
-      await orderService.approvePayment(paymentId!, user.id);
+      await orderService.approvePayment(paymentId!, String(user.id));
       const purchasesAfterFirst = await db.getPurchasesByUserId(user.id);
       const firstApprovalCount = purchasesAfterFirst.length;
 
       // Second approval should be idempotent
-      await orderService.approvePayment(paymentId!, user.id);
+      await orderService.approvePayment(paymentId!, String(user.id));
       const purchasesAfterSecond = await db.getPurchasesByUserId(user.id);
       const secondApprovalCount = purchasesAfterSecond.length;
 
@@ -145,10 +150,10 @@ describe("CRITICAL FIXES - GROUP 1", () => {
       if (!user) throw new Error("User not created");
 
       const order = await db.createOrder({
-        orderNumber: orderService.generateOrderNumber(),
+        discountAmount: "0.00", pointsDiscountAmount: "0.00",
         userId: user.id,
-        subtotal: "99.00",
-        totalAmount: "99.00",
+        subtotal: "100.00",
+        totalAmount: "100.00",
       });
       const orderId = (order as any).id;
 
@@ -168,16 +173,16 @@ describe("CRITICAL FIXES - GROUP 1", () => {
       const paymentId = foundPayment2?.id;
 
       const initialBalance = await db.getUserPointsBalance(user.id);
-      await orderService.approvePayment(paymentId!, user.id);
+      await orderService.approvePayment(paymentId!, String(user.id));
       const balanceAfterFirst = await db.getUserPointsBalance(user.id);
 
       // Second approval should be idempotent
-      await orderService.approvePayment(paymentId!, user.id);
+      await orderService.approvePayment(paymentId!, String(user.id));
       const balanceAfterSecond = await db.getUserPointsBalance(user.id);
 
       expect(balanceAfterFirst).toBe(balanceAfterSecond);
       if (sharedPaidEpisodeId) {
-        expect(parseFloat(balanceAfterFirst)).toBeGreaterThan(parseFloat(initialBalance));
+        expect(parseFloat(balanceAfterFirst)).toBe(parseFloat(initialBalance) + 1);
       }
     }, 20000);
   });
@@ -190,9 +195,10 @@ describe("CRITICAL FIXES - GROUP 1", () => {
       await db.upsertUser(testUser);
       const user = await db.getUserByOpenId(testUser.openId);
       if (!user) throw new Error("User not created");
-      if (!sharedPaidEpisodeId) return; // skip if no episode
+      if (!sharedPaidEpisodeId) throw Error("Missing paid episode");
 
       const cart = await db.getOrCreateCart(user.id);
+      if (!cart) throw Error("Missing QA cart");
       await db.addToCart(cart.id, sharedPaidEpisodeId, sharedNovelId, sharedPaidEpisodePrice);
 
       const items = await db.getCartItems(cart.id);
@@ -218,9 +224,10 @@ describe("CRITICAL FIXES - GROUP 1", () => {
       const u1 = await db.getUserByOpenId(user1.openId);
       const u2 = await db.getUserByOpenId(user2.openId);
       if (!u1 || !u2) throw new Error("Users not created");
-      if (!sharedPaidEpisodeId) return; // skip if no episode
+      if (!sharedPaidEpisodeId) throw Error("Missing paid episode");
 
       const cart1 = await db.getOrCreateCart(u1.id);
+      if (!cart1) throw Error("Missing QA cart");
       await db.addToCart(cart1.id, sharedPaidEpisodeId, sharedNovelId, sharedPaidEpisodePrice);
 
       const items1 = await db.getCartItems(cart1.id);
@@ -247,7 +254,7 @@ describe("CRITICAL FIXES - GROUP 1", () => {
       if (!u1 || !u2) throw new Error("Users not created");
 
       const novels = await db.getAllNovels();
-      if (novels.length === 0) return; // skip if no novels
+      expect(novels.length).toBeGreaterThan(0);
 
       await db.addToWishlist(u1.id, novels[0].id);
       const wishlists1 = await db.getWishlistsByUserId(u1.id);
@@ -267,25 +274,27 @@ describe("CRITICAL FIXES - GROUP 1", () => {
       await db.upsertUser(testUser);
       const user = await db.getUserByOpenId(testUser.openId);
       if (!user) throw new Error("User not created");
-      if (!sharedPaidEpisodeId) return;
+      if (!sharedPaidEpisodeId) throw Error("Missing paid episode");
 
-      const coupon = await db.getCouponByCode("WELCOME20");
+      const coupon = await db.getCouponByCode(fixtureCode);
       const initialUsage = coupon?.usageCount || 0;
 
       const cart = await db.getOrCreateCart(user.id);
+      if (!cart) throw Error("Missing QA cart");
       await db.addToCart(cart.id, sharedPaidEpisodeId, sharedNovelId, sharedPaidEpisodePrice);
       const cartItems = await db.getCartItems(cart.id);
-      const order = await orderService.createOrderFromCart(user.id, cartItems, "WELCOME20");
+      const order = await orderService.createOrderFromCart(String(user.id), cartItems, fixtureCode);
 
-      const couponAfterCheckout = await db.getCouponByCode("WELCOME20");
+      const couponAfterCheckout = await db.getCouponByCode(fixtureCode);
       expect(couponAfterCheckout?.usageCount).toBe(initialUsage);
 
-      const payment = await db.getPaymentByOrderId(order.orderId);
+      const payment = await db.getPaymentByOrderId(order.id);
+      expect(payment?.id).toBeGreaterThan(0);
       if (payment) {
-        await orderService.rejectPayment(payment.id, user.id, "Test rejection");
+        await orderService.rejectPayment(payment.id, String(user.id), "Test rejection");
       }
 
-      const couponAfterRejection = await db.getCouponByCode("WELCOME20");
+      const couponAfterRejection = await db.getCouponByCode(fixtureCode);
       expect(couponAfterRejection?.usageCount).toBe(initialUsage);
     }, 20000);
 
@@ -294,25 +303,27 @@ describe("CRITICAL FIXES - GROUP 1", () => {
       await db.upsertUser(testUser);
       const user = await db.getUserByOpenId(testUser.openId);
       if (!user) throw new Error("User not created");
-      if (!sharedPaidEpisodeId) return;
+      if (!sharedPaidEpisodeId) throw Error("Missing paid episode");
 
-      const coupon = await db.getCouponByCode("WELCOME20");
+      const coupon = await db.getCouponByCode(fixtureCode);
       const initialUsage = coupon?.usageCount || 0;
 
       const cart = await db.getOrCreateCart(user.id);
+      if (!cart) throw Error("Missing QA cart");
       await db.addToCart(cart.id, sharedPaidEpisodeId, sharedNovelId, sharedPaidEpisodePrice);
       const cartItems = await db.getCartItems(cart.id);
-      const order = await orderService.createOrderFromCart(user.id, cartItems, "WELCOME20");
+      const order = await orderService.createOrderFromCart(String(user.id), cartItems, fixtureCode);
 
-      const couponAfterCheckout = await db.getCouponByCode("WELCOME20");
+      const couponAfterCheckout = await db.getCouponByCode(fixtureCode);
       expect(couponAfterCheckout?.usageCount).toBe(initialUsage);
 
-      const payment = await db.getPaymentByOrderId(order.orderId);
+      const payment = await db.getPaymentByOrderId(order.id);
+      expect(payment?.id).toBeGreaterThan(0);
       if (payment) {
-        await orderService.approvePayment(payment.id, user.id);
+        await orderService.approvePayment(payment.id, String(user.id));
       }
 
-      const couponAfterApproval = await db.getCouponByCode("WELCOME20");
+      const couponAfterApproval = await db.getCouponByCode(fixtureCode);
       expect(couponAfterApproval?.usageCount).toBe(initialUsage + 1);
     }, 20000);
   });
@@ -325,32 +336,34 @@ describe("CRITICAL FIXES - GROUP 1", () => {
       await db.upsertUser(testUser);
       const user = await db.getUserByOpenId(testUser.openId);
       if (!user) throw new Error("User not created");
-      if (!sharedPaidEpisodeId) return;
+      if (!sharedPaidEpisodeId) throw Error("Missing paid episode");
 
       // Give user some points first
       await db.recordPointsTransaction({
         userId: user.id,
-        type: "earned",
+        type: "earn",
         amount: "100.00",
-        description: "Test points",
-        orderId: null,
+        note: "Test points",
+        balanceAfter: "100.00",
       });
 
       const currentBalance = await db.getUserPointsBalance(user.id);
       const balanceNum = parseFloat(currentBalance);
 
       const cart = await db.getOrCreateCart(user.id);
+      if (!cart) throw Error("Missing QA cart");
       await db.addToCart(cart.id, sharedPaidEpisodeId, sharedNovelId, sharedPaidEpisodePrice);
       const cartItems = await db.getCartItems(cart.id);
       const pointsToRedeem = "10";
-      const order = await orderService.createOrderFromCart(user.id, cartItems, undefined, pointsToRedeem);
+      const order = await orderService.createOrderFromCart(String(user.id), cartItems, undefined, pointsToRedeem);
 
       const balanceAfterCheckout = await db.getUserPointsBalance(user.id);
       expect(parseFloat(balanceAfterCheckout)).toBe(balanceNum);
 
-      const payment = await db.getPaymentByOrderId(order.orderId);
+      const payment = await db.getPaymentByOrderId(order.id);
+      expect(payment?.id).toBeGreaterThan(0);
       if (payment) {
-        await orderService.rejectPayment(payment.id, user.id, "Test rejection");
+        await orderService.rejectPayment(payment.id, String(user.id), "Test rejection");
       }
 
       const balanceAfterRejection = await db.getUserPointsBalance(user.id);
@@ -362,32 +375,34 @@ describe("CRITICAL FIXES - GROUP 1", () => {
       await db.upsertUser(testUser);
       const user = await db.getUserByOpenId(testUser.openId);
       if (!user) throw new Error("User not created");
-      if (!sharedPaidEpisodeId) return;
+      if (!sharedPaidEpisodeId) throw Error("Missing paid episode");
 
       // Give user some points first
       await db.recordPointsTransaction({
         userId: user.id,
-        type: "earned",
+        type: "earn",
         amount: "100.00",
-        description: "Test points",
-        orderId: null,
+        note: "Test points",
+        balanceAfter: "100.00",
       });
 
       const currentBalance = await db.getUserPointsBalance(user.id);
       const balanceNum = parseFloat(currentBalance);
 
       const cart = await db.getOrCreateCart(user.id);
+      if (!cart) throw Error("Missing QA cart");
       await db.addToCart(cart.id, sharedPaidEpisodeId, sharedNovelId, sharedPaidEpisodePrice);
       const cartItems = await db.getCartItems(cart.id);
       const pointsToRedeem = "10";
-      const order = await orderService.createOrderFromCart(user.id, cartItems, undefined, pointsToRedeem);
+      const order = await orderService.createOrderFromCart(String(user.id), cartItems, undefined, pointsToRedeem);
 
       const balanceAfterCheckout = await db.getUserPointsBalance(user.id);
       expect(parseFloat(balanceAfterCheckout)).toBe(balanceNum);
 
-      const payment = await db.getPaymentByOrderId(order.orderId);
+      const payment = await db.getPaymentByOrderId(order.id);
+      expect(payment?.id).toBeGreaterThan(0);
       if (payment) {
-        await orderService.approvePayment(payment.id, user.id);
+        await orderService.approvePayment(payment.id, String(user.id));
       }
 
       const balanceAfterApproval = await db.getUserPointsBalance(user.id);

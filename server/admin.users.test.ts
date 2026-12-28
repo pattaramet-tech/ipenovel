@@ -26,8 +26,10 @@ type AuthenticatedUser = NonNullable<TrpcContext["user"]>;
 function contextFor(user: AuthenticatedUser | null): TrpcContext {
   return {
     user,
+    authSession: null,
+    authSessionExpiresAt: null,
     req: { protocol: "https", headers: {} } as TrpcContext["req"],
-    res: { clearCookie: () => {} } as TrpcContext["res"],
+    res: { clearCookie: () => {} } as unknown as TrpcContext["res"],
   };
 }
 
@@ -35,6 +37,8 @@ function fakeUser(overrides: Partial<AuthenticatedUser> = {}): AuthenticatedUser
   return {
     id: 1,
     openId: "user-1",
+    passwordHash: null,
+    authorName: null,
     email: "user@example.com",
     name: "Somchai",
     loginMethod: "manus",
@@ -198,6 +202,10 @@ describe("admin.users.update - authorization", () => {
       // service is this compile-time rejection.
       email: "new@example.com",
     });
+    const write = vi.mocked(adminUserManagementService.updateAdminUserProfile);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0][0]).toMatchObject({ userId: 2, name: "New Name" });
+    expect(write.mock.calls[0][0]).not.toHaveProperty("email");
   });
 });
 

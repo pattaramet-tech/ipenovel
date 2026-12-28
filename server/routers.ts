@@ -743,7 +743,12 @@ export const appRouter = router({
 
   // ============ AUTH ============
   auth: router({
-    me: publicProcedure.query((opts) => opts.ctx.user),
+    me: publicProcedure.query(({ ctx }) => {
+      if (!ctx.user) return null;
+      // Keep provider identifiers, credentials and any future DB fields server-side.
+      const { id, name, email, role, authorName, loginMethod, createdAt, updatedAt, lastSignedIn } = ctx.user;
+      return { id, name, email, role, authorName, loginMethod, createdAt, updatedAt, lastSignedIn };
+    }),
     logout: publicProcedure.mutation(async ({ ctx }) => {
       // R2: the registry row is revoked so the cookie value itself dies at
       // logout (a captured token can't outlive the logout).

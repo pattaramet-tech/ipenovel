@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as db from "./db";
-import { getDb } from "./db";
+
+import { ensureVerifiedTestDb } from "./test-helpers/testDb";
+import { deleteFixtures } from "./test-helpers/fixtures";
 import { TRPCError } from "@trpc/server";
 
 describe("Archived Novel Access - Clean Error Handling", () => {
@@ -8,26 +10,23 @@ describe("Archived Novel Access - Clean Error Handling", () => {
   let publishedNovelId: number;
 
   beforeAll(async () => {
-    // Create test novels
-    archivedNovelId = await db.createNovel({
+    await ensureVerifiedTestDb();
+    archivedNovelId = (await db.createNovel({
       title: "Test Archived Novel",
       publicationStatus: "archived",
       storyStatus: "ongoing",
-    });
+    })).id;
 
-    publishedNovelId = await db.createNovel({
+    publishedNovelId = (await db.createNovel({
       title: "Test Published Novel",
       publicationStatus: "published",
       storyStatus: "ongoing",
-    });
+    })).id;
   });
 
   afterAll(async () => {
-    // Clean up test data
-    const database = await getDb();
-    if (database) {
-      await database.execute(`DELETE FROM novels WHERE title LIKE 'Test %'`);
-    }
+    const novelIds = [archivedNovelId, publishedNovelId].filter(Boolean);
+    if (novelIds.length) await deleteFixtures({ novelIds });
   });
 
   describe("Public Access to Archived Novels", () => {
@@ -70,6 +69,7 @@ describe("Archived Novel Access - Clean Error Handling", () => {
       const novel = await db.getNovelById(archivedNovelId, true);
       
       // 2. If undefined, throw NOT_FOUND
+      expect(novel).toBeUndefined();
       if (!novel) {
         const error = new TRPCError({ code: "NOT_FOUND" });
         expect(error.code).toBe("NOT_FOUND");

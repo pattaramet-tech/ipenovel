@@ -1,6 +1,10 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as db from "./db";
-import { getDb } from "./db";
+import { catalogFixture } from "./test-helpers/qaCatalogFixture";
+
+const catalog = catalogFixture();
+afterAll(catalog.dispose);
+
 
 describe("Post-Migration QA: Novel Status System", () => {
   let testPublishedOngoingId: number;
@@ -10,38 +14,31 @@ describe("Post-Migration QA: Novel Status System", () => {
 
   beforeAll(async () => {
     // Create test novels with all status combinations
-    testPublishedOngoingId = await db.createNovel({
+    testPublishedOngoingId = await catalog.seed({
       title: "QA Test - Published Ongoing",
       publicationStatus: "published",
       storyStatus: "ongoing",
     });
 
-    testPublishedFinishedId = await db.createNovel({
+    testPublishedFinishedId = await catalog.seed({
       title: "QA Test - Published Finished",
       publicationStatus: "published",
       storyStatus: "finished",
     });
 
-    testArchivedOngoingId = await db.createNovel({
+    testArchivedOngoingId = await catalog.seed({
       title: "QA Test - Archived Ongoing",
       publicationStatus: "archived",
       storyStatus: "ongoing",
     });
 
-    testArchivedFinishedId = await db.createNovel({
+    testArchivedFinishedId = await catalog.seed({
       title: "QA Test - Archived Finished",
       publicationStatus: "archived",
       storyStatus: "finished",
     });
   });
 
-  afterAll(async () => {
-    // Clean up test data
-    const database = await getDb();
-    if (database) {
-      await database.execute(`DELETE FROM novels WHERE title LIKE 'QA Test%'`);
-    }
-  });
 
   describe("Flow 1: Home Page - Only Published Novels Visible", () => {
     it("should show published novels on home (getAllNovels)", async () => {
@@ -198,11 +195,14 @@ describe("Post-Migration QA: Novel Status System", () => {
       const before = await db.getNovelById(testPublishedOngoingId, false);
       expect(before?.publicationStatus).toBe("published");
 
-      await db.updateNovel(testPublishedOngoingId, { storyStatus: "finished" });
-
-      const after = await db.getNovelById(testPublishedOngoingId, false);
-      expect(after?.publicationStatus).toBe("published");
-      expect(after?.storyStatus).toBe("finished");
+      try {
+        await db.updateNovel(testPublishedOngoingId, { storyStatus: "finished" });
+        const after = await db.getNovelById(testPublishedOngoingId, false);
+        expect(after?.publicationStatus).toBe("published");
+        expect(after?.storyStatus).toBe("finished");
+      } finally {
+        await db.updateNovel(testPublishedOngoingId, { storyStatus: "ongoing" });
+      }
     });
 
     it("should preserve story status when updating publication status", async () => {

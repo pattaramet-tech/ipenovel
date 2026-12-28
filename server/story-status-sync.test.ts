@@ -1,26 +1,23 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as db from "./db";
-import { getDb } from "./db";
+import { catalogFixture } from "./test-helpers/qaCatalogFixture";
+
+const catalog = catalogFixture();
+afterAll(catalog.dispose);
+
 
 describe("Story Status Sync on Browse", () => {
   let testNovelId: number;
 
   beforeAll(async () => {
     // Create a test novel with storyStatus = "ongoing"
-    testNovelId = await db.createNovel({
+    testNovelId = await catalog.create({
       title: "Test Story Status Sync Novel",
       publicationStatus: "published",
       storyStatus: "ongoing",
     });
   });
 
-  afterAll(async () => {
-    // Clean up test data
-    const database = await getDb();
-    if (database) {
-      await database.execute(`DELETE FROM novels WHERE title LIKE 'Test Story Status%'`);
-    }
-  });
 
   describe("getBrowseCatalog returns storyStatus", () => {
     it("should return storyStatus field in browse results", async () => {
@@ -53,7 +50,8 @@ describe("Story Status Sync on Browse", () => {
       
       const testNovel = result.find((n: any) => n.id === testNovelId);
       // The old status field should not be in the result
-      expect(testNovel?.status).toBeUndefined();
+      expect(testNovel).toBeDefined();
+      expect(testNovel).not.toHaveProperty("status");
     });
 
     it("should reflect storyStatus changes after update", async () => {

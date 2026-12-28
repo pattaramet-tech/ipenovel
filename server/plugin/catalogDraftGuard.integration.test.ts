@@ -483,6 +483,7 @@ const OTHER_EPISODES = [
   "publishedNow",
   "legacyDraft",
   "publishRunStatuses",
+  "publishRunPlan",
   "raceWalletPurchase",
   "raceOrderPurchase",
   "raceAdminGift",
@@ -721,19 +722,34 @@ describe("R2 publish run: a legacy run that has no editorial stage", () => {
       )
     );
     expect(index.map(row => [String(row.indexName), Number(row.position)])).toEqual([["wpi_episode_fk", 1]]);
-    // The guard's statement, as the engine would run it.
-    const plan = rowsOf(
-      await database.execute(sql.raw(`EXPLAIN SELECT 1 FROM workspacePublishItems WHERE episodeId = ${ids.publishRunStatuses!} LIMIT 1 FOR UPDATE`))
-    );
-    const pick = (row: Record<string, unknown>, ...names: string[]) => {
-      for (const name of names) if (row[name] !== undefined) return row[name];
-      return undefined;
+    // The status test just deleted five entries under its key. InnoDB can
+    // still count delete-marked entries until purge. Use an independent key
+    // and check the same unhinted plan both before and after a real insert.
+    const episodeId = ids.publishRunPlan!;
+    const assertLookup = async (expected: number[]) => {
+      const hits = await database.select({ runId: workspacePublishItems.runId })
+        .from(workspacePublishItems).where(eq(workspacePublishItems.episodeId, episodeId));
+      expect(hits.map(row => row.runId)).toEqual(expected);
+      const plan = rowsOf(
+        await database.execute(sql.raw(`EXPLAIN SELECT 1 FROM workspacePublishItems WHERE episodeId = ${episodeId} LIMIT 1 FOR UPDATE`))
+      );
+      const pick = (row: Record<string, unknown>, ...names: string[]) => {
+        for (const name of names) if (row[name] !== undefined) return row[name];
+        return undefined;
+      };
+      expect(String(pick(plan[0]!, "key", "KEY"))).toBe("wpi_episode_fk");
+      expect(String(pick(plan[0]!, "type", "TYPE"))).toBe("ref");
+      // A covering lookup of one index entry - not a scan of the table.
+      expect(Number(pick(plan[0]!, "rows", "ROWS"))).toBeLessThanOrEqual(3);
+      expect(String(pick(plan[0]!, "Extra", "extra"))).toContain("Using index");
     };
-    expect(String(pick(plan[0]!, "key", "KEY"))).toBe("wpi_episode_fk");
-    expect(String(pick(plan[0]!, "type", "TYPE"))).toBe("ref");
-    // A covering lookup of one index entry - not a scan of the table.
-    expect(Number(pick(plan[0]!, "rows", "ROWS"))).toBeLessThanOrEqual(3);
-    expect(String(pick(plan[0]!, "Extra", "extra"))).toContain("Using index");
+    await assertLookup([]);
+    const runId = await insertLegacyPublishRunItem(episodeId, "pending");
+    try {
+      await assertLookup([runId]);
+    } finally {
+      await removePublishRun(runId);
+    }
   }, 30_000);
 });
 

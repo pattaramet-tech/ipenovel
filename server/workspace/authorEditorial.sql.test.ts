@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { createPool, type Pool, type PoolConnection } from "mysql2/promise";
+import { sql } from "drizzle-orm";
+import { createPool } from "mysql2";
+import type { Pool, PoolConnection } from "mysql2/promise";
 import { drizzle } from "drizzle-orm/mysql2";
 import { __setDbForTests } from "../db";
 import { assertAuthorEditorialWrite } from "./authorEditorialGrant";
@@ -50,8 +52,9 @@ async function seed(pool: Pool) {
 
 describe("IPE-070R4B author editorial SQL grant", () => {
   it.skipIf(!accepted)("allows only the owning editor and fails closed after revocation or transfer", async () => {
-    const pool = createPool(fixture!);
-    const db = drizzle(pool);
+    const client = createPool(fixture!);
+    const pool = client.promise();
+    const db = drizzle<Record<string, unknown>>(client);
     __setDbForTests(db);
     try {
       await seed(pool);
@@ -99,8 +102,9 @@ describe("IPE-070R4B author editorial SQL grant", () => {
   }, 60000);
 
   it.skipIf(!accepted)("a transfer that commits under the novel lock rejects the waiting author write", async () => {
-    const pool = createPool(fixture!);
-    const db = drizzle(pool);
+    const client = createPool(fixture!);
+    const pool = client.promise();
+    const db = drizzle<Record<string, unknown>>(client);
     __setDbForTests(db);
     let holder: PoolConnection | null = null;
     try {
@@ -136,45 +140,81 @@ describe("IPE-070R4B author editorial SQL grant", () => {
   }, 60000);
 
   it.skipIf(!accepted)("an author write waits on the work item and then locks the user row", async () => {
-    const pool = createPool(fixture!);
-    const db = drizzle(pool);
+    const client = createPool(fixture!);
+    const pool = client.promise();
+    const db = drizzle<Record<string, unknown>>(client);
     __setDbForTests(db);
     let holder: PoolConnection | null = null;
+    let pending: Promise<void> | undefined;
+    const started = Promise.withResolvers<number>();
+    const acquired = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
     try {
       await seed(pool);
       holder = await pool.getConnection();
       await holder.beginTransaction();
       await holder.query("SELECT id FROM workspaceEditorialWorkItems WHERE id=2001 FOR UPDATE");
+      const [version] = await holder.query("SELECT VERSION() AS engine") as unknown as [Array<{ engine: string }>];
+      const maria = /mariadb/i.test(version[0].engine);
       let failure: unknown = null;
-      const pending = db.transaction(async (tx) => {
+      pending = db.transaction(async (tx) => {
+        const [rows] = await tx.execute(sql`SELECT CONNECTION_ID() AS waiter`) as unknown as [Array<{ waiter: number }>];
+        started.resolve(Number(rows[0].waiter));
         await assertAuthorEditorialWrite(tx, scope, { lock: true });
-      }).catch((error) => {
+        acquired.resolve();
+        await finish.promise;
+      }).catch(error => {
         failure = error;
+        started.resolve(0);
+        acquired.resolve();
       });
-      const started = Date.now();
+      const waiter = await started.promise;
+      expect(waiter).toBeGreaterThan(0);
+      expect(waiter).not.toBe(holder.threadId);
+      const waits = maria
+        ? "SELECT COUNT(*) AS waiting FROM information_schema.INNODB_LOCK_WAITS w " +
+          "JOIN information_schema.INNODB_TRX b ON b.trx_id=w.blocking_trx_id " +
+          "JOIN information_schema.INNODB_TRX r ON r.trx_id=w.requesting_trx_id " +
+          "WHERE b.trx_mysql_thread_id=? AND r.trx_mysql_thread_id=?"
+        : "SELECT COUNT(*) AS waiting FROM performance_schema.data_lock_waits w " +
+          "JOIN performance_schema.threads b ON b.THREAD_ID=w.BLOCKING_THREAD_ID " +
+          "JOIN performance_schema.threads r ON r.THREAD_ID=w.REQUESTING_THREAD_ID " +
+          "WHERE b.PROCESSLIST_ID=? AND r.PROCESSLIST_ID=?";
+      // Read after the writer has started. Leave a gap between InnoDB
+      // metadata snapshots instead of repeatedly querying a cached view.
+      const deadline = Date.now() + 5000;
       let waiting = false;
-      while (Date.now() - started < 5000) {
-        const [rows] = await pool.query(
-          "SELECT COUNT(*) AS waiting FROM performance_schema.data_lock_waits",
-        ) as unknown as [Array<{ waiting: number }>];
+      while (Date.now() < deadline && !failure) {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        const [rows] = await pool.query(waits, [holder.threadId, waiter]) as unknown as [Array<{ waiting: number }>];
         if (Number(rows[0]?.waiting ?? 0) > 0) {
           waiting = true;
           break;
         }
-        await new Promise(resolve => setTimeout(resolve, 50));
       }
+      expect(failure).toBeNull();
       expect(waiting).toBe(true);
-      await holder.query("SELECT id FROM users WHERE id=101 FOR UPDATE");
+      // The user must still be free while the writer waits for the item.
+      const userLock = "SELECT id FROM users WHERE id=101 FOR UPDATE NOWAIT";
+      const [users] = await holder.query(userLock);
+      expect(users).toEqual([{ id: 101 }]);
       await holder.rollback();
-      holder.release();
-      holder = null;
+      await acquired.promise;
+      expect(failure).toBeNull();
+      // Keep the writer's transaction open and prove it now holds the user.
+      await holder.beginTransaction();
+      await expect(holder.query(userLock)).rejects.toMatchObject({ errno: maria ? 1205 : 3572 });
+      await holder.rollback();
+      finish.resolve();
       await pending;
       expect(failure).toBeNull();
     } finally {
+      finish.resolve();
       if (holder) {
         await holder.rollback();
         holder.release();
       }
+      await pending;
       __setDbForTests(null);
       await pool.end();
     }

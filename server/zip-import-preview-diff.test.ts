@@ -126,7 +126,7 @@ describe("buildImportPreview - classification with no existing episodes (runs wi
 describe("ZIP import - end-to-end DB integration (requires a live DATABASE_URL)", () => {
   it("upsert preserves fileUrl and episodeId when normalized ranges match across formats", async () => {
     const db = await getDb();
-    if (!db) return;
+    if (!db) throw Error("Missing verified test connection");
 
     const ts = Date.now();
     const novel: any = await dbHelpers.createNovel({
@@ -184,7 +184,7 @@ describe("ZIP import - end-to-end DB integration (requires a live DATABASE_URL)"
 
   it("blocks import and preserves both episodes when a normalized range matches more than one existing episode", async () => {
     const db = await getDb();
-    if (!db) return;
+    if (!db) throw Error("Missing verified test connection");
 
     const ts = Date.now();
     const novel: any = await dbHelpers.createNovel({
@@ -246,7 +246,7 @@ describe("ZIP import - end-to-end DB integration (requires a live DATABASE_URL)"
 
   it("create_only mode refuses to update an existing match instead of silently upserting", async () => {
     const db = await getDb();
-    if (!db) return;
+    if (!db) throw Error("Missing verified test connection");
 
     const ts = Date.now();
     const novel: any = await dbHelpers.createNovel({

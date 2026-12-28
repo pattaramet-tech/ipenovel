@@ -54,7 +54,7 @@ describe("migration 0024 - no unconditional LONGTEXT-downgrading MODIFY COLUMN r
   });
 
   it("the MODIFY COLUMN statement only appears inside a guarded, dynamically-executed SQL string literal", () => {
-    const occurrences = [...migration0024.matchAll(/ALTER TABLE `episodes` MODIFY COLUMN `content` mediumtext/g)];
+    const occurrences = Array.from(migration0024.matchAll(/ALTER TABLE `episodes` MODIFY COLUMN `content` mediumtext/g));
     expect(occurrences).toHaveLength(1);
     const index = occurrences[0].index!;
     // Immediately preceded by a quote character - i.e. it's a string
@@ -124,7 +124,45 @@ describe("migration 0024 - safety invariants unchanged", () => {
   });
 
   it("drizzle/meta/_journal.json is byte-identical to the branch point (no entry, timestamp, or ordering changed)", () => {
-    expect(isByteIdenticalToBase("drizzle/meta/_journal.json")).toBe(true);
+    // The frozen bytes include the header and every historical entry.
+    // Only the closing array/object delimiters move when migrations append.
+    const file = "drizzle/meta/_journal.json";
+    const original = gitBlob(BASE_SHA, file).toString("utf8");
+    const current = gitBlob("HEAD", file).toString("utf8");
+    const local = fs.readFileSync(path.join(repoRoot, file), "utf8").replace(/\r\n/g, "\n");
+    expect(local).toBe(current);
+    expect(JSON.parse(original).entries).toHaveLength(31);
+    expect(validJournal(original, current)).toBe(true);
+  });
+
+  function validJournal(base: string, candidate: string) {
+    const frozen = base.slice(0, base.lastIndexOf("]")).trimEnd();
+    if (!candidate.startsWith(frozen)) return false;
+    const { entries: old, ...metadata } = JSON.parse(base);
+    const { entries, ...now } = JSON.parse(candidate);
+    if (JSON.stringify(metadata) !== JSON.stringify(now) || entries.length < old.length) return false;
+    const tags = new Set<string>();
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (e.idx !== i || !Number.isSafeInteger(e.when) || (i && e.when <= entries[i - 1].when) ||
+          !e.tag.startsWith(String(i).padStart(4, "0") + "_") || tags.has(e.tag) ||
+          !fs.existsSync(path.join(repoRoot, "drizzle", e.tag + ".sql"))) return false;
+      tags.add(e.tag);
+    }
+    return true;
+  }
+
+  it("rejects historical edits and missing, reordered or backdated migrations", () => {
+    const file = "drizzle/meta/_journal.json";
+    const base = gitBlob(BASE_SHA, file).toString("utf8");
+    const current = gitBlob("HEAD", file).toString("utf8");
+    expect(validJournal(base, current.replace("1784602000000", "1784602000001"))).toBe(false);
+    const last = JSON.parse(current).entries.at(-1);
+    const previous = JSON.parse(current).entries.at(-2);
+    expect(validJournal(base, current.replace('"idx": ' + last.idx, '"idx": ' + previous.idx))).toBe(false);
+    expect(validJournal(base, current.replace(String(last.when), String(previous.when)))).toBe(false);
+    expect(validJournal(base, current.replace(last.tag, previous.tag))).toBe(false);
+    expect(validJournal(base, base.slice(0, base.lastIndexOf("    {")) + "    {}\n  ]\n}")).toBe(false);
   });
 
   it("drizzle/meta/0030_snapshot.json is byte-identical to the branch point", () => {

@@ -186,7 +186,7 @@ describe("parseMultiNovelPackageZip - row-level validation (no DB)", () => {
 describe("Multi-novel ZIP import - end-to-end DB integration (requires a live DATABASE_URL)", () => {
   it("previews a 2-novel ZIP successfully, matching each row to its own novel", async () => {
     const db = await getDb();
-    if (!db) return;
+    if (!db) throw Error("Missing verified test connection");
 
     const ts = Date.now();
     const novelA: any = await dbHelpers.createNovel({ title: `Multi Novel A ${ts}`, author: "Test", description: "Test" });
@@ -220,7 +220,7 @@ describe("Multi-novel ZIP import - end-to-end DB integration (requires a live DA
 
   it("does not treat the same episodeNumber as a duplicate across two different novels", async () => {
     const db = await getDb();
-    if (!db) return;
+    if (!db) throw Error("Missing verified test connection");
 
     const ts = Date.now();
     const novelA: any = await dbHelpers.createNovel({ title: `Dup Range Novel A ${ts}`, author: "Test", description: "Test" });
@@ -249,7 +249,7 @@ describe("Multi-novel ZIP import - end-to-end DB integration (requires a live DA
 
   it("treats the same episodeNumber as a duplicate when it's the same novel twice in one ZIP", async () => {
     const db = await getDb();
-    if (!db) return;
+    if (!db) throw Error("Missing verified test connection");
 
     const ts = Date.now();
     const novel: any = await dbHelpers.createNovel({ title: `Same Novel Dup ${ts}`, author: "Test", description: "Test" });
@@ -280,7 +280,7 @@ describe("Multi-novel ZIP import - end-to-end DB integration (requires a live DA
 
   it("not_found novel match blocks the row and writes nothing for it", async () => {
     const db = await getDb();
-    if (!db) return;
+    if (!db) throw Error("Missing verified test connection");
 
     const ts = Date.now();
     const csvBody = `Novel That Does Not Exist ${ts},,1-50,Pack,100,false,contents/1-50.txt`;
@@ -298,7 +298,7 @@ describe("Multi-novel ZIP import - end-to-end DB integration (requires a live DA
 
   it("ambiguous novel title match blocks the row instead of guessing", async () => {
     const db = await getDb();
-    if (!db) return;
+    if (!db) throw Error("Missing verified test connection");
 
     const ts = Date.now();
     const sharedTitle = `Ambiguous Shared Title ${ts}`;
@@ -320,7 +320,7 @@ describe("Multi-novel ZIP import - end-to-end DB integration (requires a live DA
 
   it("upsert preserves an existing episode's fileUrl when synced via the multi-novel path", async () => {
     const db = await getDb();
-    if (!db) return;
+    if (!db) throw Error("Missing verified test connection");
 
     const ts = Date.now();
     const novel: any = await dbHelpers.createNovel({ title: `Multi Preserve FileUrl ${ts}`, author: "Test", description: "Test" });
@@ -353,7 +353,7 @@ describe("Multi-novel ZIP import - end-to-end DB integration (requires a live DA
 
   it("create_only mode errors instead of silently updating an existing package", async () => {
     const db = await getDb();
-    if (!db) return;
+    if (!db) throw Error("Missing verified test connection");
 
     const ts = Date.now();
     const novel: any = await dbHelpers.createNovel({ title: `Multi CreateOnly ${ts}`, author: "Test", description: "Test" });

@@ -1,12 +1,15 @@
-import { describe, expect, it } from "vitest";
+import * as db from "./db";
+import { describe, expect, it, vi } from "vitest";
 import type { TrpcContext } from "./_core/context";
 import { appRouter } from "./routers";
 
 function anonymousContext(): TrpcContext {
   return {
     user: null,
+    authSession: null,
+    authSessionExpiresAt: null,
     req: { protocol: "https", headers: {} } as TrpcContext["req"],
-    res: {} as TrpcContext["res"],
+    res: {} as unknown as TrpcContext["res"],
   };
 }
 
@@ -15,6 +18,8 @@ function userContext(overrides: Partial<NonNullable<TrpcContext["user"]>> = {}):
     user: {
       id: 1,
       openId: "regular-user",
+      passwordHash: null,
+      authorName: null,
       email: "user@example.invalid",
       name: "Regular User",
       loginMethod: "google",
@@ -24,6 +29,8 @@ function userContext(overrides: Partial<NonNullable<TrpcContext["user"]>> = {}):
       lastSignedIn: new Date(),
       ...overrides,
     } as NonNullable<TrpcContext["user"]>,
+    authSession: null,
+    authSessionExpiresAt: null,
     req: { protocol: "https", headers: {} } as TrpcContext["req"],
     res: {} as TrpcContext["res"],
   };
@@ -40,15 +47,14 @@ describe("protectedProcedure", () => {
   });
 
   it("allows an authenticated regular user through the auth gate", async () => {
-    // db.getUserPointsBalance runs after the auth gate - whatever it does
-    // (this sandbox has no live database, so it gracefully resolves with a
-    // default balance), it must never be the UNAUTHORIZED the anonymous
-    // case gets; that specifically would mean the auth gate itself failed.
-    const caller = appRouter.createCaller(userContext());
+    const read = vi.spyOn(db, "getUserPointsBalance").mockResolvedValue("27.00");
     try {
-      await caller.points.balance();
-    } catch (error) {
-      expect(error).not.toMatchObject({ code: "UNAUTHORIZED" });
+      const caller = appRouter.createCaller(userContext());
+      await expect(caller.points.balance()).resolves.toEqual({ balance: "27.00" });
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledWith(1);
+    } finally {
+      read.mockRestore();
     }
   });
 });

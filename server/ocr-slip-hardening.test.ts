@@ -24,7 +24,7 @@
  * 20. getReviewReasonDescription covers all new codes
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterAll, beforeAll, vi } from "vitest";
 import {
   extractSlipData,
   verifySlipData,
@@ -45,13 +45,36 @@ function formatThaiBuddhistDate(date: Date): string {
   return `${day}/${month}/${buddhistYear}`;
 }
 
-/** A payment context where the payment was submitted on 2026-04-25 10:05 UTC */
+/**
+ * The slip parser keeps only a transaction date that is neither in the future
+ * nor more than 90 real days old (buildDate in ocr-slip-verification.ts), so a
+ * slip dated 25/04/2569 stops parsing once wall-clock time moves past that
+ * window. The clock is therefore pinned to the fixtures' own day: every date in
+ * this file stays exactly as written, on any day the suite runs. Only Date is
+ * faked - nothing here schedules a timer.
+ */
+const PINNED_NOW = new Date(2026, 3, 25, 10, 5, 0); // 2026-04-25 10:05, local time
+
+beforeAll(() => {
+  vi.useFakeTimers({ toFake: ["Date"], now: PINNED_NOW });
+});
+
+afterAll(() => {
+  vi.useRealTimers();
+});
+
+/**
+ * A payment context where the payment was submitted on 2026-04-25 at 10:00 and
+ * 10:05. The times are local on purpose: the slip parser builds "25/04/2569" as
+ * local midnight, so the 24-hour window between the two is the same in every
+ * time zone (10 hours 5 minutes).
+ */
 const baseContext: OrderPaymentContext = {
   orderId: 100,
   paymentId: 200,
   orderTotal: 250,
-  orderCreatedAt: new Date("2026-04-25T10:00:00Z"),
-  paymentCreatedAt: new Date("2026-04-25T10:05:00Z"),
+  orderCreatedAt: new Date(2026, 3, 25, 10, 0, 0),
+  paymentCreatedAt: new Date(2026, 3, 25, 10, 5, 0),
 };
 
 /** A complete, valid Bangkok Bank slip in standard format */
@@ -167,11 +190,12 @@ describe("3. Buddhist year date parses correctly", () => {
       เลขที่อ้างอิง: REF1234567890
     `;
     const extracted = extractSlipData(slip);
-    // Month name format may or may not be picked up depending on label presence
-    // but the date should be valid if extracted
-    if (extracted.transactionDate) {
-      expect(extracted.transactionDate.getFullYear()).toBe(2026);
-    }
+    // The bare "DD MonthName YYYY" form is a supported date pattern: with the
+    // clock pinned inside the 90-day freshness window it must be picked up.
+    expect(extracted.transactionDate).toBeDefined();
+    expect(extracted.transactionDate!.getFullYear()).toBe(2026);
+    expect(extracted.transactionDate!.getMonth()).toBe(3); // April (0-indexed)
+    expect(extracted.transactionDate!.getDate()).toBe(5);
   });
 });
 
@@ -324,8 +348,13 @@ describe("8. Old transaction is sent to manual review", () => {
 
   it("accepts transaction within 24 hours before payment", () => {
     const extracted = extractSlipData(strongSlipText);
+    // The slip's own date (25/04/2569, local midnight) is 10h05m before the payment.
+    expect(extracted.transactionDate).toBeDefined();
     const result = verifySlipData(extracted, baseContext, new Set(), new Set());
     expect(result.reviewReason).not.toBe("TRANSACTION_OUTSIDE_TIME_WINDOW");
+    // Nothing else is wrong with the slip, so the time window admits it.
+    expect(result.isAutoApproved).toBe(true);
+    expect(result.reviewReason).toBeUndefined();
   });
 
   it("accepts transaction up to 5 minutes after payment (clock skew)", () => {
@@ -336,6 +365,8 @@ describe("8. Old transaction is sent to manual review", () => {
     const tweaked: ExtractedSlipData = { ...extracted, transactionDate: slightlyFuture };
     const result = verifySlipData(tweaked, baseContext, new Set(), new Set());
     expect(result.reviewReason).not.toBe("TRANSACTION_OUTSIDE_TIME_WINDOW");
+    expect(result.isAutoApproved).toBe(true);
+    expect(result.reviewReason).toBeUndefined();
   });
 
   it("rejects transaction more than 5 minutes after payment", () => {
@@ -351,9 +382,11 @@ describe("8. Old transaction is sent to manual review", () => {
 // ─── 9. Weak OCR is sent to manual review ────────────────────────────────────
 describe("9. Weak OCR is sent to manual review", () => {
   it("sends to review when confidence < 85", () => {
+    // One hour before the payment - inside the time window, so only the
+    // confidence can be what sends this slip to review.
     const weakExtracted: ExtractedSlipData = {
       amount: 250,
-      transactionDate: new Date("2026-04-25T09:00:00Z"),
+      transactionDate: new Date(2026, 3, 25, 9, 0, 0),
       reference: "REF1234567890",
       confidence: 60,
     };
@@ -370,9 +403,9 @@ describe("9. Weak OCR is sent to manual review", () => {
     };
     const result = verifySlipData(bareMinimum, baseContext, new Set(), new Set());
     expect(result.isAutoApproved).toBe(false);
-    // Will fail on MISSING_TRANSACTION_DATE before reaching INSUFFICIENT_STRUCTURED_DATA
-    expect(["MISSING_TRANSACTION_DATE", "MISSING_REFERENCE", "INSUFFICIENT_STRUCTURED_DATA"])
-      .toContain(result.reviewReason);
+    // The amount is present and matches, so the missing transaction date is
+    // the first check to fail - deterministically, before anything else.
+    expect(result.reviewReason).toBe("MISSING_TRANSACTION_DATE");
   });
 
   it("sends empty OCR to review with confidence 0", () => {
@@ -583,11 +616,12 @@ describe("17. ISO date format parsed", () => {
       เลขที่อ้างอิง: REF1234567890
     `;
     const extracted = extractSlipData(slip);
-    if (extracted.transactionDate) {
-      expect(extracted.transactionDate.getFullYear()).toBe(2026);
-      expect(extracted.transactionDate.getMonth()).toBe(3);
-      expect(extracted.transactionDate.getDate()).toBe(25);
-    }
+    // The ISO form is a supported date pattern: with the clock pinned inside
+    // the 90-day freshness window it must be picked up.
+    expect(extracted.transactionDate).toBeDefined();
+    expect(extracted.transactionDate!.getFullYear()).toBe(2026);
+    expect(extracted.transactionDate!.getMonth()).toBe(3);
+    expect(extracted.transactionDate!.getDate()).toBe(25);
   });
 });
 
@@ -758,5 +792,7 @@ describe("23. Amount mismatch", () => {
     const closeCtx = { ...baseContext, orderTotal: 250.001 };
     const result = verifySlipData(extracted, closeCtx, new Set(), new Set());
     expect(result.reviewReason).not.toBe("AMOUNT_MISMATCH");
+    // The tolerance admits the slip and nothing else is wrong with it.
+    expect(result.isAutoApproved).toBe(true);
   });
 });

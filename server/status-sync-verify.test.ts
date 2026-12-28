@@ -1,4 +1,6 @@
 import { describe, it, expect } from "vitest";
+import { createQaCommerceWorld, createQaPendingOrder, disposeQaCommerceWorld } from "./test-helpers/qaCommerceFixture";
+import { onTestFinished } from "vitest";
 import * as db from "./db";
 import * as orderService from "./services/orderService";
 
@@ -9,31 +11,9 @@ import * as orderService from "./services/orderService";
  */
 describe("Status Sync Implementation Verification", () => {
   it("approvePayment should update order.paymentStatus to 'approved'", async () => {
-    // Create test user
-    const openId = `test-verify-${Date.now()}`;
-    await db.upsertUser({
-      openId,
-      name: `Test Verify ${Date.now()}`,
-      email: `verify-${Date.now()}@example.com`,
-      loginMethod: "test",
-    });
-    const user = await db.getUserByOpenId(openId);
-    const userId = (user as any).id;
-
-    // Create test order
-    const orderResult = await db.createOrder({
-      userId,
-      orderNumber: orderService.generateOrderNumber(),
-      subtotal: "100.00",
-      discountAmount: "0.00",
-      pointsDiscountAmount: "0.00",
-      totalAmount: "100.00",
-    });
-    const orderId = (orderResult as any).id;
-
-    // Create test payment
-    const paymentResult = await db.createPayment(orderId);
-    const paymentId = (paymentResult as any).id;
+    const world = await createQaCommerceWorld();
+    onTestFinished(() => disposeQaCommerceWorld(world));
+    const { id: orderId, paymentId } = await createQaPendingOrder(world);
 
     // Verify initial state
     let order = await db.getOrderById(orderId);
@@ -41,7 +21,7 @@ describe("Status Sync Implementation Verification", () => {
     expect(order?.paymentStatus).toBe("unpaid");
 
     // Approve payment
-    await orderService.approvePayment(paymentId, "admin-test");
+    await orderService.approvePayment(paymentId, String(world.admin.id));
 
     // Verify all three status fields are synchronized
     order = await db.getOrderById(orderId);
@@ -53,35 +33,13 @@ describe("Status Sync Implementation Verification", () => {
   });
 
   it("rejectPayment should update order.paymentStatus and order.notes", async () => {
-    // Create test user
-    const openId = `test-reject-${Date.now()}`;
-    await db.upsertUser({
-      openId,
-      name: `Test Reject ${Date.now()}`,
-      email: `reject-${Date.now()}@example.com`,
-      loginMethod: "test",
-    });
-    const user = await db.getUserByOpenId(openId);
-    const userId = (user as any).id;
-
-    // Create test order
-    const orderResult = await db.createOrder({
-      userId,
-      orderNumber: orderService.generateOrderNumber(),
-      subtotal: "100.00",
-      discountAmount: "0.00",
-      pointsDiscountAmount: "0.00",
-      totalAmount: "100.00",
-    });
-    const orderId = (orderResult as any).id;
-
-    // Create test payment
-    const paymentResult = await db.createPayment(orderId);
-    const paymentId = (paymentResult as any).id;
+    const world = await createQaCommerceWorld();
+    onTestFinished(() => disposeQaCommerceWorld(world));
+    const { id: orderId, paymentId } = await createQaPendingOrder(world);
 
     // Reject payment with reason
     const rejectionReason = "Invalid payment slip - unclear image";
-    await orderService.rejectPayment(paymentId, "admin-test", rejectionReason);
+    await orderService.rejectPayment(paymentId, String(world.admin.id), rejectionReason);
 
     // Verify all status fields are synchronized and reason is stored
     const order = await db.getOrderById(orderId);

@@ -1,30 +1,53 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, onTestFinished } from "vitest";
 import * as db from "./db";
 import { getDb } from "./db";
+import {
+  createQaFinancialWorld,
+  disposeQaFinancialWorld,
+  qaWalletLedger,
+  setQaWalletBalance,
+} from "./test-helpers/qaFinancialFixture";
 
 describe("WalletCheckout Final Production Tests - Real End-to-End Rollback & Concurrent Approval", () => {
-  const testAdminUserId = 88887;
-  let testUserId = 88888;
-  let testUserIdForIdempotency = 88889;
+  /**
+   * IPE-QA-01D: every case runs for its own real owner and admin accounts, and
+   * everything it creates is removed afterwards - nothing depends on a fixed
+   * user id or on another case's rows. The wallets are funded first, so a
+   * rollback has money to give back and a lost race has a credit to withhold.
+   */
+
+  /** A fresh world for one case, removed when the case ends. */
+  async function newWorld() {
+    const world = await createQaFinancialWorld();
+    onTestFinished(() => disposeQaFinancialWorld(world));
+    return world;
+  }
 
   it("should rollback wallet balance if transaction fails after debit - PROVES FULL ATOMICITY", async () => {
-    const userId = testUserId++;
+    const world = await newWorld();
+    const userId = world.owner.id;
     // REAL END-TO-END WALLETCHECKOUT ROLLBACK TEST
     // This proves that if ANY step fails, wallet debit is rolled back
 
     const database = await getDb();
     if (!database) throw new Error("Database not available");
 
+    // A funded wallet: the debit below really moves money inside the
+    // transaction, so the rollback is observable to the cent.
+    await setQaWalletBalance(world, userId, "520.00");
     const walletBefore = await db.getWalletBalance(userId);
     const walletBeforeNum = parseFloat(walletBefore);
+    expect(walletBefore).toBe("520.00");
 
     // Simulate walletCheckout transaction with failure injection
     let checkoutFailed = false;
+    let failure: Error | undefined;
+    let balanceInsideTransaction: string | undefined;
     try {
       await database.transaction(async (tx) => {
         // Step 1: Debit wallet (simulating walletCheckout's debitWalletBalance)
         // Parameters: userId, amount, referenceType, referenceId, tx
-        await db.debitWalletBalance(userId, "100.00", "test", 1, tx);
+        balanceInsideTransaction = await db.debitWalletBalance(userId, "100.00", "test", 1, tx);
 
         // FAILURE INJECTION: Force failure before transaction commits
         // This simulates a failure in finalizeOrderCompletion or later steps
@@ -32,10 +55,14 @@ describe("WalletCheckout Final Production Tests - Real End-to-End Rollback & Con
       });
     } catch (error: any) {
       checkoutFailed = true;
+      failure = error;
     }
 
-    // Verify failure occurred
+    // Verify failure occurred: the injected one, after the debit had been applied -
+    // not a refusal before it.
     expect(checkoutFailed).toBe(true);
+    expect(failure?.message).toBe("Simulated failure during walletCheckout finalization");
+    expect(balanceInsideTransaction).toBe("420.00");
 
     // ASSERTION: Prove wallet debit rolled back
     const walletAfter = await db.getWalletBalance(userId);
@@ -43,24 +70,30 @@ describe("WalletCheckout Final Production Tests - Real End-to-End Rollback & Con
 
     // PROOF OF FULL ATOMICITY: Wallet not debited because transaction rolled back
     expect(walletAfterNum).toBe(walletBeforeNum);
+    expect(walletAfter).toBe("520.00");
+    // ...and the debit's ledger entry went back with it.
+    expect(await qaWalletLedger(world, userId)).toEqual([]);
   });
 
   it("should prove concurrent approval uses conditional status check - PROVES IDEMPOTENCY", async () => {
+    const world = await newWorld();
+    const testAdminUserId = world.admin.id;
     // REAL CONCURRENT APPROVAL TEST
     // This proves that approveWalletTopup uses WHERE status = 'pending' for idempotency
 
     const database = await getDb();
     if (!database) throw new Error("Database not available");
 
-    const userId = testUserIdForIdempotency;
-    // Use random amount to create unique topup (avoid database state conflicts)
-    const randomAmount = (500 + Math.random() * 100).toFixed(2);
+    const userId = world.owner.id;
+    // A fixed amount: the top-up is unique because the account is, not the amount
+    const topupAmount = "500.00";
 
     // Ensure wallet account exists
     await db.getOrCreateWalletAccount(userId);
+    expect(await db.getWalletBalance(userId)).toBe("0.00");
 
     // Create a topup
-    const topup = await db.createWalletTopup(userId, randomAmount);
+    const topup = await db.createWalletTopup(userId, topupAmount);
     const topupId = topup.id;
 
     const walletBefore = await db.getWalletBalance(userId);
@@ -91,12 +124,14 @@ describe("WalletCheckout Final Production Tests - Real End-to-End Rollback & Con
     const walletAfter = await db.getWalletBalance(userId);
     const walletAfterNum = parseFloat(walletAfter);
 
-    // Bonus for ~500-600 is 20, so balance should increase by amount + 20
+    // Bonus for 500 is 20, so balance should increase by amount + 20
     const expectedBonus = 20;
-    const expectedIncrease = parseFloat(randomAmount) + expectedBonus;
+    const expectedIncrease = parseFloat(topupAmount) + expectedBonus;
     const expectedBalance = walletBeforeNum + expectedIncrease;
     expect(walletAfterNum).toBe(expectedBalance);
+    expect(walletAfter).toBe("520.00");
 
     // PROOF: Wallet credited only once, second approval was prevented by status check
+    expect(await qaWalletLedger(world, userId)).toHaveLength(1);
   });
 });

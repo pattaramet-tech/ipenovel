@@ -2245,8 +2245,14 @@ export async function getAdminOrdersWithUsers(options: {
   if (sortBy === 'amount') orderByColumn = orders.totalAmount;
   if (sortBy === 'discount') orderByColumn = orders.discountAmount;
 
-  // Apply sorting and pagination
-  query = query.orderBy(orderByFn(orderByColumn)).limit(pageSize).offset(offset);
+  // Apply sorting and pagination. orders.id (the primary key) is always the
+  // final ORDER BY key: createdAt is a second-precision timestamp and
+  // amount/discount values repeat constantly, so on their own the engine may
+  // return tied rows in any order - a different one per query. Under
+  // LIMIT/OFFSET that is not cosmetic: page N and page N+1 can repeat one row
+  // and drop another. It takes the primary key's direction, so a page break
+  // inside a group of equal values is deterministic as well.
+  query = query.orderBy(orderByFn(orderByColumn), orderByFn(orders.id)).limit(pageSize).offset(offset);
   const result = await query;
 
   return {
@@ -2604,12 +2610,27 @@ export interface CouponOwnershipResolution {
   /** True when this coupon may only be used by ownerUserId. */
   isOwnershipRestricted: boolean;
   ownerUserId: number | null;
-  /** Reward-table status ("issued"/"used"/"expired"/"void"), or null when
-   *  ownership comes from the new scope="user"/ownerUserId columns instead
-   *  of a legacy reward table (those have no separate status gate here -
-   *  isActive/expiresAt/usageCount already cover them). */
+  /** Reward-table status ("issued"/"used"/"expired"/"void") whenever a
+   *  sportsMatchRewards/dailyCheckins row backs this coupon - including a
+   *  coupon that ALSO carries scope="user"/ownerUserId. Null only for a
+   *  coupon with no reward row at all (a plain or admin-issued "personal"
+   *  coupon: no separate status gate, isActive/expiresAt/usageCount already
+   *  cover it). REWARD_COUPON_OWNER_MISMATCH_STATUS when the two ownership
+   *  records disagree - never "issued", so every consumer fails closed. */
   rewardStatus: string | null;
 }
+
+/**
+ * Synthetic rewardStatus for a coupon whose two ownership records disagree:
+ * coupons.scope="user"/ownerUserId names one user while its reward row
+ * (sportsMatchRewards/dailyCheckins) names another. Deliberately not an
+ * "issued" value and deliberately not "void": every consumer's existing
+ * `rewardStatus !== "issued"` gate rejects the coupon for BOTH users (neither
+ * the coupon's owner nor the reward row's owner may spend a reward whose
+ * ownership cannot be established), and an operator who sees it in an error
+ * knows this is data to reconcile, not a reward somebody cancelled.
+ */
+export const REWARD_COUPON_OWNER_MISMATCH_STATUS = "owner_mismatch";
 
 /**
  * Single shared source of truth for "is this coupon restricted to one
@@ -2619,22 +2640,38 @@ export interface CouponOwnershipResolution {
  * orderService.validateAndApplyCoupon and getActiveCouponsForCart (below)
  * call this instead of re-implementing the precedence rule.
  *
- * The legacy reward-table check always runs, regardless of what `scope`
- * says - this is what keeps every pre-existing reward coupon (created
- * before this column existed, so scope defaulted to "global") fully
- * protected without any backfill.
+ * The reward-table check always runs, regardless of what `scope` says.
+ * That keeps every pre-existing reward coupon (created before the column
+ * existed, so scope defaulted to "global") fully protected without any
+ * backfill - and it is what carries the used/void state of a check-in
+ * coupon minted after migration 0032, which has scope="user"/ownerUserId AND
+ * a dailyCheckins row. That state lives in dailyCheckins.status, not in
+ * usageCount (see markDailyCheckinCouponUsed), so an early return on
+ * `scope` alone made a reward already marked "used"/"void" by its reward
+ * table validate as redeemable.
  */
 export async function resolveCouponOwnership(
   coupon: { id: number; scope?: string | null; ownerUserId?: number | null },
   tx?: any
 ): Promise<CouponOwnershipResolution> {
+  const reward = await getRewardCouponOwnership(coupon.id, tx);
+
   if (coupon.scope === "user" && coupon.ownerUserId) {
-    return { isOwnershipRestricted: true, ownerUserId: coupon.ownerUserId, rewardStatus: null };
+    if (reward && reward.userId !== coupon.ownerUserId) {
+      // Fail closed: report the coupon's own explicit owner so the denial
+      // is scoped to it (everyone else already gets "not yours"), but with a
+      // status no consumer treats as usable.
+      return {
+        isOwnershipRestricted: true,
+        ownerUserId: coupon.ownerUserId,
+        rewardStatus: REWARD_COUPON_OWNER_MISMATCH_STATUS,
+      };
+    }
+    return { isOwnershipRestricted: true, ownerUserId: coupon.ownerUserId, rewardStatus: reward ? reward.status : null };
   }
 
-  const legacy = await getRewardCouponOwnership(coupon.id, tx);
-  if (legacy) {
-    return { isOwnershipRestricted: true, ownerUserId: legacy.userId, rewardStatus: legacy.status };
+  if (reward) {
+    return { isOwnershipRestricted: true, ownerUserId: reward.userId, rewardStatus: reward.status };
   }
 
   return { isOwnershipRestricted: false, ownerUserId: null, rewardStatus: null };
@@ -2670,6 +2707,8 @@ export async function getActiveCouponsForCart(subtotal?: string | number, userId
   // query must never leak another user's personal/reward coupon code.
   const filteredResult: typeof result = [];
   for (const coupon of result) {
+    // Do not look up reward rows for another account's private coupons.
+    if (coupon.scope === "user" && coupon.ownerUserId && coupon.ownerUserId !== userId) continue;
     const ownership = await resolveCouponOwnership(coupon);
     if (!ownership.isOwnershipRestricted) {
       filteredResult.push(coupon);
@@ -3846,8 +3885,10 @@ export async function bulkCreateNovelsWithDb(
             slug,
             status: "ongoing",
           });
-          const createdId = (result as any).insertId;
-          if (!Number.isInteger(createdId) || createdId <= 0) {
+          // mysql2 returns [ResultSetHeader, fields]. Direct headers are also supported.
+          const header = Array.isArray(result) ? result[0] : result;
+          const createdId = header?.insertId;
+          if (!Number.isSafeInteger(createdId) || createdId <= 0) {
             throw new Error("Failed to extract inserted novel ID from database result");
           }
           return createdId as number;
@@ -8166,21 +8207,45 @@ async function claimDailyCheckinPointReward(
   return { granted: true, ...(result as any).granted };
 }
 
+/** Require matching owners and consume only issued check-in rewards.
+ * A previously quoted order can still finalize after expiry. The checkout
+ * and coupon usage checks enforce their separate validity rules. */
 export async function markDailyCheckinCouponUsed(couponId: number, userId: number, tx?: any): Promise<void> {
   const database = tx || (await getDb());
   if (!database) throw new Error("Database not available");
 
-  const reward = await database
+  const rewards = await database
     .select()
     .from(dailyCheckins)
-    .where(and(eq(dailyCheckins.couponId, couponId), eq(dailyCheckins.userId, userId)))
+    .where(eq(dailyCheckins.couponId, couponId))
     .limit(1);
+  const reward = rewards[0];
+  // Not a check-in reward coupon - nothing here may touch it.
+  if (!reward) return;
 
-  if (reward.length > 0 && reward[0].status === "issued") {
-    await database
+  const couponRows = await database
+    .select({ scope: coupons.scope, ownerUserId: coupons.ownerUserId })
+    .from(coupons)
+    .where(eq(coupons.id, couponId))
+    .limit(1);
+  const coupon = couponRows[0];
+
+  if (
+    reward.userId !== userId ||
+    (coupon && coupon.scope === "user" && coupon.ownerUserId !== null && coupon.ownerUserId !== userId)
+  ) {
+    throw new Error("Daily check-in reward coupon does not belong to this user");
+  }
+
+  if (reward.status === "issued") {
+    // Compare-and-set on "issued": a reward voided between the read above
+    // and this write keeps its "void".
+    const [update] = await database
       .update(dailyCheckins)
       .set({ status: "used", usedAt: new Date() })
-      .where(eq(dailyCheckins.id, reward[0].id));
+      .where(and(eq(dailyCheckins.id, reward.id), eq(dailyCheckins.userId, userId), eq(dailyCheckins.status, "issued")));
+    // A concurrent revocation must roll back the order, not just skip this update.
+    if (tx && update.affectedRows !== 1) throw new Error("Check-in reward changed during approval");
   }
 }
 

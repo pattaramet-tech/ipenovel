@@ -1,5 +1,26 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import * as db from "./db";
+import { catalogFixture } from "./test-helpers/qaCatalogFixture";
+
+import * as random from "./utils/random";
+import { createTestUser, createTestOrder, deleteFixtures } from "./test-helpers/fixtures";
+import { ensureVerifiedTestDb } from "./test-helpers/testDb";
+import { novels as table, purchases, wishlists } from "../drizzle/schema";
+import { eq, inArray } from "drizzle-orm";
+
+const catalog = catalogFixture();
+const ids: number[] = [];
+const userIds: number[] = [];
+const orderIds: number[] = [];
+afterAll(async () => {
+  const conn = await ensureVerifiedTestDb();
+  if (userIds.length) {
+    await conn.delete(purchases).where(inArray(purchases.userId, userIds));
+    await conn.delete(wishlists).where(inArray(wishlists.userId, userIds));
+    await deleteFixtures({ orderIds, userIds });
+  }
+  await catalog.dispose();
+});
 
 /**
  * Test suite for Home page sections and Catalog queries
@@ -7,17 +28,52 @@ import * as db from "./db";
  */
 
 describe("Home Page & Catalog Queries", () => {
-  // Note: These tests assume the database is populated with test data
-  // In a real test environment, you would seed the database before running tests
+  beforeAll(async () => {
+    const conn = await ensureVerifiedTestDb();
+    for (let i = 0; i < 12; i++) {
+      const id = await catalog.seed({ title: "QA Catalog Test " + i, publicationStatus: "published" }, i % 2 === 0);
+      ids.push(id);
+      // Distinct dates eliminate incidental timestamp ties across SQL engines.
+      await conn.update(table).set({ createdAt: new Date(Date.UTC(2030, 0, i + 1)) }).where(eq(table.id, id));
+    }
+    const buyer = await createTestUser();
+    userIds.push(buyer.id);
+    const order = await createTestOrder(buyer.id);
+    orderIds.push(order.id);
+    const [episode] = await db.getEpisodesByNovelId(ids[0]);
+    await db.createPurchase(buyer.id, ids[0], episode.id, order.id);
+    await db.addToWishlist(buyer.id, ids[1]);
+  });
 
   describe("getPopularNovels", () => {
     it("should return novels sorted by purchaseCount DESC, then wishlistCount DESC, then createdAt DESC", async () => {
-      const novels = await db.getPopularNovels(10);
+      // Observe the real ranked input and the unmodified Fisher-Yates output.
+      const sample = vi.spyOn(random, "pickRandom");
+      let novels: Awaited<ReturnType<typeof db.getPopularNovels>>;
+      try {
+        const result = await db.getPopularNovels(10);
+        expect(sample).toHaveBeenCalledTimes(1);
+        const [pool, count] = sample.mock.calls[0];
+        novels = pool as typeof result;
+        expect(count).toBe(10);
+        expect(result).toStrictEqual(sample.mock.results[0].value);
+        expect(result).toHaveLength(10);
+        expect(new Set(result.map(row => row.id)).size).toBe(10);
+        expect(result.every(row => novels.includes(row))).toBe(true);
+        const own = novels.filter(row => ids.includes(row.id));
+        expect(own.map(row => row.id)).toEqual([ids[0], ids[1], ...ids.slice(2).reverse()]);
+        expect(own[0].purchaseCount).toBe(1);
+        expect(own[1].wishlistCount).toBe(1);
+        expect(own.slice(2).every(n => n.purchaseCount === 0 && n.wishlistCount === 0)).toBe(true);
+      } finally {
+        sample.mockRestore();
+      }
       
       // Verify structure
       expect(Array.isArray(novels)).toBe(true);
       
-      if (novels.length > 1) {
+      expect(novels.length).toBeGreaterThan(1);
+      {
         // Verify sorting: purchaseCount should be descending
         for (let i = 0; i < novels.length - 1; i++) {
           const current = novels[i];
@@ -43,7 +99,8 @@ describe("Home Page & Catalog Queries", () => {
     it("should include purchaseCount, wishlistCount, and freeEpisodeCount fields", async () => {
       const novels = await db.getPopularNovels(1);
       
-      if (novels.length > 0) {
+      expect(novels.length).toBeGreaterThan(0);
+      {
         const novel = novels[0];
         expect(novel).toHaveProperty("purchaseCount");
         expect(novel).toHaveProperty("wishlistCount");
@@ -57,6 +114,7 @@ describe("Home Page & Catalog Queries", () => {
     it("should default counts to 0 when no purchases or wishlists exist", async () => {
       const novels = await db.getPopularNovels(10);
       
+      expect(novels.length).toBeGreaterThan(0);
       for (const novel of novels) {
         expect(novel.purchaseCount).toBeGreaterThanOrEqual(0);
         expect(novel.wishlistCount).toBeGreaterThanOrEqual(0);
@@ -78,7 +136,8 @@ describe("Home Page & Catalog Queries", () => {
       
       expect(Array.isArray(novels)).toBe(true);
       
-      if (novels.length > 1) {
+      expect(novels.length).toBeGreaterThan(1);
+      {
         for (let i = 0; i < novels.length - 1; i++) {
           const current = novels[i];
           const next = novels[i + 1];
@@ -92,7 +151,8 @@ describe("Home Page & Catalog Queries", () => {
     it("should include all required fields", async () => {
       const novels = await db.getNewNovels(1);
       
-      if (novels.length > 0) {
+      expect(novels.length).toBeGreaterThan(0);
+      {
         const novel = novels[0];
         expect(novel).toHaveProperty("id");
         expect(novel).toHaveProperty("title");
@@ -114,6 +174,7 @@ describe("Home Page & Catalog Queries", () => {
     it("should only return novels with at least one free episode", async () => {
       const novels = await db.getFreeNovels(10);
       
+      expect(novels.length).toBeGreaterThan(0);
       for (const novel of novels) {
         expect(novel.freeEpisodeCount).toBeGreaterThan(0);
       }
@@ -122,7 +183,8 @@ describe("Home Page & Catalog Queries", () => {
     it("should be sorted by createdAt DESC (newest first)", async () => {
       const novels = await db.getFreeNovels(10);
       
-      if (novels.length > 1) {
+      expect(novels.length).toBeGreaterThan(1);
+      {
         for (let i = 0; i < novels.length - 1; i++) {
           const current = novels[i];
           const next = novels[i + 1];
@@ -136,6 +198,7 @@ describe("Home Page & Catalog Queries", () => {
     it("should include freeEpisodeCount > 0 for all returned novels", async () => {
       const novels = await db.getFreeNovels(10);
       
+      expect(novels.length).toBeGreaterThan(0);
       for (const novel of novels) {
         expect(novel.freeEpisodeCount).toBeGreaterThan(0);
         expect(typeof novel.freeEpisodeCount).toBe("number");
@@ -156,7 +219,8 @@ describe("Home Page & Catalog Queries", () => {
       
       expect(Array.isArray(novels)).toBe(true);
       
-      if (novels.length > 1) {
+      expect(novels.length).toBeGreaterThan(1);
+      {
         for (let i = 0; i < novels.length - 1; i++) {
           const current = novels[i];
           const next = novels[i + 1];
@@ -170,7 +234,8 @@ describe("Home Page & Catalog Queries", () => {
     it("should support sort=popular", async () => {
       const novels = await db.getCatalogNovels({ sort: "popular", limit: 10 });
       
-      if (novels.length > 1) {
+      expect(novels.length).toBeGreaterThan(1);
+      {
         for (let i = 0; i < novels.length - 1; i++) {
           const current = novels[i];
           const next = novels[i + 1];
@@ -193,6 +258,7 @@ describe("Home Page & Catalog Queries", () => {
     it("should support filter=free", async () => {
       const novels = await db.getCatalogNovels({ filter: "free", limit: 10 });
       
+      expect(novels.length).toBeGreaterThan(0);
       for (const novel of novels) {
         expect(novel.freeEpisodeCount).toBeGreaterThan(0);
       }
@@ -207,11 +273,9 @@ describe("Home Page & Catalog Queries", () => {
     });
 
     it("should support search parameter", async () => {
-      // This test requires knowing a novel title in the database
-      // For now, we just verify it doesn't crash
-      const novels = await db.getCatalogNovels({ search: "test", limit: 10 });
-      
+      const novels = await db.getCatalogNovels({ search: "QA Catalog Test", limit: 10 });
       expect(Array.isArray(novels)).toBe(true);
+      expect(novels.map(row => row.id)).toEqual(ids.slice(2).reverse());
     });
 
     it("should support pagination with limit and offset", async () => {
@@ -222,11 +286,9 @@ describe("Home Page & Catalog Queries", () => {
       expect(Array.isArray(page1)).toBe(true);
       expect(Array.isArray(page2)).toBe(true);
       
-      // If we have enough novels, page2 should start after page1
-      if (page1.length === 5 && page2.length > 0) {
-        // Just verify that offset parameter was applied
-        expect(page2.length).toBeGreaterThan(0);
-      }
+      expect(page1.map(row => row.id)).toEqual(ids.slice(7).reverse());
+      expect(page2.map(row => row.id)).toEqual(ids.slice(2, 7).reverse());
+      expect(new Set([...page1, ...page2].map(row => row.id)).size).toBe(10);
     });
 
     it("should combine sort and filter parameters correctly", async () => {
@@ -237,12 +299,14 @@ describe("Home Page & Catalog Queries", () => {
       });
       
       // All should be free
+      expect(novels.length).toBeGreaterThan(0);
       for (const novel of novels) {
         expect(novel.freeEpisodeCount).toBeGreaterThan(0);
       }
       
       // Should be sorted by popularity
-      if (novels.length > 1) {
+      expect(novels.length).toBeGreaterThan(1);
+      {
         for (let i = 0; i < novels.length - 1; i++) {
           const current = novels[i];
           const next = novels[i + 1];
@@ -265,7 +329,8 @@ describe("Home Page & Catalog Queries", () => {
     it("should return novels with computed count fields", async () => {
       const novels = await db.getCatalogNovels({ limit: 1 });
       
-      if (novels.length > 0) {
+      expect(novels.length).toBeGreaterThan(0);
+      {
         const novel = novels[0];
         expect(novel).toHaveProperty("purchaseCount");
         expect(novel).toHaveProperty("wishlistCount");
@@ -282,7 +347,8 @@ describe("Home Page & Catalog Queries", () => {
       
       // Should return the same results
       expect(novels1.length).toBe(novels2.length);
-      if (novels1.length > 0) {
+      expect(novels1.length).toBeGreaterThan(0);
+      {
         expect(novels1[0].id).toBe(novels2[0].id);
       }
     });
@@ -295,7 +361,9 @@ describe("Home Page & Catalog Queries", () => {
       
       // They may overlap, but the order should be different
       // (unless there's only one novel)
-      if (popular.length > 0 && newNovels.length > 0) {
+      expect(popular).toHaveLength(4);
+      expect(newNovels).toHaveLength(4);
+      {
         // Just verify both return valid data
         expect(popular[0]).toHaveProperty("id");
         expect(newNovels[0]).toHaveProperty("id");
@@ -305,6 +373,7 @@ describe("Home Page & Catalog Queries", () => {
     it("should only return free novels for free section", async () => {
       const freeNovels = await db.getFreeNovels(4);
       
+      expect(freeNovels.length).toBeGreaterThan(0);
       for (const novel of freeNovels) {
         expect(novel.freeEpisodeCount).toBeGreaterThan(0);
       }
@@ -341,7 +410,8 @@ describe("Home Page & Catalog Queries", () => {
       
       expect(Array.isArray(episodes)).toBe(true);
       
-      if (episodes.length > 1) {
+      expect(episodes.length).toBeGreaterThan(1);
+      {
         for (let i = 0; i < episodes.length - 1; i++) {
           const current = episodes[i];
           const next = episodes[i + 1];
@@ -355,7 +425,8 @@ describe("Home Page & Catalog Queries", () => {
     it("should include all required fields for rendering", async () => {
       const episodes = await db.getLatestEpisodes(1);
       
-      if (episodes.length > 0) {
+      expect(episodes.length).toBeGreaterThan(0);
+      {
         const episode = episodes[0];
         expect(episode).toHaveProperty("id");
         expect(episode).toHaveProperty("novelId");
@@ -383,12 +454,14 @@ describe("Home Page & Catalog Queries", () => {
       const hasPaidEpisodes = episodes.some((e) => e.isFree === false);
       
       // At least one type should exist
-      expect(hasFreEpisodes || hasPaidEpisodes).toBe(true);
+      expect(hasFreEpisodes).toBe(true);
+      expect(hasPaidEpisodes).toBe(true);
     });
 
     it("should have valid novelId references", async () => {
       const episodes = await db.getLatestEpisodes(10);
       
+      expect(episodes.length).toBeGreaterThan(0);
       for (const episode of episodes) {
         expect(episode.novelId).toBeGreaterThan(0);
         // novelTitle may be null if novel is deleted, but novelId should exist

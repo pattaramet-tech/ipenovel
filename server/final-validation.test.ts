@@ -73,7 +73,7 @@ beforeAll(async () => {
     code: `TESTFV${RUN_ID}`,
     discountType: "percentage",
     discountValue: "20",
-    isActive: true,
+
   });
   testCoupon = await db.getCouponByCode(`TESTFV${RUN_ID}`);
   if (!testCoupon) throw new Error("SETUP FAILED: test coupon not created");
@@ -109,7 +109,8 @@ afterAll(async () => {
 // ─────────────────────────────────────────────────────────────────────────────
 async function buildFreshOrder(couponCode?: string, pointsToRedeem?: string) {
   await db.clearCart(testCart.id);
-  await db.addToCart(testCart.id, testEpisode.id, testNovel.id, testEpisode.price ?? "100.00");
+  const fresh = couponCode ? testEpisode : await db.createEpisode({ novelId: testNovel.id, episodeNumber: "fv-" + crypto.randomUUID().slice(0, 16), title: "Independent checkout", price: "100.00", isFree: false, saleMode: "package" });
+  await db.addToCart(testCart.id, fresh.id, testNovel.id, "100.00");
   const items = await db.getCartItems(testCart.id);
   if (!items.length) throw new Error("Cart is empty after addToCart");
   const order = await orderService.createOrderFromCart(
@@ -191,6 +192,7 @@ describe("Flow 3: Admin approve payment", () => {
     expect(user4).toBeDefined();
 
     const cart4 = await db.getOrCreateCart(user4!.id);
+    if (!cart4) throw Error("Missing QA cart");
     await db.clearCart(cart4.id);
     await db.addToCart(cart4.id, testEpisode.id, testNovel.id, "100.00");
     const items4 = await db.getCartItems(cart4.id);
@@ -250,6 +252,7 @@ describe("Flow 4: Admin reject payment", () => {
     expect(user2).toBeDefined();
 
     const cart2 = await db.getOrCreateCart(user2!.id);
+    if (!cart2) throw Error("Missing QA cart");
     await db.clearCart(cart2.id);
     await db.addToCart(cart2.id, testEpisode.id, testNovel.id, "100.00");
     const items2 = await db.getCartItems(cart2.id);

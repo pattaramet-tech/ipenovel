@@ -240,14 +240,14 @@ describe("payout UI guards",()=>{
     const {chromium}=await import("@playwright/test");
     const fs=await import("node:fs/promises");
     const path=await import("node:path");
-    const assets=path.join(process.cwd(),"dist","public","assets");
-    const cssFile=(await fs.readdir(assets)).find(file=>file.endsWith(".css"));
+    const assets=process.env.PAYOUT_QA_ASSETS || path.join(process.cwd(),"dist","public","assets");
+    const cssFile=(await fs.readdir(assets)).find(file=>/^index-.*\.css$/.test(file));
     expect(cssFile).toBeDefined();
     const css=await fs.readFile(path.join(assets,cssFile!),"utf8");
     approvalState.rows=Array.from({length:3},(_,i)=>approvalRow(i+21,"reviewed"));
-    const browser=await chromium.launch({headless:true});
+    const browser=await chromium.launch({headless:true,channel:process.env.PAYOUT_QA_CHANNEL || undefined});
     try{
-      const page=await browser.newPage();
+      const page=await browser.newPage({offline:true});
       for(const view of ["center","periods","approval"] as const){
         cleanup();render(createElement(AdminAuthorPayoutPage));
         if(view==="periods")fireEvent.click(button("จัดการรอบปิดงวด"));
@@ -256,7 +256,7 @@ describe("payout UI guards",()=>{
         for(const width of [320,390,768,1440]){
           await page.setViewportSize({width,height:900});
           await page.setContent('<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>'+css+'</style></head><body>'+html+'</body></html>');
-          const m=await page.evaluate(()=>({outer:document.documentElement.scrollWidth,regions:[...document.querySelectorAll('[role="region"]')].map(x=>({client:x.clientWidth,scroll:x.scrollWidth}))}));
+          const m=await page.evaluate(()=>({outer:document.documentElement.scrollWidth,regions:Array.from(document.querySelectorAll('[role="region"]')).map(x=>({client:x.clientWidth,scroll:x.scrollWidth}))}));
           expect(m.outer,view+" width="+width).toBeLessThanOrEqual(width+1);
           expect(m.regions.length,view+" missing region").toBeGreaterThan(0);
           if(width<=390)expect(m.regions.some(r=>r.scroll>r.client),view+" width="+width+" table should scroll").toBe(true);

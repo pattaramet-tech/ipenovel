@@ -157,12 +157,24 @@ describe("ACCOUNT_MERGE_EXCLUDED_INDIRECT_TABLES is an explicit, reasoned list -
         .filter(([, v]) => is(v as any, MySqlTable))
         .map(([n]) => n)
     );
+    // There are currently no indirect exclusions. Adding one requires review.
+    expect(ACCOUNT_MERGE_EXCLUDED_INDIRECT_TABLES).toStrictEqual([]);
+    const isTable = (name: string) => realTables.has(name);
+    expect(isTable("users")).toBe(true);
+    expect(isTable("__unknown_table__")).toBe(false);
     for (const entry of ACCOUNT_MERGE_EXCLUDED_INDIRECT_TABLES) {
-      expect(realTables.has(entry.table)).toBe(true);
+      expect(isTable(entry.table)).toBe(true);
     }
   });
 
   it("every entry has a non-empty via and a substantive reason (>= 20 chars)", () => {
+    const documented = ({ via, reason }: { via: string; reason: string }) =>
+      via.trim().length > 0 && reason.trim().length >= 20;
+    expect(ACCOUNT_MERGE_EXCLUDED_INDIRECT_TABLES.filter(entry => !documented(entry))).toEqual([]);
+    const example = { via: "users.id", reason: "Reviewed indirect link through users" };
+    expect(documented(example)).toBe(true);
+    expect(documented({ ...example, via: "  " })).toBe(false);
+    expect(documented({ ...example, reason: "x".repeat(19) + "  " })).toBe(false);
     for (const entry of ACCOUNT_MERGE_EXCLUDED_INDIRECT_TABLES) {
       expect(entry.via.trim().length).toBeGreaterThan(0);
       expect(entry.reason.trim().length).toBeGreaterThanOrEqual(20);

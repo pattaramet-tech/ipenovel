@@ -35,6 +35,7 @@ export default defineConfig({
     // DATABASE_URL for) from ever proceeding against a production-looking
     // DATABASE_URL. See vitest.setup.database-safety.ts and
     // docs/TEST_INFRASTRUCTURE.md PART B.
+    setupFiles: ["./vitest.setup.qa.ts"],
     globalSetup: ["./vitest.setup.database-safety.ts"],
     // This project is a mix of pure-logic tests (parallel-safe) and
     // ~80 not-yet-migrated legacy files that read/write a real database

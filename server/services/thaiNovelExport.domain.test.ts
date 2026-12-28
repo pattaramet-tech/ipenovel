@@ -418,9 +418,10 @@ describe("IPE-064R4B review rounds 13-15 collision refinements", () => {
       episodeNumber: "51 - 100",
       content: makePackContent(51, 100),
     });
-    assertNoCrossPackChapterCollisions(
-      [malformed, valid],
-      new Set([2]),
+    expect(() => assertNoCrossPackChapterCollisions([malformed, valid], new Set([2]))).not.toThrow();
+    const entries = buildThaiNovelExportEntries(makePackage({ items: [valid] }));
+    expect(entries.map(entry => entry.sourceChapterNumber)).toEqual(
+      Array.from({ length: 50 }, (_, i) => String(51 + i)),
     );
   });
 
@@ -441,9 +442,10 @@ describe("IPE-064R4B review rounds 13-15 collision refinements", () => {
       content: makePackContent(500, 520),
     });
     // Both colliding packs are unselected — the valid subset still exports.
-    assertNoCrossPackChapterCollisions(
-      [overlappingA, overlappingB, valid],
-      new Set([3]),
+    expect(() => assertNoCrossPackChapterCollisions([overlappingA, overlappingB, valid], new Set([3]))).not.toThrow();
+    const entries = buildThaiNovelExportEntries(makePackage({ items: [valid] }));
+    expect(entries.map(entry => entry.sourceChapterNumber)).toEqual(
+      Array.from({ length: 21 }, (_, i) => String(500 + i)),
     );
   });
 });
@@ -623,7 +625,7 @@ describe("slash-title ZIP integrity (fix regression)", () => {
 
     const reopened = new AdmZip(zipExport.content);
     expect(reopened.getEntryCount()).toBe(3);
-    for (const [index, filename] of expected.entries()) {
+    for (const [index, filename] of Array.from(expected.entries())) {
       const chapter = index + 1;
       const data = reopened.getEntry(filename)!.getData().toString("utf8");
       expect(data.split("\n")[0]).toBe(`บทที่ ${chapter} แยกสามส่วน (${chapter}/3)`);

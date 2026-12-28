@@ -1,0 +1,48 @@
+name: QA full release gate
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  full:
+    name: Full inventory and SQL isolation
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: node --test scripts/lib/qaGate.test.mjs scripts/lib/qaRuntime.test.mjs scripts/lib/qaFull.test.mjs scripts/lib/qaMerchant.test.mjs
+      - name: Prepare Chromium and local disposable images
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          docker pull mysql:8.0
+          docker pull mariadb:11.4.10
+      - name: Verify shared unit cases and both SQL engines
+        id: release_gate
+        run: pnpm test:gate
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      - name: Preserve sanitized per-case reports
+        if: ${{ always() && steps.release_gate.outputs.qa_report != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: qa-full-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.release_gate.outputs.qa_report }}
+          if-no-files-found: error
+          retention-days: 7
