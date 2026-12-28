@@ -1,3 +1,4 @@
+import { readWalletCounters } from "./services/walletCounters";
 import { addAuthorSalesBreakdowns, emptyAuthorSalesBreakdown, orderSalesBreakdown, walletSalesBreakdown, type AuthorSalesBreakdown } from "./authorSalesBreakdown";
 import { createHash } from "node:crypto";
 import { SPLIT_MAPPING_DERIVATION } from "../shared/packageSplitMapping";
@@ -6370,7 +6371,8 @@ export async function getWalletSummary(userId: number) {
   try {
     const account = await getOrCreateWalletAccount(userId);
 
-    const [transactions, topups] = await Promise.all([
+    const [counters, transactions, topups] = await Promise.all([
+      readWalletCounters(db, userId),
       db
         .select()
         .from(walletTransactions)
@@ -6423,8 +6425,7 @@ export async function getWalletSummary(userId: number) {
 
     return {
       balance: account.balance,
-      totalTopupApproved: account.totalTopupApproved,
-      totalSpent: account.totalSpent,
+      ...counters,
       recentTransactions: enrichedTransactions,
       recentTopups: topups,
     };
