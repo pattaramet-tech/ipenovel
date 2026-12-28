@@ -2654,8 +2654,14 @@ export async function resolveCouponOwnership(
   coupon: { id: number; scope?: string | null; ownerUserId?: number | null },
   tx?: any
 ): Promise<CouponOwnershipResolution> {
-  const reward = await getRewardCouponOwnership(coupon.id, tx);
+  return resolveOwnershipWithReward(coupon, await getRewardCouponOwnership(coupon.id, tx));
+}
 
+// Single-coupon checkout reads and the cart's joined rows use the same policy.
+function resolveOwnershipWithReward(
+  coupon: { scope?: string | null; ownerUserId?: number | null },
+  reward: { userId: number; status: string } | null
+): CouponOwnershipResolution {
   if (coupon.scope === "user" && coupon.ownerUserId) {
     if (reward && reward.userId !== coupon.ownerUserId) {
       // Fail closed: report the coupon's own explicit owner so the denial
@@ -2685,11 +2691,46 @@ export async function getActiveCouponsForCart(subtotal?: string | number, userId
   const subtotalNum = Number.parseFloat(String(subtotal ?? "0"));
   const safeSubtotal = Number.isFinite(subtotalNum) ? subtotalNum : 0;
 
-  const result = await db
-    .select()
+  // One row per reserved code even when several orders reference it. Compare
+  // codes in SQL using the same collation as the locking checkout check.
+  const reserved = db
+    .selectDistinct({ code: orders.couponCodeSnapshot })
+    .from(orders)
+    .where(and(
+      userId ? eq(orders.userId, userId) : sql`false`,
+      isNotNull(orders.couponCodeSnapshot),
+      ne(orders.status, "cancelled")
+    ))
+    .as("reservedCampaignCodes");
+
+  // Both reward tables have UNIQUE(couponId). Read them in the same snapshot
+  // as the coupons so list size cannot drive additional database round trips.
+  const rows = await db
+    .select({
+      coupon: {
+        id: coupons.id, code: coupons.code, scope: coupons.scope, ownerUserId: coupons.ownerUserId,
+        discountType: coupons.discountType, discountValue: coupons.discountValue,
+        minPurchaseAmount: coupons.minPurchaseAmount, maxUsageCount: coupons.maxUsageCount,
+        usageCount: coupons.usageCount, expiresAt: coupons.expiresAt,
+      },
+      sports: { userId: sportsMatchRewards.userId, status: sportsMatchRewards.status },
+      checkin: { userId: dailyCheckins.userId, status: dailyCheckins.status },
+      reservedCode: reserved.code,
+    })
     .from(coupons)
+    .leftJoin(sportsMatchRewards, eq(sportsMatchRewards.couponId, coupons.id))
+    .leftJoin(dailyCheckins, eq(dailyCheckins.couponId, coupons.id))
+    .leftJoin(reserved, and(isNotNull(coupons.campaignMonth), eq(reserved.code, coupons.code)))
     .where(
       and(
+        // Exclude other accounts' private coupons before transferring rows.
+        // Legacy rewards with no explicit owner still need the joined checks.
+        or(
+          eq(coupons.scope, "global"),
+          isNull(coupons.ownerUserId),
+          eq(coupons.ownerUserId, 0),
+          userId ? eq(coupons.ownerUserId, userId) : undefined
+        ),
         eq(coupons.isActive, true),
         or(isNull(coupons.startsAt), lte(coupons.startsAt, now)),
         or(isNull(coupons.expiresAt), gt(coupons.expiresAt, now)),
@@ -2701,27 +2742,19 @@ export async function getActiveCouponsForCart(subtotal?: string | number, userId
     )
     .orderBy(asc(coupons.minPurchaseAmount), desc(coupons.createdAt));
 
-  // Filter out coupons (new-style user-owned or legacy reward) that don't
-  // belong to this user. Fail CLOSED: with no authenticated userId, every
-  // ownership-restricted coupon is excluded rather than shown - a cart
-  // query must never leak another user's personal/reward coupon code.
-  const filteredResult: typeof result = [];
-  for (const coupon of result) {
-    // Do not look up reward rows for another account's private coupons.
-    if (coupon.scope === "user" && coupon.ownerUserId && coupon.ownerUserId !== userId) continue;
-    const ownership = await resolveCouponOwnership(coupon);
-    if (!ownership.isOwnershipRestricted) {
-      filteredResult.push(coupon);
-      continue;
+  const filteredResult: (typeof rows)[number]["coupon"][] = [];
+  for (const { coupon, sports, checkin, reservedCode } of rows) {
+    // Keep the sports-first precedence of getRewardCouponOwnership.
+    const ownership = resolveOwnershipWithReward(coupon, sports ?? checkin);
+    if (ownership.isOwnershipRestricted) {
+      if (!userId || ownership.ownerUserId !== userId) continue;
+      if (ownership.rewardStatus && ownership.rewardStatus !== "issued") continue;
+      if (reservedCode != null) continue;
     }
-    if (!userId) continue;
-    if (ownership.ownerUserId !== userId) continue;
-    if (ownership.rewardStatus && ownership.rewardStatus !== "issued") continue;
-    if (coupon.campaignMonth != null && await hasCampaignCouponOrder(userId,coupon.code)) continue;
     filteredResult.push(coupon);
   }
 
-  return filteredResult.map((coupon: any) => {
+  return filteredResult.map(coupon => {
     const discountValueNum = Number.parseFloat(String(coupon.discountValue ?? "0"));
     const minPurchaseNum = Number.parseFloat(String(coupon.minPurchaseAmount ?? "0"));
 
