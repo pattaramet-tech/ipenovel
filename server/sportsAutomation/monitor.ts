@@ -55,7 +55,18 @@ type Confirmed = {
   winners: number;
   signature: string;
 };
+import {
+  refreshTrial,
+  activateTrial,
+  trialVote,
+  toggleTrial,
+  trialBoard,
+  type Trial,
+  type PickSide,
+} from "./trial";
 type State = {
+  trial?: Trial;
+  trialError?: boolean;
   halted?: boolean;
   enabled: boolean;
   version: number;
@@ -277,7 +288,8 @@ export function createMonitor(
   source: () => Promise<SportsSource>,
   read: FetchSeason,
   rules: Rule,
-  clock = Date.now
+  clock = Date.now,
+  trialEnabled: () => boolean = () => false
 ) {
   db.exec(`CREATE TABLE IF NOT EXISTS sport_review (id INTEGER PRIMARY KEY CHECK(id=1),body TEXT NOT NULL,policy TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS sport_events (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor INTEGER, kind TEXT NOT NULL, match_id INTEGER, stamp TEXT);`);
@@ -323,6 +335,7 @@ export function createMonitor(
   }
   const status = () => {
     const {
+      trialError,
       enabled,
       version,
       attempt,
@@ -347,6 +360,8 @@ export function createMonitor(
       version,
       halted,
       serverTime: now,
+      trialAvailable: trialEnabled(),
+      trialError: trialEnabled() && !!trialError,
       reviewable:
         !halted &&
         !!sample &&
@@ -407,6 +422,18 @@ export function createMonitor(
           if (stopping || s.owner !== owner || clock() - at >= interval)
             throw Error("Expired poll");
           inspect(data, feed, errors, s, rules, at);
+          if (trialEnabled()) {
+            s.trialError = true;
+            if (!errors.length) {
+              try {
+                s.trial = refreshTrial(s.trial, feed, rules.season, at);
+                s.trialError = false;
+              } catch {
+                /* Reject ambiguous trial feeds without losing the audit of the application scan. */
+              }
+            }
+            if (s.trialError && s.trial) s.trial.seed.observations = [];
+          }
           delete s.owner;
           s.failed = errors.length > 0;
         },
@@ -428,9 +455,13 @@ export function createMonitor(
     }
   }
   let stopping = false;
-  const scheduler = createScheduler(async () => {
-    if (current().enabled && clock() >= status().allowedAt) await poll(null);
-  });
+  const scheduler = createScheduler(
+    async () => {
+      if (current().enabled && clock() >= status().allowedAt) await poll(null);
+    },
+    undefined,
+    () => Math.max(0, status().allowedAt - clock())
+  );
   function emergencyStop(actor: number) {
     // Ignore stale versions for the stop command, including during an in-flight poll.
     scheduler.stop();
@@ -438,6 +469,7 @@ export function createMonitor(
     edit(
       s => {
         s.halted = true;
+        if (s.trial) s.trial.seed.observations = [];
         s.enabled = false;
         delete s.owner;
         s.observations = [];
@@ -465,6 +497,7 @@ export function createMonitor(
       s => {
         if (version !== s.version) throw Error("Stale");
         s.enabled = enabled;
+        if (!enabled && s.trial) s.trial.seed.observations = [];
         if (!enabled) {
           delete s.owner;
           s.observations = [];
@@ -507,7 +540,58 @@ export function createMonitor(
       key
     );
   }
+  const fresh = (s: State) =>
+    !!s.trial &&
+    !s.trialError &&
+    !s.owner &&
+    !s.halted &&
+    !s.failed &&
+    s.sample?.at === s.trial.updated &&
+    clock() >= s.trial.updated &&
+    clock() - s.trial.updated < interval;
+  function changeTrial(
+    actor: number,
+    version: number,
+    kind: string,
+    fn: (t: Trial) => void,
+    id?: number
+  ) {
+    if (!trialEnabled()) throw Error("Unavailable");
+    edit(
+      s => {
+        if (!s.trial || !fresh(s) || s.version !== version)
+          throw Error("Stale");
+        fn(s.trial);
+      },
+      kind,
+      actor,
+      id
+    );
+  }
   return {
+    trial(actor: number, admin: boolean) {
+      if (!trialEnabled()) return null;
+      const s = current();
+      if (!s.trial) return null;
+      return {
+        ...trialBoard(s.trial, actor, admin),
+        halted: !!s.halted,
+        stale: !fresh(s),
+        version: s.version,
+      };
+    },
+    activate: (actor: number, v: number) =>
+      changeTrial(actor, v, "activated", t => activateTrial(t, clock())),
+    toggle: (actor: number, v: number, l: string, id: number) =>
+      changeTrial(actor, v, "mapping", t => toggleTrial(t, l, id), id),
+    vote: (actor: number, v: number, id: number, p: PickSide) =>
+      changeTrial(
+        actor,
+        v,
+        "ballot",
+        t => trialVote(t, id, actor, p, clock()),
+        id
+      ),
     status,
     poll,
     emergencyStop,

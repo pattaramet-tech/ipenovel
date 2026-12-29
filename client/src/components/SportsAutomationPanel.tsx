@@ -1,3 +1,4 @@
+import { TrialAdmin } from "./SportsTrial";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { trpc } from "@/lib/trpc";
@@ -38,6 +39,9 @@ const reason: Record<string, string> = {
   "missing-feed": "ไม่พบข้อมูลจากผู้ให้บริการ",
 };
 const events: Record<string, string> = {
+  activated: "เปิดสนามจำลอง",
+  mapping: "เปลี่ยนการจับคู่ทีมจำลอง",
+  ballot: "บันทึกโหวตจำลอง",
   halted: "หยุดฉุกเฉิน",
   released: "ปลดล็อกแล้ว ยังไม่เปิดตั้งเวลา",
   enabled: "เปิดตั้งเวลา",
@@ -158,7 +162,7 @@ export function SportsAutomationPanel() {
           <div>
             <h2 className="flex items-center gap-2 text-xl font-semibold">
               <CalendarClock className="size-5" />
-              ตรวจโปรแกรมและผลแข่ง
+              ตรวจโปรแกรมและผลแข่ง{state.trialAvailable ? " · ข้อมูลเดิม" : ""}
             </h2>
             <p className="mt-1 text-sm text-slate-600">
               ฤดูกาล {state.season}/{String(state.season + 1).slice(-2)} ·
@@ -191,6 +195,9 @@ export function SportsAutomationPanel() {
           <span className="text-sm text-slate-600">
             {state.enabled ? "ตั้งเวลาแล้ว" : "ปิดตั้งเวลา"} · ตรวจล่าสุด{" "}
             {date(s?.at ?? null)}
+            {state.enabled && (
+              <span> · รอบถัดไปโดยประมาณ {date(state.allowedAt)} </span>
+            )}
             {wait ? " · ตรวจซ้ำได้หลัง " + date(state.allowedAt) : ""}
           </span>
         </div>
@@ -415,6 +422,15 @@ export function SportsAutomationPanel() {
             </article>
           ))}
         </section>
+      )}
+      {state.trialError && (
+        <p role="alert" className="rounded-lg bg-amber-50 p-3 text-amber-900">
+          พักสนามจำลองชั่วคราว ตรวจข้อมูลลีกไม่ครบหรือรหัสทีมขัดแย้งกัน
+          รอรอบถัดไป
+        </p>
+      )}
+      {state.trialAvailable && (
+        <TrialAdmin revision={version} refresh={finish} />
       )}
       {s && s.issues?.length > 0 && (
         <details className="rounded-xl border bg-white p-4 text-sm">

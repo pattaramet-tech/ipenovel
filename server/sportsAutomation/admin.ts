@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { router, adminProcedure } from "../_core/trpc";
+import { router, adminProcedure, protectedProcedure } from "../_core/trpc";
 import { createHash } from "node:crypto";
 import { simulationTarget, readSportsSource } from "./appSource";
 import { leagues, footballData } from "./footballData";
@@ -80,7 +80,23 @@ async function initialize(expected: number) {
           .slice(0, 40);
   const store = openSandbox(profile);
   try {
-    const monitor = createMonitor(store, read, footballData(token), settings);
+    const monitor = createMonitor(
+      store,
+      read,
+      footballData(token),
+      settings,
+      Date.now,
+      () => {
+        const now = simulationTarget(process.env);
+        return (
+          process.env.SPORTS_SIM_UAT === "1" &&
+          !!now &&
+          now.scope === target.scope &&
+          now.schema === target.schema &&
+          now.identity === target.identity
+        );
+      }
+    );
     monitor.resume();
     instance = monitor;
     closeDb = () => store.close();
@@ -121,6 +137,23 @@ export function buildMonitorRouter(get: () => Monitor | undefined) {
     }
   }
   return router({
+    trial: adminProcedure.query(
+      ({ ctx }) => get()?.trial(ctx.user.id, true) ?? null
+    ),
+    activate: adminProcedure
+      .input(z.object({ version }).strict())
+      .mutation(({ ctx, input }) =>
+        command(m => m.activate(ctx.user.id, input.version))
+      ),
+    toggleTeam: adminProcedure
+      .input(
+        z.object({ version, league, id: z.number().int().positive() }).strict()
+      )
+      .mutation(({ ctx, input }) =>
+        command(m =>
+          m.toggle(ctx.user.id, input.version, input.league, input.id)
+        )
+      ),
     status: adminProcedure.query(() => {
       try {
         return get()?.status() ?? null;
@@ -164,4 +197,39 @@ export function buildMonitorRouter(get: () => Monitor | undefined) {
       ),
   });
 }
+export function buildTrialRouter(get: () => Monitor | undefined) {
+  return router({
+    board: protectedProcedure.query(
+      ({ ctx }) => get()?.trial(ctx.user.id, false) ?? null
+    ),
+    vote: protectedProcedure
+      .input(
+        z
+          .object({
+            version: z.number().int().nonnegative(),
+            id: z.number().int().positive(),
+            prediction: z.enum(["home_win", "draw", "away_win"]),
+          })
+          .strict()
+      )
+      .mutation(({ ctx, input }) => {
+        const monitor = get();
+        if (!monitor)
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message: "SPORTS_SIM_DISABLED",
+          });
+        try {
+          monitor.vote(ctx.user.id, input.version, input.id, input.prediction);
+          return { ok: true };
+        } catch {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "SPORTS_SIM_REFRESH",
+          });
+        }
+      }),
+  });
+}
+export const sportsTrialRouter = buildTrialRouter(() => instance);
 export const sportsMonitorRouter = buildMonitorRouter(() => instance);
