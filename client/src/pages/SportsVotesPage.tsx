@@ -65,7 +65,12 @@ function rewardText(match: any): string {
   return `฿${value.toFixed(2)} coupon`;
 }
 
+import { TrialPage } from "@/components/SportsTrial";
 export default function SportsVotesPage() {
+ if (new URLSearchParams(window.location.search).get("simulation")==="1") return <TrialPage/>;
+ return <LiveSportsVotesPage/>;
+}
+function LiveSportsVotesPage() {
   const { isAuthenticated } = useAuth();
   const [, navigate] = useLocation();
   const { t } = useLanguage();

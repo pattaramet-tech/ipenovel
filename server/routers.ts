@@ -1,4 +1,4 @@
-import { sportsMonitorRouter } from "./sportsAutomation/admin";
+import { sportsMonitorRouter,sportsTrialRouter } from "./sportsAutomation/admin";
 import { episodeEditorRevision, validateWriterEpisode, suggestWriterEpisodeNumber } from "./services/episodeEditorRevision";
 import { authorPayoutRouter } from "./authorPayoutRouter";
 import { authorDashboardRouter } from "./authorDashboardRouter";
@@ -4803,6 +4803,7 @@ export const appRouter = router({
   }),
 
   // ============ SPORTS MATCH PREDICTION VOTING ============
+  sportsTrial: sportsTrialRouter,
   sports: router({
     list: protectedProcedure.query(async ({ ctx }) => {
       return db.getPublicSportsMatches(ctx.user.id);

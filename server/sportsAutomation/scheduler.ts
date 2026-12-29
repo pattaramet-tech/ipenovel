@@ -1,15 +1,36 @@
 import { interval } from "./worker";
 
-// Explicit startup only. A slow request never overlaps the next poll.
+// Re-check the persisted deadline if the timer fires a few milliseconds early.
+// Keep one timer even across stop/start during an in-flight poll.
 export function createScheduler(
   run: () => Promise<void>,
-  onFailure: () => void = () => {}
+  onFailure: () => void = () => {},
+  remaining: () => number = () => 0
 ) {
-  let timer: ReturnType<typeof setInterval> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let busy = false;
-  let initial: ReturnType<typeof setTimeout> | undefined;
-  const poll = async () => {
-    if (busy || !timer) return;
+  function arm(delay: number) {
+    timer = setTimeout(() => void tick(), delay);
+    timer.unref?.();
+  }
+  async function tick() {
+    if (!timer) return;
+    if (busy) {
+      arm(interval);
+      return;
+    }
+    try {
+      const wait = remaining();
+      if (wait > 0) {
+        arm(Math.min(interval, Math.max(1, wait)));
+        return;
+      }
+    } catch {
+      arm(interval);
+      onFailure();
+      return;
+    }
+    arm(interval);
     busy = true;
     try {
       await run();
@@ -18,29 +39,18 @@ export function createScheduler(
     } finally {
       busy = false;
     }
-  };
+  }
   return {
     start(immediate = false) {
-      if (timer || initial) return;
-      const arm = () => {
-        initial = undefined;
-        timer = setInterval(() => {
-          void poll();
-        }, interval);
-        timer.unref?.();
-        if (immediate) void poll();
-      };
-      if (immediate) {
-        initial = setTimeout(arm, 0);
-        initial.unref?.();
-      } else arm();
+      if (!timer) {
+        const wait = remaining();
+        arm(immediate ? 0 : wait > 0 ? Math.min(interval, wait) : interval);
+      }
     },
     stop() {
-      if (initial) clearTimeout(initial);
-      initial = undefined;
-      if (timer) clearInterval(timer);
+      if (timer) clearTimeout(timer);
       timer = undefined;
     },
-    running: () => timer !== undefined || initial !== undefined,
+    running: () => timer !== undefined,
   };
 }
