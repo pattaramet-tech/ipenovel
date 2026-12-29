@@ -1,3 +1,4 @@
+import { sportsMonitorRouter } from "./sportsAutomation/admin";
 import { episodeEditorRevision, validateWriterEpisode, suggestWriterEpisodeNumber } from "./services/episodeEditorRevision";
 import { authorPayoutRouter } from "./authorPayoutRouter";
 import { authorDashboardRouter } from "./authorDashboardRouter";
@@ -4319,6 +4320,7 @@ export const appRouter = router({
         }),
     }),
 
+    sportsAutomation: sportsMonitorRouter,
     sportsCompetitions: router({
       list: adminProcedure.query(async () => db.getAdminSportsCompetitions()),
       create: adminProcedure
