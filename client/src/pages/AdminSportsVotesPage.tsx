@@ -1,3 +1,4 @@
+import { SportsAutomationPanel } from "@/components/SportsAutomationPanel";
 import { SportsLogo } from "@/components/SportsLogo";
 import {
   bangkokInput, competitionKey, competitionLabel, displayBangkokTime, fixtureIdentity, isVotingOpen,
@@ -116,7 +117,7 @@ export default function AdminSportsVotesPage() {
 
   const [form, setForm] = useState<MatchForm>(emptyForm);
   const [editingId, setEditingId] = useState<number | null>(null);
-  const [section, setSection] = useState<"matches" | "catalog" | "import">("matches");
+  const [section, setSection] = useState<"matches" | "catalog" | "import" | "automation">("matches");
   const [showForm, setShowForm] = useState(false);
   const [leagueFilter, setLeagueFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
@@ -500,12 +501,13 @@ export default function AdminSportsVotesPage() {
           <h1 className="flex items-center gap-2 text-3xl font-bold"><Trophy className="size-7" /> จัดการ Sports Vote</h1>
           <p className="mt-1 text-slate-600">จัดโปรแกรมแข่ง ตั้งเวลาโหวต และลงผล</p>
         </div>
-        <nav aria-label="ส่วนจัดการ Sports Vote" className="flex flex-wrap gap-2">
-          {([["matches", "แมตช์"], ["catalog", "ลีกและทีม"], ["import", "นำเข้า Excel"]] as const).map(([id, label]) => (
+        <nav aria-label="ส่วนจัดการ Sports Vote" className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
+          {([["matches", "แมตช์"], ["catalog", "ลีกและทีม"], ["import", "นำเข้า Excel"], ["automation", "ระบบอัตโนมัติ"]] as const).map(([id, label]) => (
             <Button key={id} type="button" aria-pressed={section === id} className="min-h-11" variant={section === id ? "default" : "outline"} onClick={() => setSection(id)}>{label}</Button>
           ))}
         </nav>
 
+        {section === "automation" && enabled && <SportsAutomationPanel />}
         {section === "catalog" && <>
         <div className="grid xl:grid-cols-2 gap-6">
           <Card>

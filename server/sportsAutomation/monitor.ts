@@ -1,0 +1,526 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { type SportsSource } from "./appSource";
+import { simulate, minute, type Snapshot, type Policy } from "./engine";
+import { interval, type FetchSeason } from "./worker";
+import {
+  leagues,
+  parseSeason,
+  type League,
+  type Fixture,
+} from "./footballData";
+import { createScheduler } from "./scheduler";
+
+type Rule = Pick<Policy, "season" | "newCosts" | "newRewards">;
+const digest = (value: unknown) =>
+  createHash("sha256").update(JSON.stringify(value)).digest("hex");
+export type ReviewChoice = "accept" | "defer";
+type Proposal = {
+  key: string;
+  matchId: number;
+  externalId: number;
+  league: League;
+  pair: string;
+  before: string | null;
+  after: string;
+  status: string;
+  votes: number | null;
+  localStatus: string;
+  canAccept: boolean;
+  choice?: ReviewChoice;
+};
+type Sample = {
+  at: number;
+  errors: League[];
+  proposals: Proposal[];
+  held: number;
+  awaitingTime: number;
+  voided: number[];
+  issues: { externalId: number; matchId?: number; reason: string }[];
+  observing: number;
+  confirmed: number;
+  winners: number;
+  leagues: {
+    code: League;
+    fixtures: number;
+    unmapped: number;
+    drafts: number;
+    rounds: number[];
+  }[];
+};
+type Confirmed = {
+  externalId: number;
+  matchId: number;
+  score: string;
+  winners: number;
+  signature: string;
+};
+type State = {
+  halted?: boolean;
+  enabled: boolean;
+  version: number;
+  owner?: string;
+  attempt?: number;
+  failed: boolean;
+  sample?: Sample;
+  observations: Snapshot["observations"];
+  choices: Record<string, ReviewChoice>;
+  confirmed: Confirmed[];
+};
+const empty = (): State => ({
+  enabled: false,
+  version: 0,
+  failed: false,
+  observations: [],
+  choices: {},
+  confirmed: [],
+});
+
+function inspect(
+  source: SportsSource,
+  feed: Fixture[],
+  errors: League[],
+  state: State,
+  rules: Rule,
+  at: number
+) {
+  const view = structuredClone(source.snapshot);
+  const policy = {
+    ...rules,
+    now: new Date(at).toISOString(),
+    observeOnLink: true,
+  };
+  const counts = new Map<number, number>();
+  for (const v of view.votes)
+    counts.set(v.matchId, (counts.get(v.matchId) ?? 0) + 1);
+  const paid = new Set(source.rewarded);
+  const byMatch = new Map(view.matches.map(m => [m.id, m]));
+  const byExt = new Map(feed.map(f => [f.id, f]));
+  const proposals: Proposal[] = [];
+  const approved = new Set<number>();
+  const prior = state.confirmed;
+  // No external identities are inferred from names. Only a single unambiguous home/away candidate qualifies.
+  const first = simulate(view, feed, policy);
+  for (const d of first.actions) {
+    if (
+      !d.matchId ||
+      ![
+        "possible-reschedule",
+        "provider-POSTPONED",
+        "provider-SUSPENDED",
+        "provider-CANCELLED",
+      ].includes(d.reason)
+    )
+      continue;
+    const m = byMatch.get(d.matchId),
+      f = byExt.get(d.externalId);
+    if (!m || !f) continue;
+    const votes = counts.get(m.id) ?? 0;
+    const key = digest([
+      m,
+      f.id,
+      f.competition.code,
+      f.stage,
+      f.matchday,
+      f.homeTeam.id,
+      f.awayTeam.id,
+      f.utcDate,
+      f.status,
+      f.score,
+      votes,
+      paid.has(m.id),
+    ]);
+    const canAccept =
+      d.reason === "possible-reschedule" &&
+      !!m.kickoff &&
+      !!m.active &&
+      ["open", "closed"].includes(m.status) &&
+      m.result === null &&
+      !votes &&
+      !paid.has(m.id) &&
+      ["TIMED", "FINISHED"].includes(f.status) &&
+      Math.abs(Date.parse(m.kickoff) - Date.parse(f.utcDate)) <=
+        30 * 1440 * minute &&
+      !prior.some(x => x.matchId === m.id || x.externalId === f.id);
+    const choice = state.choices[key];
+    proposals.push({
+      key,
+      matchId: m.id,
+      externalId: f.id,
+      league: f.competition.code,
+      pair: [
+        f.homeTeam.name ?? f.homeTeam.id,
+        f.awayTeam.name ?? f.awayTeam.id,
+      ].join(" – "),
+      before: m.kickoff,
+      after: f.utcDate,
+      status: f.status,
+      localStatus: m.status,
+      votes: ["open", "closed"].includes(m.status) ? votes : null,
+      canAccept,
+      choice,
+    });
+    if (choice === "accept" && canAccept) {
+      m.kickoff = f.utcDate;
+      m.deadline = new Date(
+        Math.min(Date.parse(m.deadline), Date.parse(f.utcDate) - 30 * minute)
+      ).toISOString();
+      approved.add(m.id);
+    }
+  }
+  for (const m of view.matches) if (paid.has(m.id)) m.active = false;
+  view.observations = state.observations.filter(o => byMatch.has(o.matchId));
+  const result = simulate(view, feed, policy);
+  const blocked = new Set(
+    proposals.filter(p => !approved.has(p.matchId)).map(p => p.matchId)
+  );
+  const holds = new Map<number, Sample["issues"][number]>(),
+    pending = new Set<number>();
+  for (const d of result.actions) {
+    if (d.action !== "hold") continue;
+    if (d.reason === "provider-SCHEDULED" && !d.matchId)
+      pending.add(d.externalId);
+    else
+      holds.set(d.externalId, {
+        externalId: d.externalId,
+        matchId: d.matchId,
+        reason: d.reason,
+      });
+  }
+  const voided = (state.sample?.proposals ?? [])
+    .filter(
+      p =>
+        p.choice === "accept" &&
+        !proposals.some(q => q.key === p.key && q.canAccept) &&
+        !prior.some(x => x.matchId === p.matchId)
+    )
+    .map(p => p.matchId);
+  for (const item of result.actions) {
+    if (item.action !== "settle" || !item.matchId || !item.score) continue;
+    const existing = prior.find(
+      x => x.externalId === item.externalId || x.matchId === item.matchId
+    );
+    if (existing || blocked.has(item.matchId)) continue;
+    const signature = state.observations.find(
+      o => o.externalId === item.externalId
+    )?.signature;
+    if (!signature) throw Error("Unconfirmed simulation");
+    prior.push({
+      matchId: item.matchId,
+      externalId: item.externalId,
+      score: item.score,
+      winners: item.winners ?? 0,
+      signature: digest(signature),
+    });
+  }
+  for (const previous of prior) {
+    const observation = result.state.observations.find(
+      o =>
+        o.matchId === previous.matchId || o.externalId === previous.externalId
+    );
+    if (
+      observation &&
+      (observation.matchId !== previous.matchId ||
+        observation.externalId !== previous.externalId ||
+        digest(observation.signature) !== previous.signature)
+    )
+      holds.set(previous.externalId, {
+        externalId: previous.externalId,
+        matchId: previous.matchId,
+        reason: "confirmed-drift",
+      });
+  }
+  state.observations = result.state.observations.filter(
+    o =>
+      !blocked.has(o.matchId) &&
+      !prior.some(x => x.matchId === o.matchId || x.externalId === o.externalId)
+  );
+  state.choices = Object.fromEntries(
+    proposals.filter(p => p.choice).map(p => [p.key, p.choice!])
+  );
+  state.sample = {
+    at,
+    errors,
+    proposals,
+    held: holds.size,
+    awaitingTime: pending.size,
+    voided,
+    issues: Array.from(holds.values())
+      .filter(d => !proposals.some(p => p.externalId === d.externalId))
+      .sort((a, b) => Number(!!b.matchId) - Number(!!a.matchId)),
+    observing: state.observations.length,
+    confirmed: prior.length,
+    winners: prior.reduce((sum, x) => sum + x.winners, 0),
+    leagues: leagues.map(code => {
+      const rows = feed.filter(f => f.competition.code === code);
+      const fresh = result.newFixtures.filter(f => f.competition.code === code);
+      const unmapped = result.actions.filter(
+        d =>
+          d.reason === "team-mapping" &&
+          byExt.get(d.externalId)?.competition.code === code
+      ).length;
+      return {
+        code,
+        fixtures: rows.length,
+        unmapped,
+        drafts: fresh.length,
+        rounds: Array.from(
+          new Set(fresh.flatMap(f => (f.matchday ? [f.matchday] : [])))
+        ),
+      };
+    }),
+  };
+}
+
+export function createMonitor(
+  db: DatabaseSync,
+  source: () => Promise<SportsSource>,
+  read: FetchSeason,
+  rules: Rule,
+  clock = Date.now
+) {
+  db.exec(`CREATE TABLE IF NOT EXISTS sport_review (id INTEGER PRIMARY KEY CHECK(id=1),body TEXT NOT NULL,policy TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS sport_events (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor INTEGER, kind TEXT NOT NULL, match_id INTEGER, stamp TEXT);`);
+  const policy = digest(rules);
+  db.prepare("INSERT OR IGNORE INTO sport_review VALUES(1,?,?)").run(
+    JSON.stringify(empty()),
+    policy
+  );
+  function current(): State {
+    const row = db.prepare("SELECT * FROM sport_review WHERE id=1").get()!;
+    if (row.policy !== policy) throw Error("Review settings changed");
+    return JSON.parse(String(row.body));
+  }
+  function edit(
+    change: (s: State) => void,
+    kind: string,
+    actor: number | null,
+    id?: number,
+    stamp?: string
+  ) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const state = current();
+      if (state.halted && kind !== "released" && kind !== "halted")
+        throw Error("Halted");
+      change(state);
+      state.version++;
+      db.prepare("UPDATE sport_review SET body=? WHERE id=1").run(
+        JSON.stringify(state)
+      );
+      db.prepare(
+        "INSERT INTO sport_events(at,actor,kind,match_id,stamp) VALUES(?,?,?,?,?)"
+      ).run(clock(), actor, kind, id ?? null, stamp ?? null);
+      // Bound only the sandbox event stream. Confirmations and decisions live in sport_review.
+      db.prepare(
+        "DELETE FROM sport_events WHERE id <= (SELECT id FROM sport_events ORDER BY id DESC LIMIT 1 OFFSET 500)"
+      ).run();
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+  const status = () => {
+    const {
+      enabled,
+      version,
+      attempt,
+      owner,
+      sample,
+      failed,
+      halted = false,
+    } = current();
+    const history = db
+      .prepare(
+        "SELECT at,kind,match_id FROM sport_events WHERE kind!='begin' ORDER BY id DESC LIMIT 20"
+      )
+      .all()
+      .map(e => ({
+        at: Number(e.at),
+        kind: String(e.kind),
+        matchId: e.match_id === null ? null : Number(e.match_id),
+      }));
+    const now = clock();
+    return {
+      enabled,
+      version,
+      halted,
+      serverTime: now,
+      reviewable:
+        !halted &&
+        !!sample &&
+        !owner &&
+        !failed &&
+        now >= sample.at &&
+        now - sample.at < interval,
+      busy: !!owner && clock() - (attempt ?? 0) < interval,
+      allowedAt: attempt === undefined ? 0 : attempt + interval,
+      failed,
+      sample,
+      history,
+      season: rules.season,
+    };
+  };
+  async function poll(actor: number | null) {
+    const at = clock(),
+      owner = randomUUID();
+    edit(
+      s => {
+        if (stopping) throw Error("Stopped");
+        if (actor === null && !s.enabled) throw Error("Disabled");
+        if (s.attempt !== undefined && at - s.attempt < interval)
+          throw Error("Too early");
+        if (s.owner) s.observations = [];
+        s.owner = owner;
+        s.attempt = at;
+      },
+      "begin",
+      actor
+    );
+    try {
+      const assertOwner = () => {
+        if (stopping || current().owner !== owner || clock() - at >= interval)
+          throw Error("Expired poll");
+      };
+      const errors: League[] = [],
+        feed: Fixture[] = [];
+      for (const league of leagues) {
+        assertOwner();
+        try {
+          const rows = parseSeason(
+            { matches: await read(league, rules.season) },
+            league,
+            rules.season
+          );
+          if (!rows.length) throw Error("No fixtures");
+          feed.push(...rows);
+        } catch {
+          errors.push(league);
+        }
+      }
+      assertOwner();
+      const data = await source();
+      assertOwner();
+      edit(
+        s => {
+          if (stopping || s.owner !== owner || clock() - at >= interval)
+            throw Error("Expired poll");
+          inspect(data, feed, errors, s, rules, at);
+          delete s.owner;
+          s.failed = errors.length > 0;
+        },
+        errors.length ? "partial" : "complete",
+        actor
+      );
+    } catch {
+      if (!stopping && current().owner === owner)
+        edit(
+          s => {
+            delete s.owner;
+            s.observations = [];
+            s.failed = true;
+          },
+          "failed",
+          actor
+        );
+      throw Error("Simulation failed");
+    }
+  }
+  let stopping = false;
+  const scheduler = createScheduler(async () => {
+    if (current().enabled && clock() >= status().allowedAt) await poll(null);
+  });
+  function emergencyStop(actor: number) {
+    // Ignore stale versions for the stop command, including during an in-flight poll.
+    scheduler.stop();
+    if (current().halted) return;
+    edit(
+      s => {
+        s.halted = true;
+        s.enabled = false;
+        delete s.owner;
+        s.observations = [];
+      },
+      "halted",
+      actor
+    );
+  }
+  function releaseStop(version: number, actor: number) {
+    edit(
+      s => {
+        if (!s.halted || s.version !== version) throw Error("Stale");
+        s.halted = false;
+        s.enabled = false;
+        // Never act on observations or a sample captured before the emergency.
+        delete s.sample;
+        s.failed = false;
+      },
+      "released",
+      actor
+    );
+  }
+  function setEnabled(enabled: boolean, version: number, actor: number) {
+    edit(
+      s => {
+        if (version !== s.version) throw Error("Stale");
+        s.enabled = enabled;
+        if (!enabled) {
+          delete s.owner;
+          s.observations = [];
+        }
+      },
+      enabled ? "enabled" : "disabled",
+      actor
+    );
+    if (enabled) scheduler.start(clock() >= status().allowedAt);
+    else scheduler.stop();
+  }
+  function review(
+    key: string,
+    choice: ReviewChoice,
+    version: number,
+    actor: number
+  ) {
+    const row = current().sample?.proposals.find(p => p.key === key);
+    if (!row) throw Error("Missing review");
+    edit(
+      s => {
+        if (
+          s.owner ||
+          s.failed ||
+          version !== s.version ||
+          !s.sample ||
+          clock() < s.sample.at ||
+          clock() - s.sample.at >= interval ||
+          (choice === "accept" && !row.canAccept) ||
+          row.choice === choice
+        )
+          throw Error("Expired or restricted");
+        s.choices[key] = choice;
+        s.sample.proposals.find(p => p.key === key)!.choice = choice;
+        s.observations = s.observations.filter(o => o.matchId !== row.matchId);
+      },
+      choice,
+      actor,
+      row.matchId,
+      key
+    );
+  }
+  return {
+    status,
+    poll,
+    emergencyStop,
+    releaseStop,
+    setEnabled,
+    review,
+    resume() {
+      if (!current().halted && current().enabled)
+        scheduler.start(clock() >= status().allowedAt);
+    },
+    stop: () => {
+      stopping = true;
+      scheduler.stop();
+    },
+  };
+}
