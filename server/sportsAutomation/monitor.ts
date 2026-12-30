@@ -9,6 +9,7 @@ import {
   type League,
   type Fixture,
 } from "./footballData";
+import { validatePair, type Confirmation } from "./confirmation";
 import { createScheduler } from "./scheduler";
 
 type Rule = Pick<Policy, "season" | "newCosts" | "newRewards">;
@@ -54,6 +55,8 @@ type Confirmed = {
   score: string;
   winners: number;
   signature: string;
+  // Absent for pre-R1 history. Never invent observation times on upgrade.
+  proof?: { first: Confirmation; second: Confirmation };
 };
 import {
   refreshTrial,
@@ -206,25 +209,61 @@ function inspect(
         !prior.some(x => x.matchId === p.matchId)
     )
     .map(p => p.matchId);
+  // Derive sample two independently from the fresh feed. A reviewed reschedule
+  // changes the copy after the first pass, so re-observe that view without history.
+  const fresh =
+    result.actions.some(item => item.action === "settle") &&
+    (approved.size || source.snapshot.observations.length)
+      ? simulate({ ...view, observations: [] }, feed, policy)
+      : first;
+  const samples = new Map(fresh.state.observations.map(o => [o.externalId, o]));
   for (const item of result.actions) {
     if (item.action !== "settle" || !item.matchId || !item.score) continue;
     const existing = prior.find(
       x => x.externalId === item.externalId || x.matchId === item.matchId
     );
     if (existing || blocked.has(item.matchId)) continue;
-    const signature = state.observations.find(
-      o => o.externalId === item.externalId
-    )?.signature;
-    if (!signature) throw Error("Unconfirmed simulation");
+    const observation = state.observations.find(
+      o => o.externalId === item.externalId && o.matchId === item.matchId
+    );
+    const sample = samples.get(item.externalId);
+    if (
+      !observation ||
+      sample?.matchId !== item.matchId ||
+      Date.parse(sample.at) !== at
+    )
+      throw Error("Unconfirmed simulation");
+    const signature = digest(observation.signature);
+    const proof = {
+      first: { at: Date.parse(observation.at), digest: signature },
+      second: { at, digest: digest(sample.signature) },
+    };
+    if (!validatePair(proof.first, proof.second))
+      throw Error("Invalid confirmation window");
     prior.push({
       matchId: item.matchId,
       externalId: item.externalId,
       score: item.score,
       winners: item.winners ?? 0,
-      signature: digest(signature),
+      signature,
+      proof,
     });
   }
   for (const previous of prior) {
+    const proof = previous.proof;
+    if (
+      proof &&
+      (!validatePair(proof.first, proof.second) ||
+        proof.first.digest !== previous.signature ||
+        proof.second.at > at)
+    ) {
+      holds.set(previous.externalId, {
+        externalId: previous.externalId,
+        matchId: previous.matchId,
+        reason: "invalid-confirmation",
+      });
+      continue;
+    }
     const observation = result.state.observations.find(
       o =>
         o.matchId === previous.matchId || o.externalId === previous.externalId

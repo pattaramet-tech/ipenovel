@@ -49,6 +49,13 @@ export function simulationTarget(env: NodeJS.ProcessEnv) {
     env.NODE_ENV !== "production" ||
     env.DEPLOYMENT_ENVIRONMENT !== "production-staging" ||
     env.SPORTS_SIM_STAGING !== "1" ||
+    // Refuse a mixed simulation/settlement configuration, even with only one switch on.
+    [
+      env.SPORTS_AUTO_ENABLED,
+      env.SPORTS_AUTO_SETTLE_ENABLED,
+      env.SPORTS_AUTO_POINTS_ENABLED,
+      env.SPORTS_AUTO_COUPONS_ENABLED,
+    ].some(flag => flag !== undefined && flag !== "0") ||
     (env.SPORTS_SIM_LOCAL !== undefined && env.SPORTS_SIM_LOCAL !== "0")
   )
     return;

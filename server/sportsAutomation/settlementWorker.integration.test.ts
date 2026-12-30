@@ -1,0 +1,653 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MySqlDialect } from "drizzle-orm/mysql-core";
+import { spawnSync } from "node:child_process";
+import { confirmationDigest, type Receipt, validatePair } from "./confirmation";
+import { assertSettlementGate } from "./settlementGate";
+import { eq, inArray, sql } from "drizzle-orm";
+import * as app from "../db";
+import { createTestUser, uniqueTestTag } from "../test-helpers/fixtures";
+import { ensureVerifiedTestDb, getTestDb } from "../test-helpers/testDb";
+import {
+  walletAccounts,
+  walletTransactions,
+  walletTopups,
+  couponUsages,
+  coupons,
+  pointsTransactions,
+  sportsCompetitions,
+  sportsCompetitionTeams,
+  sportsMatches,
+  sportsMatchRewards,
+  sportsMatchVotes,
+  sportsTeams,
+  users,
+} from "../../drizzle/schema";
+import { minute } from "./engine";
+import type { Fixture } from "./footballData";
+import type { SettlementConfig } from "./settlementWorker";
+
+const people: number[] = [],
+  teams: number[] = [],
+  matches: number[] = [],
+  competitions: number[] = [];
+beforeEach(async () => {
+  for (const name of [
+    "ENABLED",
+    "SETTLE_ENABLED",
+    "POINTS_ENABLED",
+    "COUPONS_ENABLED",
+  ])
+    vi.stubEnv("SPORTS_AUTO_" + name, "1");
+  vi.stubEnv("SPORTS_AUTO_STOP", "0");
+  assertSettlementGate(process.env, "points");
+  const db = await ensureVerifiedTestDb();
+  // Fixture in the disposable test database only. No DDL in the worker.
+  await db.execute(sql`CREATE TABLE IF NOT EXISTS sportsSettlementEvidence (
+    matchId INT NOT NULL PRIMARY KEY, externalId INT NOT NULL UNIQUE,
+    body TEXT NOT NULL, checksum CHAR(64) NOT NULL
+  ) ENGINE=InnoDB`);
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  const db = getTestDb();
+  for (const id of matches.splice(0)) {
+    await db.execute(
+      sql`DELETE FROM sportsSettlementEvidence WHERE matchId=${id}`
+    );
+    await db
+      .delete(sportsMatchRewards)
+      .where(eq(sportsMatchRewards.matchId, id));
+    await db.delete(sportsMatchVotes).where(eq(sportsMatchVotes.matchId, id));
+    await db.delete(sportsMatches).where(eq(sportsMatches.id, id));
+  }
+  for (const id of people.splice(0)) {
+    await db
+      .delete(walletTransactions)
+      .where(eq(walletTransactions.userId, id));
+    await db.delete(walletAccounts).where(eq(walletAccounts.userId, id));
+    await db
+      .delete(pointsTransactions)
+      .where(eq(pointsTransactions.userId, id));
+    await db.delete(coupons).where(eq(coupons.ownerUserId, id));
+    await db.delete(users).where(eq(users.id, id));
+  }
+  for (const id of competitions.splice(0)) {
+    await db
+      .delete(sportsCompetitionTeams)
+      .where(eq(sportsCompetitionTeams.competitionId, id));
+    await db.delete(sportsCompetitions).where(eq(sportsCompetitions.id, id));
+  }
+  for (const id of teams.splice(0))
+    await db.delete(sportsTeams).where(eq(sportsTeams.id, id));
+});
+
+async function evidence(id: number) {
+  const [rows] = await getTestDb().execute(
+    sql`SELECT * FROM sportsSettlementEvidence WHERE matchId=${id}`
+  );
+  return rows as unknown as Receipt[];
+}
+async function moneyFingerprint() {
+  const db = getTestDb();
+  return confirmationDigest(
+    JSON.stringify([
+      await db.select().from(walletAccounts).orderBy(walletAccounts.id),
+      await db.select().from(walletTransactions).orderBy(walletTransactions.id),
+      await db.select().from(walletTopups).orderBy(walletTopups.id),
+      await db.select().from(couponUsages).orderBy(couponUsages.id),
+    ])
+  );
+}
+function restart(config: SettlementConfig, fixture: Fixture) {
+  const { read: _read, ...bindings } = config;
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) =>
+      /^(NODE_ENV|SYSTEMROOT|TEMP|TMP|PATH|TEST_DATABASE_URL|TEST_DATABASE_TRANSPORT|SPORTS_AUTO_(ENABLED|SETTLE_ENABLED|POINTS_ENABLED|COUPONS_ENABLED|STOP))$/i.test(
+        k
+      )
+    )
+  );
+  const p = spawnSync(
+    process.execPath,
+    ["--import", "tsx", "server/test-helpers/sportsSettlementRestart.ts"],
+    {
+      env,
+      input: JSON.stringify({ config: bindings, fixture, now: Date.now() }),
+      encoding: "utf8",
+      timeout: 20000,
+    }
+  );
+  // Never forward inherited connection details or child driver errors.
+  expect(p.status).toBe(0);
+  return p.stdout.match(/R1:([a-z-]+)/)?.[1];
+}
+
+async function setup(kind: "points" | "coupon" = "points") {
+  const db = getTestDb();
+  const stamp = Math.floor(Date.now() / 1000) * 1000,
+    kick = stamp - 120 * minute;
+  const season = new Date(kick).getUTCFullYear();
+  const c = await app.createSportsCompetition({
+    code: "EPL",
+    name: "Test league",
+    competitionType: "league",
+  });
+  competitions.push(c.id);
+  for (const name of ["Home", "Away"]) {
+    const t = await app.createSportsTeam({ code: uniqueTestTag("team"), name });
+    teams.push(t.id);
+    await app.setSportsCompetitionTeamMembership({
+      competitionId: c.id,
+      teamId: t.id,
+      isMember: true,
+    });
+  }
+  const [ins] = await db.insert(sportsMatches).values({
+    competitionId: c.id,
+    homeTeamId: teams[0],
+    awayTeamId: teams[1],
+    homeTeamName: "Home",
+    awayTeamName: "Away",
+    title: "Local automatic settlement",
+    matchStartAt: new Date(kick),
+    voteDeadlineAt: new Date(kick - 30 * minute),
+    voteCostPoints: "0.00",
+    rewardKind: kind,
+    rewardPointsAmount: kind === "points" ? "5.00" : null,
+    rewardDiscountType: kind === "coupon" ? "flat" : null,
+    rewardDiscountValue: kind === "coupon" ? "15.00" : null,
+    status: "open",
+  });
+  const id = Number(ins.insertId);
+  matches.push(id);
+  for (const prediction of ["home_win", "draw", "home_win"] as const) {
+    const user = await createTestUser();
+    people.push(user.id);
+    // Non-zero sentinel per synthetic voter so a balance reset cannot pass unnoticed.
+    await db.insert(walletAccounts).values({
+      userId: user.id,
+      balance: "76.50",
+      totalTopupApproved: "100.00",
+      totalSpent: "23.50",
+    });
+    await db.insert(walletTransactions).values([
+      {
+        userId: user.id,
+        type: "topup_approved",
+        amount: "100.00",
+        balanceBefore: "0.00",
+        balanceAfter: "100.00",
+      },
+      {
+        userId: user.id,
+        type: "debit",
+        amount: "23.50",
+        balanceBefore: "100.00",
+        balanceAfter: "76.50",
+      },
+    ]);
+    await db.insert(sportsMatchVotes).values({
+      matchId: id,
+      userId: user.id,
+      prediction,
+      pointsSpent: "0.00",
+      createdAt: new Date(kick - 45 * minute),
+    });
+  }
+  const fixture: Fixture = {
+    id: 55001,
+    competition: { code: "PL" },
+    season: { startDate: season + "-01-01" },
+    stage: "REGULAR_SEASON",
+    matchday: 1,
+    utcDate: new Date(kick).toISOString(),
+    status: "FINISHED",
+    homeTeam: { id: 57 },
+    awayTeam: { id: 61 },
+    score: {
+      fullTime: { home: 2, away: 1 },
+      winner: "HOME_TEAM",
+      duration: "REGULAR",
+    },
+  };
+  const read = vi.fn(async () => [fixture]);
+  const config: SettlementConfig = {
+    read,
+    league: "PL",
+    season,
+    mappings: teams.map((localId, i) => ({
+      league: "PL",
+      localId,
+      externalId: [57, 61][i],
+    })),
+    bindings: [{ matchId: id, externalId: fixture.id, kind }],
+  };
+  const poll = app.createSportsSettlementWorker(config);
+  let now = stamp;
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const advance = (minutes = 15) => {
+    now += minutes * minute;
+  };
+  const inspect = async () => ({
+    money: await moneyFingerprint(),
+    proof: await evidence(id),
+    accounts: await db
+      .select()
+      .from(users)
+      .where(inArray(users.id, people))
+      .orderBy(users.id),
+    row: (
+      await db.select().from(sportsMatches).where(eq(sportsMatches.id, id))
+    )[0],
+    ballots: await db
+      .select()
+      .from(sportsMatchVotes)
+      .where(eq(sportsMatchVotes.matchId, id))
+      .orderBy(sportsMatchVotes.id),
+    rewards: await db
+      .select()
+      .from(sportsMatchRewards)
+      .where(eq(sportsMatchRewards.matchId, id)),
+    points: await db
+      .select()
+      .from(pointsTransactions)
+      .where(inArray(pointsTransactions.userId, people)),
+    issued: await db
+      .select()
+      .from(coupons)
+      .where(inArray(coupons.ownerUserId, people)),
+  });
+  return { id, fixture, read, config, poll, advance, inspect, db };
+}
+describe("automatic sports settlement on disposable SQL", () => {
+  it.each(["points", "coupon"] as const)(
+    "restarts Node before and after %s confirmation and holds same-winner corrections",
+    async kind => {
+      const { poll, config, fixture, advance, inspect } = await setup(kind);
+      const before = await inspect();
+      const firstAt = Date.now();
+      expect((await poll())[0].state).toBe("observed");
+      advance();
+      expect(restart(config, fixture)).toBe("observed");
+      expect(await inspect()).toEqual(before);
+      expect((await poll())[0].state).toBe("settled");
+      const paid = await inspect();
+      expect(paid.money).toBe(before.money);
+      expect(paid.proof).toHaveLength(1);
+      const [{ body, checksum }] = paid.proof;
+      expect(confirmationDigest(body)).toBe(checksum);
+      expect(body).not.toMatch(
+        /userId|voteId|prediction|email|token|couponCode/i
+      );
+      const { first, second, facts } = JSON.parse(body);
+      expect(validatePair(first, second)).toBe(true);
+      expect([first.at, second.at]).toEqual([firstAt, Date.now()]);
+      expect(facts).toMatchObject({
+        score: "2:1",
+        winners: 2,
+        ballots: 3,
+        kind,
+      });
+      advance();
+      expect(restart(config, fixture)).toBe("already-settled");
+      fixture.score.fullTime.home = 3;
+      expect(restart(config, fixture)).toBe("held");
+      expect(await inspect()).toEqual(paid);
+    },
+    70000
+  );
+
+  it("holds a manual result without inventing an automatic receipt", async () => {
+    const { id, inspect, poll, advance } = await setup();
+    await poll();
+    await app.settleSportsMatch(id, "home_win");
+    const manual = await inspect();
+    expect(manual.proof).toHaveLength(0);
+    advance();
+    expect((await poll())[0].state).toBe("held");
+    expect(await inspect()).toEqual(manual);
+  });
+
+  it("holds a missing receipt and a damaged automatic receipt without replaying", async () => {
+    const { poll, advance, inspect, config, db, id } = await setup();
+    await poll();
+    advance();
+    await poll();
+    await db.execute(
+      sql`UPDATE sportsSettlementEvidence SET body='{}' WHERE matchId=${id}`
+    );
+    const damaged = await inspect();
+    expect((await app.createSportsSettlementWorker(config)())[0].state).toBe(
+      "held"
+    );
+    expect(await inspect()).toEqual(damaged);
+    await db.execute(
+      sql`DELETE FROM sportsSettlementEvidence WHERE matchId=${id}`
+    );
+    const missing = await inspect();
+    expect((await app.createSportsSettlementWorker(config)())[0].state).toBe(
+      "held"
+    );
+    expect(await inspect()).toEqual(missing);
+  });
+
+  it("rolls back when the unique external ID is claimed during a grant", async () => {
+    const { poll, advance, inspect, db, fixture, id } = await setup();
+    await poll();
+    advance();
+    const before = await inspect();
+    const run = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementationOnce(async fn =>
+      run(async tx => {
+        const execute = tx.execute.bind(tx);
+        const spy = vi.spyOn(tx, "execute");
+        spy.mockImplementation(async query => {
+          if (
+            typeof query !== "string" &&
+            /^INSERT INTO sportsSettlementEvidence/i.test(
+              new MySqlDialect().sqlToQuery(query.getSQL()).sql
+            )
+          ) {
+            const written = await tx
+              .select()
+              .from(sportsMatchRewards)
+              .where(eq(sportsMatchRewards.matchId, id));
+            expect(written).toHaveLength(2);
+            await execute(
+              sql`INSERT INTO sportsSettlementEvidence VALUES (${-id},${fixture.id},'conflict',${"0".repeat(64)})`
+            );
+          }
+          return execute(query);
+        });
+        return fn(tx);
+      })
+    );
+    await expect(poll()).rejects.toThrow(
+      /duplicate|insert into sportsSettlementEvidence/i
+    );
+    expect(await inspect()).toEqual(before);
+  });
+
+  it("starts only explicitly and invalidates a pending poll on stop and restart", async () => {
+    const { poll, advance, inspect, read, fixture } = await setup();
+    expect(poll.running()).toBe(false);
+    const start = () =>
+      new Promise<string>((resolve, reject) => {
+        poll.start(
+          results => resolve(results[0].state),
+          () => reject(Error("scheduler failed"))
+        );
+      });
+    try {
+      expect(await start()).toBe("observed");
+      expect(poll.running()).toBe(true);
+      advance();
+      read.mockImplementationOnce(async () => {
+        poll.stop();
+        return [fixture];
+      });
+      await expect(poll()).rejects.toThrow("stopped");
+      expect(poll.running()).toBe(false);
+      expect((await inspect()).rewards).toHaveLength(0);
+      advance();
+      expect(await start()).toBe("observed");
+      advance();
+      expect((await poll())[0].state).toBe("settled");
+    } finally {
+      poll.stop();
+    }
+  });
+
+  it("rejects overlapping ticks and duplicate bindings before attempting any grant", async () => {
+    const { poll, config, read, fixture, inspect, advance } = await setup();
+    expect(() =>
+      app.createSportsSettlementWorker({
+        ...config,
+        bindings: [...config.bindings, ...config.bindings],
+      })
+    ).toThrow("duplicate");
+    expect(() =>
+      app.createSportsSettlementWorker({
+        ...config,
+        mappings: [...config.mappings, ...config.mappings],
+      })
+    ).toThrow("duplicate");
+    const pending = poll();
+    await expect(poll()).rejects.toThrow("already running");
+    await pending;
+    advance();
+    read.mockResolvedValueOnce([fixture, { ...fixture, id: fixture.id + 1 }]);
+    expect((await poll())[0].state).toBe("held");
+    expect((await inspect()).rewards).toHaveLength(0);
+  });
+
+  it.each(["points", "coupon"] as const)(
+    "serializes parallel workers and issues %s once per winning ballot",
+    async kind => {
+      const { poll, config, advance, inspect, fixture } = await setup(kind);
+      const other = app.createSportsSettlementWorker(config);
+      const before = await inspect();
+      await Promise.all([poll(), other()]);
+      advance(14);
+      await poll();
+      expect(await inspect()).toEqual(before);
+      advance(1);
+      const results = await Promise.all([poll(), other()]);
+      expect(
+        results
+          .flat()
+          .map(r => r.state)
+          .sort()
+      ).toEqual(["already-settled", "settled"]);
+      const paid = await inspect();
+      expect(paid.row.result).toBe("home_win");
+      expect(paid.ballots.map(v => v.status)).toEqual(["won", "lost", "won"]);
+      expect(paid.rewards).toHaveLength(2);
+      expect(paid.points).toHaveLength(kind === "points" ? 2 : 0);
+      expect(paid.issued).toHaveLength(kind === "coupon" ? 2 : 0);
+      for (const v of [paid.ballots[0], paid.ballots[2]]) {
+        const reward = paid.rewards.find(r => r.voteId === v.id)!;
+        expect(reward.userId).toBe(v.userId);
+        if (kind === "points") {
+          expect(
+            paid.points.find(t => t.id === reward.pointsTransactionId)
+          ).toMatchObject({
+            userId: v.userId,
+            referenceId: reward.id,
+            referenceType: "sports_reward",
+            amount: "5.00",
+          });
+        } else {
+          expect(paid.issued.find(c => c.id === reward.couponId)).toMatchObject(
+            {
+              scope: "user",
+              ownerUserId: v.userId,
+              discountValue: "15.00",
+              maxUsageCount: 1,
+            }
+          );
+        }
+      }
+      advance();
+      await app.createSportsSettlementWorker(config)();
+      fixture.score.fullTime = { home: 0, away: 1 };
+      fixture.score.winner = "AWAY_TEAM";
+      expect((await poll())[0].state).toBe("held");
+      expect(await inspect()).toEqual(paid);
+    }
+  );
+  it("shares the lock and unique ledger with concurrent manual settlement", async () => {
+    const { id, poll, advance, inspect } = await setup();
+    await poll();
+    advance();
+    const [automatic, manual] = await Promise.all([
+      poll(),
+      app.settleSportsMatch(id, "home_win"),
+    ]);
+    expect(manual.idempotent).toBe(automatic[0].state === "settled");
+    const r = await inspect();
+    expect(r.rewards).toHaveLength(2);
+    expect(r.points).toHaveLength(2);
+  });
+  it.each(["points", "coupon"] as const)(
+    "rolls back all %s writes on a pre-commit failure and recovers",
+    async kind => {
+      const { poll, advance, inspect } = await setup(kind);
+      const before = await inspect();
+      await poll();
+      advance();
+      const db = (await app.getDb())!;
+      const run = db.transaction.bind(db);
+      vi.spyOn(db, "transaction").mockImplementationOnce(async fn =>
+        run(async tx => {
+          await fn(tx);
+          const written = await tx
+            .select()
+            .from(sportsMatchRewards)
+            .where(eq(sportsMatchRewards.matchId, before.row.id));
+          expect(written).toHaveLength(2);
+          const [rows] = await tx.execute(
+            sql`SELECT checksum FROM sportsSettlementEvidence WHERE matchId=${before.row.id}`
+          );
+          expect(rows).toHaveLength(1);
+          throw Error("injected precommit fault");
+        })
+      );
+      await expect(poll()).rejects.toThrow("injected precommit fault");
+      expect(await inspect()).toEqual(before);
+      advance();
+      expect((await poll())[0].state).toBe("observed");
+      advance();
+      expect((await poll())[0].state).toBe("settled");
+      expect((await inspect()).rewards).toHaveLength(2);
+    }
+  );
+  it("drops stale evidence when an API failure, stop, reward change or correction intervenes", async () => {
+    const { id, poll, advance, inspect, read, db, fixture } = await setup();
+    await poll();
+    advance();
+    read.mockRejectedValueOnce(Error("rate limit"));
+    await expect(poll()).rejects.toThrow("rate limit");
+    advance();
+    expect((await poll())[0].state).toBe("observed");
+    advance();
+    vi.stubEnv("SPORTS_AUTO_STOP", "1");
+    expect((await poll())[0].state).toBe("held");
+    vi.stubEnv("SPORTS_AUTO_STOP", "0");
+    advance();
+    expect((await poll())[0].state).toBe("observed");
+    await db
+      .update(sportsMatches)
+      .set({ rewardPointsAmount: "10.00" })
+      .where(eq(sportsMatches.id, id));
+    advance();
+    expect((await poll())[0].state).toBe("observed");
+    fixture.score.fullTime = { home: 4, away: 0 };
+    advance();
+    expect((await poll())[0].state).toBe("observed");
+    vi.stubEnv("SPORTS_AUTO_POINTS_ENABLED", "0");
+    advance();
+    expect((await poll())[0].state).toBe("held");
+    expect((await inspect()).rewards).toHaveLength(0);
+    expect((await inspect()).row.status).toBe("open");
+  });
+  it("restarts confirmation after a changed prediction and holds during an in-flight emergency stop", async () => {
+    const { poll, advance, inspect, read, db, fixture } = await setup();
+    await poll();
+    const ballot = (await inspect()).ballots[0];
+    await db
+      .update(sportsMatchVotes)
+      .set({ prediction: "draw" })
+      .where(eq(sportsMatchVotes.id, ballot.id));
+    advance();
+    expect((await poll())[0].state).toBe("observed");
+    advance();
+    read.mockImplementationOnce(async () => {
+      vi.stubEnv("SPORTS_AUTO_STOP", "1");
+      return [fixture];
+    });
+    expect((await poll())[0].state).toBe("held");
+    expect((await inspect()).points).toHaveLength(0);
+    vi.stubEnv("SPORTS_AUTO_STOP", "0");
+    advance();
+    expect((await poll())[0].state).toBe("observed");
+    advance();
+    expect((await poll())[0]).toMatchObject({ state: "settled", winners: 1 });
+  });
+  it("holds a vote whose existing reward points to another match", async () => {
+    const { id, db, inspect, poll, advance } = await setup();
+    await poll();
+    const original = await inspect();
+    const vote = original.ballots[0];
+    const { id: previousId, ...copy } = original.row;
+    const [insert] = await db.insert(sportsMatches).values({
+      ...copy,
+      matchStartAt: new Date(copy.matchStartAt!.getTime() - 86400000),
+    });
+    const wrongId = Number(insert.insertId);
+    matches.push(wrongId);
+    await db.insert(sportsMatchRewards).values({
+      matchId: wrongId,
+      userId: vote.userId,
+      voteId: vote.id,
+      rewardKind: "points",
+      pointsAmount: "5.00",
+      status: "issued",
+    });
+    advance();
+    expect((await poll())[0]).toEqual({ matchId: id, state: "held" });
+    expect(await inspect()).toEqual(original);
+  });
+  it("never settles a partially rewarded fixture", async () => {
+    const { id, poll, advance, inspect, db } = await setup();
+    await poll();
+    const vote = (await inspect()).ballots[0];
+    await db.insert(sportsMatchRewards).values({
+      matchId: id,
+      userId: vote.userId,
+      voteId: vote.id,
+      rewardKind: "points",
+      pointsAmount: "5.00",
+      status: "issued",
+    });
+    advance();
+    expect((await poll())[0].state).toBe("held");
+    const result = await inspect();
+    expect(result.row.status).toBe("open");
+    expect(result.rewards).toHaveLength(1);
+    expect(result.points).toHaveLength(0);
+  });
+  it("holds time drift, duplicate feed, expired coupons, inactive mappings and late changes", async () => {
+    const { id, poll, advance, inspect, read, db, fixture } =
+      await setup("coupon");
+    await poll();
+    advance();
+    read.mockResolvedValueOnce([fixture, fixture]);
+    expect((await poll())[0].state).toBe("held");
+    const observed = fixture.utcDate;
+    fixture.utcDate = new Date(Date.parse(observed) + minute).toISOString();
+    advance();
+    expect((await poll())[0].state).toBe("held");
+    fixture.utcDate = observed;
+    await db
+      .update(sportsMatches)
+      .set({ rewardCouponExpiresAt: new Date(Date.now() - minute) })
+      .where(eq(sportsMatches.id, id));
+    advance();
+    expect((await poll())[0].state).toBe("held");
+    await db
+      .update(sportsMatches)
+      .set({ rewardCouponExpiresAt: null })
+      .where(eq(sportsMatches.id, id));
+    advance();
+    await poll();
+    await db
+      .update(sportsTeams)
+      .set({ isActive: false })
+      .where(eq(sportsTeams.id, teams[0]));
+    advance();
+    expect((await poll())[0].state).toBe("held");
+    expect((await inspect()).issued).toHaveLength(0);
+  });
+});
