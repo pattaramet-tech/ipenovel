@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
 import { spawnSync } from "node:child_process";
-import { confirmationDigest, type Receipt, validatePair } from "./confirmation";
+import { confirmationDigest, validatePair } from "./confirmation";
 import { assertSettlementGate } from "./settlementGate";
 import { eq, inArray, sql } from "drizzle-orm";
 import * as app from "../db";
@@ -9,12 +9,17 @@ import { createTestUser, uniqueTestTag } from "../test-helpers/fixtures";
 import { ensureVerifiedTestDb, getTestDb } from "../test-helpers/testDb";
 import {
   walletAccounts,
+  orders,
+  payments,
+  purchases,
+  episodePurchases,
   walletTransactions,
   walletTopups,
   couponUsages,
   coupons,
   pointsTransactions,
   sportsCompetitions,
+  sportsSettlementEvidence,
   sportsCompetitionTeams,
   sportsMatches,
   sportsMatchRewards,
@@ -23,7 +28,7 @@ import {
   users,
 } from "../../drizzle/schema";
 import { minute } from "./engine";
-import type { Fixture } from "./footballData";
+import { leagues, type League, type Fixture } from "./footballData";
 import type { SettlementConfig } from "./settlementWorker";
 
 const people: number[] = [],
@@ -40,12 +45,7 @@ beforeEach(async () => {
     vi.stubEnv("SPORTS_AUTO_" + name, "1");
   vi.stubEnv("SPORTS_AUTO_STOP", "0");
   assertSettlementGate(process.env, "points");
-  const db = await ensureVerifiedTestDb();
-  // Fixture in the disposable test database only. No DDL in the worker.
-  await db.execute(sql`CREATE TABLE IF NOT EXISTS sportsSettlementEvidence (
-    matchId INT NOT NULL PRIMARY KEY, externalId INT NOT NULL UNIQUE,
-    body TEXT NOT NULL, checksum CHAR(64) NOT NULL
-  ) ENGINE=InnoDB`);
+  await ensureVerifiedTestDb();
 });
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -83,10 +83,10 @@ afterEach(async () => {
 });
 
 async function evidence(id: number) {
-  const [rows] = await getTestDb().execute(
-    sql`SELECT * FROM sportsSettlementEvidence WHERE matchId=${id}`
-  );
-  return rows as unknown as Receipt[];
+  return getTestDb()
+    .select()
+    .from(sportsSettlementEvidence)
+    .where(eq(sportsSettlementEvidence.matchId, id));
 }
 async function moneyFingerprint() {
   const db = getTestDb();
@@ -96,6 +96,10 @@ async function moneyFingerprint() {
       await db.select().from(walletTransactions).orderBy(walletTransactions.id),
       await db.select().from(walletTopups).orderBy(walletTopups.id),
       await db.select().from(couponUsages).orderBy(couponUsages.id),
+      await db.select().from(orders).orderBy(orders.id),
+      await db.select().from(payments).orderBy(payments.id),
+      await db.select().from(purchases).orderBy(purchases.id),
+      await db.select().from(episodePurchases).orderBy(episodePurchases.id),
     ])
   );
 }
@@ -123,13 +127,17 @@ function restart(config: SettlementConfig, fixture: Fixture) {
   return p.stdout.match(/R1:([a-z-]+)/)?.[1];
 }
 
-async function setup(kind: "points" | "coupon" = "points") {
+async function setup(
+  kind: "points" | "coupon" = "points",
+  league: League = "PL",
+  externalId = 55001
+) {
   const db = getTestDb();
   const stamp = Math.floor(Date.now() / 1000) * 1000,
     kick = stamp - 120 * minute;
   const season = new Date(kick).getUTCFullYear();
   const c = await app.createSportsCompetition({
-    code: "EPL",
+    code: league === "PL" ? "EPL" : league,
     name: "Test league",
     competitionType: "league",
   });
@@ -161,7 +169,11 @@ async function setup(kind: "points" | "coupon" = "points") {
   });
   const id = Number(ins.insertId);
   matches.push(id);
-  for (const prediction of ["home_win", "draw", "home_win"] as const) {
+  for (const prediction of [
+    "home_win",
+    "draw",
+    externalId === 55001 ? "home_win" : "away_win",
+  ] as const) {
     const user = await createTestUser();
     people.push(user.id);
     // Non-zero sentinel per synthetic voter so a balance reset cannot pass unnoticed.
@@ -196,8 +208,8 @@ async function setup(kind: "points" | "coupon" = "points") {
     });
   }
   const fixture: Fixture = {
-    id: 55001,
-    competition: { code: "PL" },
+    id: externalId,
+    competition: { code: league },
     season: { startDate: season + "-01-01" },
     stage: "REGULAR_SEASON",
     matchday: 1,
@@ -214,10 +226,10 @@ async function setup(kind: "points" | "coupon" = "points") {
   const read = vi.fn(async () => [fixture]);
   const config: SettlementConfig = {
     read,
-    league: "PL",
+    league,
     season,
     mappings: teams.map((localId, i) => ({
-      league: "PL",
+      league,
       localId,
       externalId: [57, 61][i],
     })),
@@ -261,6 +273,122 @@ async function setup(kind: "points" | "coupon" = "points") {
   return { id, fixture, read, config, poll, advance, inspect, db };
 }
 describe("automatic sports settlement on disposable SQL", () => {
+  // Each scenario owns a fresh local league, match and three synthetic voters.
+  const matrix = leagues.flatMap((league, i) =>
+    ["home_win", "draw", "away_win", "draw"].map((result, j) => ({
+      league,
+      result,
+      externalId: 920000 + i * 4 + j,
+      kind: (i + j) % 2 === 0 ? ("points" as const) : ("coupon" as const),
+      duration:
+        league === "CL" && j === 1
+          ? "EXTRA_TIME"
+          : league === "CL" && j === 3
+            ? "PENALTY_SHOOTOUT"
+            : "REGULAR",
+    }))
+  );
+  it.each(matrix)(
+    "qualifies synthetic $externalId $league $duration $result ($kind)",
+    async ({ league, result, externalId, kind, duration }) => {
+      const { fixture, poll, advance, inspect, config } = await setup(
+        kind,
+        league,
+        externalId
+      );
+      const extra = duration !== "REGULAR";
+      if (extra) {
+        fixture.stage = "QUARTER_FINALS";
+        fixture.matchday = null;
+      }
+      fixture.score = {
+        duration,
+        fullTime: extra
+          ? { home: 3, away: 2 }
+          : result === "draw"
+            ? { home: 1, away: 1 }
+            : result === "away_win"
+              ? { home: 0, away: 1 }
+              : { home: 2, away: 1 },
+        regularTime: extra ? { home: 1, away: 1 } : null,
+        winner:
+          extra || result === "home_win"
+            ? "HOME_TEAM"
+            : result === "draw"
+              ? "DRAW"
+              : "AWAY_TEAM",
+      };
+      const before = await inspect();
+      expect((await poll())[0].state).toBe("observed");
+      advance(15);
+      expect((await poll())[0]).toMatchObject({ state: "settled", winners: 1 });
+      const paid = await inspect();
+      expect(paid.money).toBe(before.money);
+      const winner = before.ballots.find(v => v.prediction === result)!;
+      expect(paid.row.result).toBe(result);
+      expect(
+        paid.ballots.filter(v => v.status === "won").map(v => v.id)
+      ).toEqual([winner.id]);
+      expect(paid.ballots.filter(v => v.status === "lost")).toHaveLength(2);
+      expect(paid.proof).toHaveLength(1);
+      expect(JSON.parse(paid.proof[0].body).facts).toMatchObject({
+        league,
+        externalId,
+        result,
+        duration,
+        kind,
+      });
+      expect(paid.rewards).toHaveLength(1);
+      expect(paid.rewards[0]).toMatchObject({
+        userId: winner.userId,
+        voteId: winner.id,
+        rewardKind: kind,
+      });
+      expect(paid.points.map(p => p.userId)).toEqual(
+        kind === "points" ? [winner.userId] : []
+      );
+      expect(paid.issued.map(c => c.ownerUserId)).toEqual(
+        kind === "coupon" ? [winner.userId] : []
+      );
+      advance();
+      expect((await app.createSportsSettlementWorker(config)())[0].state).toBe(
+        "already-settled"
+      );
+      expect(await inspect()).toEqual(paid);
+    }
+  );
+
+  it.each(["CANCELLED", "POSTPONED", "SUSPENDED"])(
+    "does not reuse a confirmation after %s",
+    async status => {
+      const { poll, advance, fixture, inspect } = await setup();
+      const before = await inspect();
+      await poll();
+      advance();
+      fixture.status = status;
+      expect((await poll())[0].state).toBe("held");
+      advance();
+      fixture.status = "FINISHED";
+      expect((await poll())[0].state).toBe("observed");
+      expect(await inspect()).toEqual(before);
+    }
+  );
+
+  it.each(["timeout", "HTTP 429", "provider unavailable"])(
+    "clears pending evidence after %s",
+    async failure => {
+      const { poll, read, advance, inspect } = await setup();
+      const before = await inspect();
+      await poll();
+      advance();
+      read.mockRejectedValueOnce(new Error(failure));
+      await expect(poll()).rejects.toThrow(failure);
+      advance();
+      expect((await poll())[0].state).toBe("observed");
+      expect(await inspect()).toEqual(before);
+    }
+  );
+
   it.each(["points", "coupon"] as const)(
     "restarts Node before and after %s confirmation and holds same-winner corrections",
     async kind => {
@@ -331,6 +459,40 @@ describe("automatic sports settlement on disposable SQL", () => {
     );
     expect(await inspect()).toEqual(missing);
   });
+
+  it.each(["points", "coupon"] as const)(
+    "undoes the first %s grant when the second reward insert fails",
+    async kind => {
+      const { poll, advance, inspect, db } = await setup(kind);
+      const before = await inspect();
+      await poll();
+      advance();
+      const run = db.transaction.bind(db);
+      let writes = 0;
+      vi.spyOn(db, "transaction").mockImplementationOnce(fn =>
+        run(async tx => {
+          const insert = tx.insert.bind(tx);
+          vi.spyOn(tx, "insert").mockImplementation(table => {
+            if (table === sportsMatchRewards && ++writes === 2)
+              throw Error("injected second reward fault");
+            return insert(table);
+          });
+          return fn(tx);
+        })
+      );
+      await expect(poll()).rejects.toThrow("injected second reward fault");
+      expect(writes).toBe(2);
+      expect(await inspect()).toEqual(before);
+      advance();
+      expect((await poll())[0].state).toBe("observed");
+      advance();
+      expect((await poll())[0]).toMatchObject({ state: "settled", winners: 2 });
+      const retried = await inspect();
+      expect(retried.proof).toHaveLength(1);
+      expect(retried.rewards).toHaveLength(2);
+      expect(retried.money).toBe(before.money);
+    }
+  );
 
   it("rolls back when the unique external ID is claimed during a grant", async () => {
     const { poll, advance, inspect, db, fixture, id } = await setup();

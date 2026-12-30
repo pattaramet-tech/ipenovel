@@ -1240,6 +1240,22 @@ export const sportsMatchRewards = mysqlTable(
 export type SportsMatchReward = typeof sportsMatchRewards.$inferSelect;
 export type InsertSportsMatchReward = typeof sportsMatchRewards.$inferInsert;
 
+// Append only. Evidence must survive cancellation, retention jobs and app rollback.
+export const sportsSettlementEvidence = mysqlTable(
+  "sportsSettlementEvidence",
+  {
+    matchId: int("matchId").primaryKey(),
+    externalId: int("externalId").notNull(),
+    body: text("body").notNull(),
+    checksum: char("checksum", { length: 64 }).notNull(),
+  },
+  table => ({
+    externalIdUnique: uniqueIndex("sportsSettlementEvidence_externalId_uq").on(table.externalId),
+  })
+);
+
+export type SportsSettlementEvidence = typeof sportsSettlementEvidence.$inferSelect;
+
 /**
  * Daily Check-in Rewards
  * One row per successful check-in. Mirrors the sportsMatchRewards pattern

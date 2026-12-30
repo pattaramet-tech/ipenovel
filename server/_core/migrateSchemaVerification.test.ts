@@ -101,6 +101,7 @@ describe("findMissingSchemaObjects - required object lists", () => {
       "packageRepackPacks",
       "packageRepackTransferGrants",
       "packageRepackAuditLogs",
+      "sportsSettlementEvidence",
       // Listed only so the wpi_episode_fk check runs for it, like `coupons`.
       "workspacePublishItems",
     ]);
@@ -147,6 +148,7 @@ describe("findMissingSchemaObjects - required object lists", () => {
       ...["id", "repackRecordId", "novelId", "episodeId", "role", "episodeNumber", "firstChapter", "lastChapter", "isFree", "originalPrice", "contentSha256"].map(column => ({table:"packageRepackPacks",column})),
       ...["id", "repackRecordId", "userId", "novelId", "targetEpisodeId"].map(column => ({table:"packageRepackTransferGrants",column})),
       ...["id", "novelId", "reviewVersion", "executedSummary", "executedByAdminId", "executedAt"].map(column => ({table:"packageRepackRecords",column})),
+      ...["matchId", "externalId", "body", "checksum"].map(column => ({table:"sportsSettlementEvidence",column})),
       ...["id", "repackRecordId", "actorAdminId", "reason", "safeMetadata", "createdAt"].map(column => ({table:"packageRepackAuditLogs",column})),
       { table: "packageMergeAuditLogs", column: "action" },
       { table: "packageMergeRecords", column: "status" },
@@ -222,6 +224,8 @@ describe("findMissingSchemaObjects - required object lists", () => {
       "packageRepackPacks_episodeId_idx",
       "packageRepackPacks_novelId_idx",
       "packageRepackTransferGrants_user_target_idx",
+      "PRIMARY",
+      "sportsSettlementEvidence_externalId_uq",
       "wpi_episode_fk",
     ]);
   });
