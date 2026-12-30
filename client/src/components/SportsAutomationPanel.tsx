@@ -148,6 +148,7 @@ export function SportsAutomationPanel() {
   const locked = pending || state.busy;
   const wait = state.allowedAt > (state.serverTime ?? Date.now());
   const stale = state.halted || !(state.reviewable ?? (wait && !state.failed));
+  const unmapped = s?.leagues.reduce((sum, l) => sum + l.unmapped, 0) ?? 0;
   const items =
     s?.proposals
       .filter(p => filter === "all" || p.league === filter)
@@ -155,6 +156,68 @@ export function SportsAutomationPanel() {
         (a, b) =>
           Number(b.canAccept && !b.choice) - Number(a.canAccept && !a.choice)
       ) ?? [];
+  // สถิติของโปรแกรมเดิมในแอป (แคตตาล็อกเดิม) แยกจากสนามจำลอง
+  const issues = s && s.issues?.length > 0 && (
+    <details className="rounded-xl border bg-white p-4 text-sm">
+      <summary className="cursor-pointer font-medium">
+        รายการอื่นที่ต้องตรวจ ({s.issues.length})
+      </summary>
+      <ul className="mt-3 max-h-64 overflow-auto">
+        {s.issues.map(issue => (
+          <li className="border-t py-2" key={issue.externalId}>
+            {issue.matchId ? "#" + issue.matchId + " · " : ""}API{" "}
+            {issue.externalId} · {reason[issue.reason] ?? issue.reason}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+  const legacy = !s ? (
+    <p className="text-sm">ยังไม่มีผลตรวจ กดตรวจตอนนี้เพื่อเริ่มรอบแรก</p>
+  ) : (
+    <>
+      <dl className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {[
+          ["รอตรวจซ้ำ", s.observing],
+          ["ต้องตรวจสอบ", s.held],
+          ["สรุปจำลองสะสม", s.confirmed],
+          ["รางวัลจำลองสะสม", s.winners],
+        ].map(([k, v]) => (
+          <div key={k} className="rounded-xl bg-slate-50 p-3">
+            <dt className="text-sm text-slate-600">{k}</dt>
+            <dd className="mt-1 text-2xl font-bold tabular-nums">{v}</dd>
+          </div>
+        ))}
+      </dl>
+      {s.awaitingTime > 0 && (
+        <p className="mt-3 text-sm text-slate-600">
+          รอผู้จัดยืนยันเวลาแข่งอีก {s.awaitingTime} คู่
+          ระบบจะตรวจให้อัตโนมัติในรอบถัดไป
+        </p>
+      )}
+      <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        {s.leagues.map(l => (
+          <div key={l.code} className="rounded-xl border px-4 py-3 text-sm">
+            <strong>{names[l.code]}</strong>
+            <span className="float-right">{l.fixtures} คู่</span>
+            <p className="mt-1 text-slate-600">
+              {s.errors.includes(l.code)
+                ? "อ่านข้อมูลไม่ได้"
+                : "เสนอเพิ่ม " +
+                  l.drafts +
+                  " คู่" +
+                  (l.rounds.length ? " · นัด " + l.rounds.join(", ") : "")}
+            </p>
+            {l.unmapped > 0 && (
+              <p className="text-amber-800">
+                ยังจับคู่ทีมไม่ได้ {l.unmapped} คู่
+              </p>
+            )}
+          </div>
+        ))}
+      </div>
+    </>
+  );
   return (
     <div className="space-y-4">
       <section className="rounded-2xl border bg-white p-5">
@@ -162,7 +225,7 @@ export function SportsAutomationPanel() {
           <div>
             <h2 className="flex items-center gap-2 text-xl font-semibold">
               <CalendarClock className="size-5" />
-              ตรวจโปรแกรมและผลแข่ง{state.trialAvailable ? " · ข้อมูลเดิม" : ""}
+              ตรวจโปรแกรมและผลแข่ง
             </h2>
             <p className="mt-1 text-sm text-slate-600">
               ฤดูกาล {state.season}/{String(state.season + 1).slice(-2)} ·
@@ -201,6 +264,16 @@ export function SportsAutomationPanel() {
             {wait ? " · ตรวจซ้ำได้หลัง " + date(state.allowedAt) : ""}
           </span>
         </div>
+        {state.trialAvailable && !state.enabled && !state.halted && (
+          <p
+            role="status"
+            className="mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-950"
+          >
+            ปิดตรวจอัตโนมัติอยู่ เมื่อข้อมูลเกิน 15 นาที ระบบจะพักรับโหวต เลือก
+            “เปิดตรวจอัตโนมัติ” เพื่อให้ระบบอัปเดตต่อเนื่อง หรือ “ตรวจตอนนี้”
+            เพื่ออัปเดตครั้งเดียว
+          </p>
+        )}
         {state.halted ? (
           <div className="rounded-xl border border-red-200 bg-red-50 p-3">
             <p role="alert" className="mb-2 text-sm font-medium text-red-900">
@@ -256,66 +329,40 @@ export function SportsAutomationPanel() {
             {s?.voided.map(id => "#" + id).join(", ")} โปรดตรวจซ้ำ
           </p>
         )}
-        {!s ? (
-          <p className="text-sm">ยังไม่มีผลตรวจ กดตรวจตอนนี้เพื่อเริ่มรอบแรก</p>
-        ) : (
-          <>
-            <dl className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-              {[
-                ["รอตรวจซ้ำ", s.observing],
-                ["ต้องตรวจสอบ", s.held],
-                ["สรุปจำลองสะสม", s.confirmed],
-                ["รางวัลจำลองสะสม", s.winners],
-              ].map(([k, v]) => (
-                <div key={k} className="rounded-xl bg-slate-50 p-3">
-                  <dt className="text-sm text-slate-600">{k}</dt>
-                  <dd className="mt-1 text-2xl font-bold tabular-nums">{v}</dd>
-                </div>
-              ))}
-            </dl>
-            {s.awaitingTime > 0 && (
-              <p className="mt-3 text-sm text-slate-600">
-                รอผู้จัดยืนยันเวลาแข่งอีก {s.awaitingTime} คู่
-                ระบบจะตรวจให้อัตโนมัติในรอบถัดไป
-              </p>
-            )}
-            <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-              {s.leagues.map(l => (
-                <div
-                  key={l.code}
-                  className="rounded-xl border px-4 py-3 text-sm"
-                >
-                  <strong>{names[l.code]}</strong>
-                  <span className="float-right">{l.fixtures} คู่</span>
-                  <p className="mt-1 text-slate-600">
-                    {s.errors.includes(l.code)
-                      ? "อ่านข้อมูลไม่ได้"
-                      : "เสนอเพิ่ม " +
-                        l.drafts +
-                        " คู่" +
-                        (l.rounds.length
-                          ? " · นัด " + l.rounds.join(", ")
-                          : "")}
-                  </p>
-                  {l.unmapped > 0 && (
-                    <p className="text-amber-800">
-                      ยังจับคู่ทีมไม่ได้ {l.unmapped} คู่
-                    </p>
-                  )}
-                </div>
-              ))}
-            </div>
-          </>
-        )}
+        {!state.trialAvailable && legacy}
       </section>
+      {state.trialAvailable && (
+        <section className="rounded-2xl border bg-white p-5">
+          <h3 className="text-lg font-semibold">สนามจำลอง (Simulation)</h3>
+          <p className="mb-3 text-sm text-slate-600">
+            ใช้ตารางแข่งจาก API แยกจากฐานกีฬาเดิม
+            โหวตและรางวัลทั้งหมดเป็นการจำลอง
+          </p>
+          {state.trialError && (
+            <p
+              role="alert"
+              className="mt-3 rounded-lg bg-amber-50 p-3 text-amber-900"
+            >
+              พักสนามจำลองชั่วคราว ตรวจข้อมูลลีกไม่ครบหรือรหัสทีมขัดแย้งกัน
+              รอรอบถัดไป
+            </p>
+          )}
+          <TrialAdmin revision={version} refresh={finish} />
+        </section>
+      )}
       {s && (
         <section className="rounded-2xl border bg-white p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-lg font-semibold">
               ตรวจคู่เลื่อนแข่ง ({items.length})
+              {state.trialAvailable && " · ฐานกีฬาเดิม"}
             </h3>
             <select
-              aria-label="กรองลีก"
+              aria-label={
+                state.trialAvailable
+                  ? "กรองลีกคู่เลื่อนในฐานกีฬาเดิม"
+                  : "กรองลีก"
+              }
               className="rounded-lg border bg-white px-3 py-2 text-sm"
               value={filter}
               onChange={e => {
@@ -423,29 +470,30 @@ export function SportsAutomationPanel() {
           ))}
         </section>
       )}
-      {state.trialError && (
-        <p role="alert" className="rounded-lg bg-amber-50 p-3 text-amber-900">
-          พักสนามจำลองชั่วคราว ตรวจข้อมูลลีกไม่ครบหรือรหัสทีมขัดแย้งกัน
-          รอรอบถัดไป
-        </p>
-      )}
-      {state.trialAvailable && (
-        <TrialAdmin revision={version} refresh={finish} />
-      )}
-      {s && s.issues?.length > 0 && (
+      {state.trialAvailable ? (
         <details className="rounded-xl border bg-white p-4 text-sm">
           <summary className="cursor-pointer font-medium">
-            รายการอื่นที่ต้องตรวจ ({s.issues.length})
+            ฐานกีฬาเดิมของแอป
+            {s && (
+              <span className="ml-2 text-slate-600">
+                {unmapped > 0
+                  ? "ยังจับคู่ทีมไม่ได้ " +
+                    unmapped.toLocaleString("th-TH") +
+                    " คู่"
+                  : "ตรวจสอบรายการจาก API"}
+              </span>
+            )}
           </summary>
-          <ul className="mt-3 max-h-64 overflow-auto">
-            {s.issues.map(issue => (
-              <li className="border-t py-2" key={issue.externalId}>
-                {issue.matchId ? "#" + issue.matchId + " · " : ""}API{" "}
-                {issue.externalId} · {reason[issue.reason] ?? issue.reason}
-              </li>
-            ))}
-          </ul>
+          <p className="my-3 text-slate-600">
+            ส่วนนี้เปรียบเทียบโปรแกรมทั้งฤดูกาลจาก API กับทีมในฐานกีฬาเดิม
+            หากยังไม่ได้ผูกทีม จำนวนนี้อาจเท่ากับทุกคู่ที่ดึงมา
+            ตัวเลขนี้แยกจากจำนวนคู่ในสนามจำลอง
+          </p>
+          {legacy}
+          {issues}
         </details>
+      ) : (
+        issues
       )}
       <details className="rounded-xl border bg-white p-4 text-sm">
         <summary className="cursor-pointer font-medium">

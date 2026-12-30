@@ -47,20 +47,46 @@ export function TrialAdmin({
           : "รอการตรวจครบทั้ง 6 ลีกเพื่อแสดงตัวอย่าง"}
       </p>
     );
+  const settled = b.rows.filter(x => x.status === "settled").length;
+  const waiting = b.rows.filter(x => x.status === "closed").length;
+  const rewarded = b.rows.filter(x => !!x.reward).length;
+  const memberLeagues = new Set(b.clubs.map(c => c.league)).size;
   return (
     <div className="space-y-2">
-      <div className="flex flex-wrap justify-between gap-3 rounded-xl border bg-white p-4">
-        <b>สนามทดสอบ · {b.clubs.length} รายการทีมในลีก</b>
-        <span>
-          รอผล {b.rows.filter(x => x.status === "closed").length} คู่ · สรุปแล้ว{" "}
-          {b.rows.filter(x => x.status === "settled").length} คู่
-        </span>
-        <a
-          className="text-teal-800 underline"
-          href="/sports-votes?simulation=1"
-        >
-          ลองโหวตในมุมลูกค้า
-        </a>
+      <div className="space-y-2 rounded-xl border bg-white p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <b>
+            {b.clubs.length.toLocaleString("th-TH")} รายการทีมใน {memberLeagues}{" "}
+            ลีก
+          </b>
+          <a
+            className="text-teal-800 underline"
+            href="/sports-votes?simulation=1"
+          >
+            ลองโหวตในมุมลูกค้า
+          </a>
+        </div>
+        {b.active ? (
+          <dl className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            {[
+              ["คู่ในสนามจำลอง", b.rows.length],
+              ["สรุปผลแล้ว", settled],
+              ["รอผล", waiting],
+              ["คู่ที่มีรางวัลจำลอง", rewarded],
+            ].map(([k, v]) => (
+              <div key={k} className="rounded-lg bg-slate-50 p-3">
+                <dt className="text-sm text-slate-600">{k}</dt>
+                <dd className="mt-1 text-xl font-bold tabular-nums">{v}</dd>
+              </div>
+            ))}
+          </dl>
+        ) : (
+          <p className="text-sm text-slate-600">
+            {b.rows.length > 0
+              ? `ตัวอย่าง ${b.rows.length} คู่ รอยืนยันเปิดสนามจำลอง`
+              : "ยังไม่มีคู่ให้เปิดสนามจำลอง"}
+          </p>
+        )}
       </div>
       {note && <p role="status">{note}</p>}
       <SportsTrialBoard

@@ -10,6 +10,9 @@ const fake = vi.hoisted(() => ({
   poll: vi.fn(),
   schedule: vi.fn(),
   review: vi.fn(),
+  trial: vi.fn(),
+  activate: vi.fn(),
+  toggle: vi.fn(),
 }));
 vi.mock("@/lib/trpc", () => ({
   trpc: {
@@ -21,6 +24,13 @@ vi.mock("@/lib/trpc", () => ({
         poll: { useMutation: () => ({ mutate: fake.poll }) },
         schedule: { useMutation: () => ({ mutate: fake.schedule }) },
         review: { useMutation: () => ({ mutate: fake.review }) },
+        trial: { useQuery: fake.trial },
+        activate: {
+          useMutation: () => ({ mutate: fake.activate, isPending: false }),
+        },
+        toggleTeam: {
+          useMutation: () => ({ mutate: fake.toggle, isPending: false }),
+        },
       },
     },
   },
@@ -58,9 +68,49 @@ const state = {
     ],
   },
 };
+const board = {
+  active: true,
+  season: 2026,
+  updated: Date.now(),
+  version: 9,
+  clubs: [{ league: "PL", id: 1, name: "Arsenal", blocked: false }],
+  rows: [
+    {
+      id: 1,
+      league: "PL",
+      day: 21,
+      home: "Arsenal",
+      away: "Chelsea",
+      kick: "2026-12-20T14:00:00Z",
+      status: "settled",
+      provider: "FINISHED",
+      score: "2 - 0",
+      prediction: null,
+      result: "home_win",
+      reward: "10.00 คะแนน",
+      preview: false,
+    },
+    {
+      id: 2,
+      league: "PL",
+      day: 22,
+      home: "Liverpool",
+      away: "West Ham",
+      kick: "2026-12-27T14:00:00Z",
+      status: "closed",
+      provider: "TIMED",
+      score: null,
+      prediction: null,
+      result: null,
+      reward: null,
+      preview: false,
+    },
+  ],
+};
 beforeEach(() => {
   vi.stubGlobal("React", React);
   fake.query.mockReturnValue({ data: state });
+  fake.trial.mockReturnValue({ data: board, refetch: vi.fn() });
 });
 afterEach(() => {
   cleanup();
@@ -186,4 +236,86 @@ it("displays revoked decisions, held fixtures and prevents stale review", () => 
   expect((screen.getByText("พักไว้ตรวจ") as HTMLButtonElement).disabled).toBe(
     true
   );
+});
+
+describe("separating the staging sandbox from the legacy catalog", () => {
+  it("collapses legacy catalog stats under a scoped summary when trial is available", () => {
+    fake.query.mockReturnValue({
+      data: { ...state, trialAvailable: true, reviewable: true },
+    });
+    open();
+    const details = screen.getByText("ฐานกีฬาเดิมของแอป").closest("details")!;
+    expect(details.open).toBe(false);
+    expect(details.querySelector("summary")?.textContent).toContain(
+      "ยังจับคู่ทีมไม่ได้ 144 คู่"
+    );
+    expect(details.textContent).toContain("แยกจากจำนวนคู่ในสนามจำลอง");
+    expect(details.contains(screen.getByText("รอตรวจซ้ำ"))).toBe(true);
+    expect(details.contains(screen.getByText("คู่ในสนามจำลอง"))).toBe(false);
+  });
+  it("keeps legacy stats expanded in place when trial is unavailable", () => {
+    open();
+    expect(screen.queryByText(/ฐานกีฬาเดิมของแอป/)).toBeNull();
+    expect(screen.getByText("รอตรวจซ้ำ")).toBeTruthy();
+    expect(screen.getByText(/ยังจับคู่ทีมไม่ได้ 144 คู่/)).toBeTruthy();
+  });
+  it("shows the simulation section before deferred review with emergency controls intact", () => {
+    fake.query.mockReturnValue({
+      data: {
+        ...state,
+        trialAvailable: true,
+        reviewable: true,
+        serverTime: state.allowedAt,
+      },
+    });
+    open();
+    const sections = screen.getAllByRole("heading").map(h => h.textContent);
+    expect(sections.indexOf("สนามจำลอง (Simulation)")).toBeGreaterThan(-1);
+    expect(
+      sections.indexOf("สนามจำลอง (Simulation)") <
+        sections.indexOf("ตรวจคู่เลื่อนแข่ง (1) · ฐานกีฬาเดิม")
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "หยุดฉุกเฉิน" }) as HTMLButtonElement)
+        .disabled
+    ).toBe(false);
+    expect(
+      (screen.getByRole("button", { name: "ตรวจตอนนี้" }) as HTMLButtonElement)
+        .disabled
+    ).toBe(false);
+  });
+  it("reports trial summary from actual board data only", () => {
+    fake.query.mockReturnValue({
+      data: { ...state, trialAvailable: true, reviewable: true },
+    });
+    open();
+    const summary = screen.getByText("คู่ในสนามจำลอง").closest("dl")!;
+    const values = Object.fromEntries(
+      Array.from(summary.querySelectorAll("dt")).map(n => [
+        n.textContent,
+        n.nextElementSibling?.textContent,
+      ])
+    );
+    expect(values).toEqual({
+      คู่ในสนามจำลอง: "2",
+      สรุปผลแล้ว: "1",
+      รอผล: "1",
+      คู่ที่มีรางวัลจำลอง: "1",
+    });
+    expect(screen.getByText("1 รายการทีมใน 1 ลีก")).toBeTruthy();
+  });
+  it("does not report trial numbers before the sandbox is activated", () => {
+    fake.query.mockReturnValue({
+      data: { ...state, trialAvailable: true, reviewable: true },
+    });
+    fake.trial.mockReturnValue({
+      data: { ...board, active: false },
+      refetch: vi.fn(),
+    });
+    open();
+    expect(screen.queryByText("คู่ในสนามจำลอง")).toBeNull();
+    expect(
+      screen.getByText(/ตัวอย่าง 2 คู่ รอยืนยันเปิดสนามจำลอง/)
+    ).toBeTruthy();
+  });
 });

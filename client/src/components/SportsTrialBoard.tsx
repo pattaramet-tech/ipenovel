@@ -62,6 +62,8 @@ const leagueNames: Record<string, string> = {
 
 const statusLabels: Record<string, string> = {
   open: "เปิดโหวต",
+  paused: "พักโหวต",
+  voted: "โหวตแล้ว",
   draft: "ฉบับร่าง",
   closed: "ปิดโหวต",
   settled: "สรุปผลแล้ว",
@@ -69,6 +71,8 @@ const statusLabels: Record<string, string> = {
 };
 
 const statusStyles: Record<string, string> = {
+  paused: "bg-amber-500/15 text-amber-200 ring-amber-500/30",
+  voted: "bg-sky-500/15 text-sky-300 ring-sky-500/30",
   open: "bg-emerald-500/15 text-emerald-300 ring-emerald-500/30",
   draft: "bg-slate-500/15 text-slate-300 ring-slate-500/30",
   closed: "bg-amber-500/15 text-amber-300 ring-amber-500/30",
@@ -136,7 +140,16 @@ export function SportsTrialBoard({
   useEffect(() => {
     setConfirmActivate(false);
     setPending(null);
-  }, [board.version]);
+  }, [
+    board.version,
+    board.stale,
+    board.halted,
+    board.active,
+    tab,
+    league,
+    day,
+    page,
+  ]);
   const locked = busy || board.stale || board.halted;
 
   const days = Array.from(
@@ -185,6 +198,7 @@ export function SportsTrialBoard({
   };
 
   const canVote = (row: Board["rows"][number]) =>
+    board.active &&
     !admin &&
     !!onVote &&
     row.status === "open" &&
@@ -221,7 +235,11 @@ export function SportsTrialBoard({
           <span className="rounded-full bg-slate-800 px-2 py-0.5 text-xs text-slate-300 ring-1 ring-slate-600">
             ฤดูกาล {board.season}
           </span>
-          {board.active ? (
+          {board.active && (board.stale || board.halted) ? (
+            <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-200">
+              ระงับการรับโหวตชั่วคราว
+            </span>
+          ) : board.active ? (
             <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-xs text-emerald-300 ring-1 ring-emerald-500/30">
               เปิดใช้งาน
             </span>
@@ -247,10 +265,11 @@ export function SportsTrialBoard({
                 ระบบหยุดฉุกเฉิน ปิดการโหวตและการจัดรายการชั่วคราว
               </p>
             )}
-            {board.stale && (
+            {board.stale && !board.halted && (
               <p className="flex items-center gap-1.5 rounded-md bg-amber-500/10 px-2 py-1 text-xs font-semibold text-amber-300 ring-1 ring-amber-500/30">
                 <AlertTriangle className="h-3.5 w-3.5" aria-hidden />
-                ข้อมูลอาจไม่เป็นปัจจุบัน รอตรวจสอบในรอบถัดไป
+                ข้อมูลการแข่งขันยังไม่เป็นปัจจุบัน ดูรายละเอียดได้
+                แต่ต้องรอข้อมูลใหม่ก่อนโหวต
               </p>
             )}
           </div>
@@ -489,6 +508,22 @@ export function SportsTrialBoard({
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
           {slice.map(row => {
             const votable = canVote(row);
+            const validKick = Number.isFinite(Date.parse(row.kick));
+            const displayStatus =
+              row.status !== "open"
+                ? row.status
+                : row.prediction && !admin
+                  ? "voted"
+                  : !validKick || row.provider !== "TIMED"
+                    ? "paused"
+                    : !beforeCutoff(row.kick)
+                      ? "closed"
+                      : board.stale ||
+                          board.halted ||
+                          row.preview ||
+                          !board.active
+                        ? "paused"
+                        : "open";
             const confirming = pending !== null && pending.id === row.id;
             return (
               <article
@@ -502,13 +537,13 @@ export function SportsTrialBoard({
                   </span>
                   <span
                     className={`rounded-full px-2 py-0.5 font-semibold ring-1 ${
-                      statusStyles[row.status] ??
+                      statusStyles[displayStatus] ??
                       "bg-slate-500/15 text-slate-300 ring-slate-500/30"
                     }`}
                   >
                     {row.status === "closed" && row.provider === "FINISHED"
                       ? "รอยืนยันผล"
-                      : (statusLabels[row.status] ?? row.status)}
+                      : (statusLabels[displayStatus] ?? displayStatus)}
                   </span>
                   {row.preview && (
                     <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/10 px-2 py-0.5 text-sky-300 ring-1 ring-sky-500/30">
@@ -523,68 +558,103 @@ export function SportsTrialBoard({
                   )}
                 </div>
 
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="truncate text-sm font-semibold text-slate-100">
-                      {row.home}
+                <details className="group">
+                  <summary className="list-none cursor-pointer rounded-md focus-visible:outline-2 focus-visible:outline-sky-400">
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="min-w-0">
+                        <span className="block truncate text-sm font-semibold text-slate-100">
+                          {row.home}
+                        </span>
+                        <span className="block truncate text-sm font-semibold text-slate-100">
+                          {row.away}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-right">
+                        {row.score ? (
+                          <span className="rounded-md bg-slate-800 px-2 py-1 font-mono text-sm font-bold text-slate-100 ring-1 ring-slate-600">
+                            {row.score}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-slate-400">
+                            <Clock className="h-3.5 w-3.5" aria-hidden />
+                            {Number.isFinite(Date.parse(row.kick))
+                              ? bangkok(row.kick)
+                              : "—"}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                    <span className="mt-1 flex items-center gap-1 py-1 text-sky-300">
+                      ดูรายละเอียด
+                      <ChevronDown
+                        className="size-4 group-open:rotate-180"
+                        aria-hidden
+                      />
+                    </span>
+                  </summary>
+                  <div className="space-y-1 rounded-lg bg-slate-800/70 p-2 text-slate-200">
+                    <p className="break-words font-semibold">
+                      {row.home} พบ {row.away}
                     </p>
-                    <p className="truncate text-sm font-semibold text-slate-100">
-                      {row.away}
-                    </p>
-                  </div>
-                  <div className="shrink-0 text-right">
-                    {row.score ? (
-                      <p className="rounded-md bg-slate-800 px-2 py-1 font-mono text-sm font-bold text-slate-100 ring-1 ring-slate-600">
-                        {row.score}
+                    {validKick && <p>เตะ {bangkok(row.kick)} น. (เวลาไทย)</p>}
+                    {validKick && row.provider === "TIMED" && !row.result && (
+                      <p>
+                        ปิดโหวต {bangkok(Date.parse(row.kick) - 30 * 60 * 1000)}{" "}
+                        น.
                       </p>
-                    ) : (
-                      <p className="inline-flex items-center gap-1 text-slate-400">
-                        <Clock className="h-3.5 w-3.5" aria-hidden />
-                        {Number.isFinite(Date.parse(row.kick))
-                          ? bangkok(row.kick)
-                          : "—"}
+                    )}
+                    {votable && <p>เลือกผลด้านล่าง แล้วกดยืนยัน</p>}
+                    {displayStatus === "paused" && (
+                      <p>
+                        {board.halted
+                          ? "ผู้ดูแลหยุดระบบชั่วคราว"
+                          : board.stale
+                            ? "รอข้อมูลล่าสุดก่อนเปิดรับโหวต"
+                            : row.preview
+                              ? "ยังไม่ได้เปิดสนาม"
+                              : "รอยืนยันข้อมูลการแข่งขัน"}
                       </p>
                     )}
                   </div>
-                </div>
-
-                <div className="space-y-1 border-t border-slate-700/60 pt-2 text-slate-300">
-                  {row.prediction && (
-                    <p>
-                      โหวตของฉัน:{" "}
-                      <span className="font-semibold text-sky-300">
-                        {predictionLabels[row.prediction as Prediction] ??
-                          row.prediction}
-                      </span>
-                    </p>
-                  )}
-                  {row.result && (
-                    <p>
-                      ผลการแข่งขัน ·{" "}
-                      {predictionLabels[row.result as Prediction] ??
-                        "รอตรวจสอบ"}
-                      {row.prediction && (
-                        <strong
-                          className={
-                            row.prediction === row.result
-                              ? "text-emerald-300"
-                              : "text-rose-300"
-                          }
-                        >
-                          {row.prediction === row.result
-                            ? " · ทายถูก"
-                            : " · ทายผิด"}
-                        </strong>
-                      )}
-                    </p>
-                  )}
-                  {row.reward && (
-                    <p className="text-emerald-300">
-                      รางวัลจำลอง: {row.reward}
-                    </p>
-                  )}
-                </div>
-
+                </details>
+                {(row.prediction || row.result || row.reward) && (
+                  <div className="space-y-1 border-t border-slate-700/60 pt-2 text-slate-300">
+                    {row.prediction && (
+                      <p>
+                        โหวตของฉัน:{" "}
+                        <span className="font-semibold text-sky-300">
+                          {predictionLabels[row.prediction as Prediction] ??
+                            row.prediction}
+                        </span>
+                      </p>
+                    )}
+                    {row.result && (
+                      <p>
+                        ผลการแข่งขัน ·{" "}
+                        {predictionLabels[row.result as Prediction] ??
+                          "รอตรวจสอบ"}
+                        {row.prediction && (
+                          <strong
+                            className={
+                              row.prediction === row.result
+                                ? "text-emerald-300"
+                                : "text-rose-300"
+                            }
+                          >
+                            {row.prediction === row.result
+                              ? " · ทายถูก"
+                              : " · ทายผิด"}
+                          </strong>
+                        )}
+                      </p>
+                    )}
+                    {row.reward && (
+                      <p className="text-emerald-300">
+                        รางวัลจำลอง: {row.reward}
+                      </p>
+                    )}
+                  </div>
+                )}
                 {votable && (
                   <div className="space-y-2 border-t border-slate-700/60 pt-2">
                     {!confirming ? (
@@ -618,6 +688,7 @@ export function SportsTrialBoard({
                             className="inline-flex flex-1 items-center justify-center gap-1 rounded-md bg-emerald-600 px-2 py-1.5 font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
                             disabled={busy}
                             onClick={() => {
+                              if (!canVote(row) || busy) return;
                               const pick = pending.pick;
                               setPending(null);
                               onVote?.(row.id, pick);
