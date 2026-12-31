@@ -12,6 +12,31 @@ const linked = go(initial, [done]).state;
 const seen = go(linked, [done], 15).state;
 
 describe("IPE-SPORT-02 matches", () => {
+  it.each(leagues)(
+    "uses season boundaries for a repeat fixture in %s",
+    league => {
+      const i = leagues.indexOf(league);
+      const old = structuredClone(initial);
+      const prior = old.matches[i];
+      old.votes = [];
+      prior.status = "settled";
+      prior.result = "home_win";
+      prior.kickoff = "2026-05-29T10:00:00Z";
+      prior.deadline = "2026-05-29T09:30:00Z";
+      const upcoming = game(league, { id: 90000 + i });
+      const preview = go(old, [upcoming]);
+      expect(preview.newFixtures.map(x => x.id)).toEqual([upcoming.id]);
+      expect(preview.state.matches[i]).toEqual(prior);
+      expect(preview.state.grants).toHaveLength(0);
+      prior.status = "closed";
+      prior.result = null;
+      prior.kickoff = "2025-01-12T10:00:00Z";
+      prior.deadline = "2025-01-12T09:30:00Z";
+      const held = go(old, [upcoming]);
+      expect(held.newFixtures).toHaveLength(0);
+      expect(held.actions[0]?.reason).toBe("possible-reschedule");
+    }
+  );
   it("imports all six, keeps manual matches and votes unchanged and creates no duplicates", () => {
     const before = structuredClone(initial);
     const first = go(initial, fixtures);

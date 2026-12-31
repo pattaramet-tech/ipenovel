@@ -1,3 +1,4 @@
+import { releaseStatus, emergencyRelease } from "./releaseRuntime";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { router, adminProcedure, protectedProcedure } from "../_core/trpc";
@@ -137,6 +138,17 @@ export function buildMonitorRouter(get: () => Monitor | undefined) {
     }
   }
   return router({
+    releaseStatus: adminProcedure.query(() => releaseStatus()),
+    stopRelease: adminProcedure.mutation(async () => {
+      try {
+        return await emergencyRelease();
+      } catch {
+        throw new TRPCError({
+          code: "INTERNAL_SERVER_ERROR",
+          message: "SPORTS_STOP_UNCONFIRMED",
+        });
+      }
+    }),
     trial: adminProcedure.query(
       ({ ctx }) => get()?.trial(ctx.user.id, true) ?? null
     ),

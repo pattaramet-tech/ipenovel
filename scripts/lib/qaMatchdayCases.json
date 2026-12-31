@@ -1,0 +1,14 @@
+[
+  "locks PL, stops mid-transaction and binds only one approved fixture",
+  "locks PD, stops mid-transaction and binds only one approved fixture",
+  "locks BL1, stops mid-transaction and binds only one approved fixture",
+  "locks SA, stops mid-transaction and binds only one approved fixture",
+  "locks FL1, stops mid-transaction and binds only one approved fixture",
+  "locks CL, stops mid-transaction and binds only one approved fixture",
+  "creates a new-season match past a previous-season settled match and preserves admin edits for PL",
+  "creates a new-season match past a previous-season settled match and preserves admin edits for PD",
+  "creates a new-season match past a previous-season settled match and preserves admin edits for BL1",
+  "creates a new-season match past a previous-season settled match and preserves admin edits for SA",
+  "creates a new-season match past a previous-season settled match and preserves admin edits for FL1",
+  "creates a new-season match past a previous-season settled match and preserves admin edits for CL"
+]

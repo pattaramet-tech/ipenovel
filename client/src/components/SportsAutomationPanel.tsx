@@ -1,3 +1,4 @@
+import { SportsReleasePanel } from "./SportsReleasePanel";
 import { TrialAdmin } from "./SportsTrial";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -122,22 +123,14 @@ export function SportsAutomationPanel() {
   if (q.isError)
     return (
       <div role="alert">
-        อ่านสถานะไม่ได้{" "}
+        <SportsReleasePanel />
+        อ่านสถานะโหมดจำลองไม่ได้{" "}
         <Button variant="outline" onClick={() => void q.refetch()}>
           ลองใหม่
         </Button>
       </div>
     );
-  if (!state)
-    return (
-      <section className="rounded-2xl border bg-white p-6">
-        <h2 className="font-semibold">ระบบอัตโนมัติยังไม่เปิดใช้งาน</h2>
-        <p className="mt-2 text-sm text-slate-600">
-          โหมดจำลองต้องใช้ฐานทดสอบแยกและการตั้งค่าฝั่งเซิร์ฟเวอร์
-          โปรแกรมและโหวตเดิมยังใช้งานได้ตามปกติ
-        </p>
-      </section>
-    );
+  if (!state) return <SportsReleasePanel />;
   const { sample: s, version } = state;
   const pending =
     halt.isPending ||

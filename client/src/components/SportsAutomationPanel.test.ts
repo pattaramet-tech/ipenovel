@@ -5,6 +5,8 @@ import { describe, expect, it, vi, afterEach, beforeEach } from "vitest";
 import { SportsAutomationPanel } from "./SportsAutomationPanel";
 const fake = vi.hoisted(() => ({
   query: vi.fn(),
+  current: vi.fn(),
+  stopLive: vi.fn(),
   halt: vi.fn(),
   release: vi.fn(),
   poll: vi.fn(),
@@ -21,6 +23,8 @@ vi.mock("@/lib/trpc", () => ({
         emergencyStop: { useMutation: () => ({ mutate: fake.halt }) },
         releaseStop: { useMutation: () => ({ mutate: fake.release }) },
         status: { useQuery: fake.query },
+        releaseStatus: { useQuery: fake.current },
+        stopRelease: { useMutation: () => ({ mutate: fake.stopLive }) },
         poll: { useMutation: () => ({ mutate: fake.poll }) },
         schedule: { useMutation: () => ({ mutate: fake.schedule }) },
         review: { useMutation: () => ({ mutate: fake.review }) },
@@ -109,6 +113,7 @@ const board = {
 };
 beforeEach(() => {
   vi.stubGlobal("React", React);
+  fake.current.mockReturnValue({ data: { state: null, invalid: false } });
   fake.query.mockReturnValue({ data: state });
   fake.trial.mockReturnValue({ data: board, refetch: vi.fn() });
 });
@@ -119,6 +124,75 @@ afterEach(() => {
 });
 const open = () => render(React.createElement(SportsAutomationPanel));
 describe("Admin simulation panel", () => {
+  it.each(["Shadow", "Live"])(
+    "shows %s separately and confirms the correct stop action",
+    mode => {
+      fake.query.mockReturnValue({ data: null });
+      fake.current.mockReturnValue({
+        data: {
+          state: {
+            mode,
+            flags: { enabled: true, shadow: mode === "Shadow" },
+            last: 0,
+            next: null,
+            events: [],
+            view: {
+              at: 0,
+              preview: [],
+              skipped:
+                mode === "Live"
+                  ? [
+                      {
+                        league: "PL",
+                        fixtureId: 560694,
+                        reason: "binding-conflict",
+                      },
+                    ]
+                  : [],
+              review: [],
+              summary: [
+                {
+                  league: "PL",
+                  fixtures: 380,
+                  open: 2,
+                  pending: 1,
+                  unmapped: 0,
+                },
+              ],
+            },
+          },
+        },
+      });
+      vi.stubGlobal(
+        "confirm",
+        vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true)
+      );
+      open();
+      expect(screen.getByRole("heading").textContent).toContain(mode);
+      if (mode === "Live")
+        expect(
+          screen.getByText(/PL · Fixture 560694 .*โปรดตรวจสอบ/)
+        ).toBeTruthy();
+      else expect(screen.queryByText(/แมตช์ที่ข้าม/)).toBeNull();
+      expect(screen.getByText("380")).toBeTruthy();
+      expect(screen.getByText("2")).toBeTruthy();
+      const stop = screen.getByRole("button", { name: "หยุดฉุกเฉิน" });
+      fireEvent.click(stop);
+      expect(fake.stopLive).not.toHaveBeenCalled();
+      fireEvent.click(stop);
+      expect(fake.stopLive).toHaveBeenCalledOnce();
+      expect(fake.halt).not.toHaveBeenCalled();
+      expect(fake.release).not.toHaveBeenCalled();
+    }
+  );
+  it("keeps stop available when status cannot be confirmed", () => {
+    fake.query.mockReturnValue({ isError: true });
+    fake.current.mockReturnValue({ isError: true });
+    open();
+    expect(screen.getByRole("button", { name: "หยุดฉุกเฉิน" })).toBeTruthy();
+    expect(screen.getByText(/ยืนยันสถานะระบบไม่ได้/)).toBeTruthy();
+  });
+
   it("can halt during a poll, requires explicit release and blocks actions while halted", () => {
     fake.query.mockReturnValue({ data: { ...state, busy: true } });
     const page = open();

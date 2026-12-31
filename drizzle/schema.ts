@@ -1241,6 +1241,25 @@ export type SportsMatchReward = typeof sportsMatchRewards.$inferSelect;
 export type InsertSportsMatchReward = typeof sportsMatchRewards.$inferInsert;
 
 // Append only. Evidence must survive cancellation, retention jobs and app rollback.
+export const sportsAutomationControl = mysqlTable("sportsAutomationControl", {
+  id: int("id").primaryKey(),
+  digest: char("digest", { length: 64 }).notNull(),
+  stopped: int("stopped").notNull().default(1),
+});
+
+export const sportsFixtureBindings = mysqlTable(
+  "sportsFixtureBindings",
+  {
+    matchId: int("matchId").notNull().primaryKey(),
+    externalId: int("externalId").notNull(),
+    league: varchar("league", { length: 8 }).notNull(),
+    season: int("season").notNull(),
+  },
+  table => ({
+    externalIdUnique: uniqueIndex("sportsFixtureBindings_externalId_uq").on(table.externalId),
+  })
+);
+
 export const sportsSettlementEvidence = mysqlTable(
   "sportsSettlementEvidence",
   {

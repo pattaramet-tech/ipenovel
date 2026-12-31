@@ -60,6 +60,7 @@ import { fileURLToPath } from "node:url";
 // drizzle's own error messages must never be logged verbatim (they embed
 // the failing SQL and its bound parameters).
 import { safeErrorSummary } from "./lib/safeErrorSummary.mjs";
+import { verifySportsBindingSchema, verifySportsControlSchema } from "./lib/sportsBindingSchema.mjs";
 import { verifySportsEvidenceSchema } from "./lib/sportsEvidenceSchema.mjs";
 import { bridgeLegacySelectedFeatureMigration } from "./lib/reconstructedMigrationBridge.mjs";
 import { bridgeRenumberedWorkspaceMigrations } from "./lib/workspaceRenumberMigrationBridge.mjs";
@@ -164,6 +165,8 @@ export const REQUIRED_TABLES = [
   "packageRepackPacks",
   "packageRepackTransferGrants",
   "packageRepackAuditLogs",
+  "sportsAutomationControl",
+  "sportsFixtureBindings",
   "sportsSettlementEvidence",
   // `workspacePublishItems` has existed since migration 0043 - listed here,
   // like `coupons` above, only so the REQUIRED_INDEXES loop's presence check
@@ -221,6 +224,8 @@ export const REQUIRED_COLUMNS = [
   ...["id", "repackRecordId", "novelId", "episodeId", "role", "episodeNumber", "firstChapter", "lastChapter", "isFree", "originalPrice", "contentSha256"].map(column => ({ table: "packageRepackPacks", column })),
   ...["id", "repackRecordId", "userId", "novelId", "targetEpisodeId"].map(column => ({ table: "packageRepackTransferGrants", column })),
   ...["id", "novelId", "reviewVersion", "executedSummary", "executedByAdminId", "executedAt"].map(column => ({ table: "packageRepackRecords", column })),
+  ...["id", "digest", "stopped"].map(column => ({ table: "sportsAutomationControl", column })),
+  ...["matchId", "externalId", "league", "season"].map(column => ({ table: "sportsFixtureBindings", column })),
   ...["matchId", "externalId", "body", "checksum"].map(column => ({ table: "sportsSettlementEvidence", column })),
   ...["id", "repackRecordId", "actorAdminId", "reason", "safeMetadata", "createdAt"].map(column => ({ table: "packageRepackAuditLogs", column })),
   // 'converted' is written when an administrator turns a soft merge into a
@@ -318,6 +323,9 @@ export const REQUIRED_INDEXES = [
   { table: "packageRepackPacks", index: "packageRepackPacks_episodeId_idx" },
   { table: "packageRepackPacks", index: "packageRepackPacks_novelId_idx" },
   { table: "packageRepackTransferGrants", index: "packageRepackTransferGrants_user_target_idx" },
+  { table: "sportsAutomationControl", index: "PRIMARY" },
+  { table: "sportsFixtureBindings", index: "PRIMARY" },
+  { table: "sportsFixtureBindings", index: "sportsFixtureBindings_externalId_uq" },
   { table: "sportsSettlementEvidence", index: "PRIMARY" },
   { table: "sportsSettlementEvidence", index: "sportsSettlementEvidence_externalId_uq" },
   // The existing Writer Studio foreign key supplies this index on episodeId.
@@ -520,6 +528,8 @@ async function main() {
     lockAcquired = true;
 
     await verifySportsEvidenceSchema(conn, true);
+    await verifySportsBindingSchema(conn, true);
+    await verifySportsControlSchema(conn, true);
     const bridgeResult = await bridgeLegacySelectedFeatureMigration(conn, migrationsFolder);
     if (bridgeResult.bridged) {
       if (bridgeResult.reason === "legacy-account-sports-with-workspace-reconciled") {
@@ -544,6 +554,8 @@ async function main() {
     const db = drizzle({ client: connection });
     await migrate(db, { migrationsFolder });
     await verifySportsEvidenceSchema(conn);
+    await verifySportsBindingSchema(conn);
+    await verifySportsControlSchema(conn);
 
     // migrate() returning is not sufficient proof the schema is usable -
     // verify the objects the application actually queries really exist
