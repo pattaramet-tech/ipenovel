@@ -1,4 +1,5 @@
 import { readWalletCounters } from "./services/walletCounters";
+import { makeSettlementWorker, type SettlementConfig } from "./sportsAutomation/settlementWorker";
 import { addAuthorSalesBreakdowns, emptyAuthorSalesBreakdown, orderSalesBreakdown, walletSalesBreakdown, type AuthorSalesBreakdown } from "./authorSalesBreakdown";
 import { createHash } from "node:crypto";
 import { SPLIT_MAPPING_DERIVATION } from "../shared/packageSplitMapping";
@@ -7412,6 +7413,21 @@ export async function settleSportsMatch(matchId: number, result: SportsPredictio
 
   return db.transaction(async (tx: any) => {
     await lockSportsMatchForAccountMutation(matchId, tx);
+    return settleLockedSportsMatch(tx, matchId, result);
+  });
+}
+
+// Local review only. Never fall back to the application connection. Only the
+// verified disposable integration harness installs this database handle.
+export function createSportsSettlementWorker(config: SettlementConfig) {
+  return makeSettlementWorker(config, () => {
+    if (!_dbOverrideForTests) throw Error("Isolated sports database required");
+    return _dbOverrideForTests;
+  }, settleLockedSportsMatch);
+}
+
+// Both callers own a transaction and a SELECT ... FOR UPDATE lock on this match.
+async function settleLockedSportsMatch(tx: any, matchId: number, result: SportsPrediction) {
     const match = await getSportsMatchById(matchId, tx);
     if (!match) throw new Error("Match not found");
 
@@ -7564,7 +7580,6 @@ export async function settleSportsMatch(matchId: number, result: SportsPredictio
     }
 
     return { success: true, winnerCount, idempotent: false };
-  });
 }
 
 export async function cancelSportsMatch(matchId: number) {

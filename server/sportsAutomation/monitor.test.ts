@@ -1,3 +1,8 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { validatePair } from "./confirmation";
 import { it, expect, vi, afterEach } from "vitest";
 import { createScheduler } from "./scheduler";
 import { memorySandbox } from "./automation";
@@ -277,4 +282,71 @@ it("marks stale, partial and expired samples unreviewable in the UI response", a
   read.mockRejectedValueOnce(Error("outage"));
   await m.poll(1);
   expect(m.status().reviewable).toBe(false);
+});
+
+it("keeps six confirmation pairs after reopening the isolated simulation file", async () => {
+  const { DatabaseSync } = createRequire(import.meta.url)(
+    "node:sqlite"
+  ) as typeof import("node:sqlite");
+  const dir = mkdtempSync(join(tmpdir(), "ipe-sport09-"));
+  const path = join(dir, "review.sqlite");
+  const { initial, fixtures, settings } = example();
+  const before = structuredClone(initial);
+  const start = Date.parse(time());
+  let now = start;
+  const open = () => new DatabaseSync(path);
+  let db = open();
+  const create = () =>
+    createMonitor(
+      db,
+      async () => ({ snapshot: initial, rewarded: [] }),
+      async league => fixtures.filter(f => f.competition.code === league),
+      settings,
+      () => now
+    );
+  const stored = () =>
+    JSON.parse(
+      String(db.prepare("SELECT body FROM sport_review WHERE id=1").get()!.body)
+    );
+  let monitor = create();
+  try {
+    await monitor.poll(1);
+    now += interval;
+    await monitor.poll(1);
+    const receipts = stored().confirmed;
+    expect(receipts).toHaveLength(6);
+    for (const { proof, signature } of receipts) {
+      expect(validatePair(proof.first, proof.second)).toBe(true);
+      expect(proof.first).toEqual({ at: start, digest: signature });
+      expect(proof.second.at).toBe(now);
+    }
+    monitor.stop();
+    db.close();
+    db = open();
+    monitor = create();
+    now += interval;
+    await monitor.poll(1);
+    expect(stored().confirmed).toEqual(receipts);
+    expect(monitor.status().sample?.confirmed).toBe(6);
+    const damaged = stored();
+    damaged.confirmed[0].proof.second.at = start;
+    delete damaged.confirmed[1].proof;
+    db.prepare("UPDATE sport_review SET body=? WHERE id=1").run(
+      JSON.stringify(damaged)
+    );
+    now += interval;
+    await monitor.poll(1);
+    expect(monitor.status().sample?.issues).toContainEqual(
+      expect.objectContaining({ reason: "invalid-confirmation" })
+    );
+    expect(stored().confirmed).toEqual(damaged.confirmed);
+    expect(initial).toEqual(before);
+    expect(JSON.stringify(monitor.status())).not.toMatch(
+      /signature|digest|userId|prediction/
+    );
+  } finally {
+    monitor.stop();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

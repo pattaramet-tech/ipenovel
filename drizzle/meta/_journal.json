@@ -624,6 +624,13 @@
       "when": 1795000017000,
       "tag": "0088_package_repack",
       "breakpoints": true
+    },
+    {
+      "idx": 89,
+      "version": "5",
+      "when": 1795000018000,
+      "tag": "0089_sports_settlement_evidence",
+      "breakpoints": true
     }
   ]
 }

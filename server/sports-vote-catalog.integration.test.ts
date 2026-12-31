@@ -399,6 +399,27 @@ describe.sequential("IPE-009 coupon and points settlement behavior", () => {
     return { matchId, userId };
   }
 
+  it.each(["coupon", "points"] as const)("serializes two concurrent manual %s settlements against the shared reward ledger", async kind => {
+    const { matchId, userId } = await setupVote(kind);
+    const results = await Promise.all([
+      db.settleSportsMatch(matchId, "home_win"),
+      db.settleSportsMatch(matchId, "home_win"),
+    ]);
+    expect(results.map(r => r.idempotent).sort()).toEqual([false, true]);
+    expect(results.map(r => r.winnerCount)).toEqual([1, 1]);
+    const rewards = await testDb().select().from(sportsMatchRewards).where(eq(sportsMatchRewards.matchId, matchId));
+    expect(rewards).toHaveLength(1);
+    expect(rewards[0]).toMatchObject({ userId, rewardKind: kind });
+    const ledger = await testDb().select().from(pointsTransactions).where(and(
+      eq(pointsTransactions.userId, userId), eq(pointsTransactions.referenceType, "sports_reward")
+    ));
+    const issued = await testDb().select().from(coupons).where(eq(coupons.ownerUserId, userId));
+    expect(ledger).toHaveLength(kind === "points" ? 1 : 0);
+    expect(issued).toHaveLength(kind === "coupon" ? 1 : 0);
+    if (kind === "coupon") expect(issued[0].id).toBe(rewards[0].couponId);
+    else expect(ledger[0].id).toBe(rewards[0].pointsTransactionId);
+  });
+
   it("retains coupon settlement behavior", async () => {
     const { matchId, userId } = await setupVote("coupon");
     const settled = await db.settleSportsMatch(matchId, "home_win");

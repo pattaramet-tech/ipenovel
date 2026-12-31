@@ -127,7 +127,7 @@ function validReward(r: Reward | null, now: number): r is Reward {
     return false;
   }
 }
-function regulation(f: Fixture) {
+export function regulation(f: Fixture) {
   const { duration, fullTime, regularTime, winner } = f.score;
   const standard = duration === "REGULAR";
   if (
