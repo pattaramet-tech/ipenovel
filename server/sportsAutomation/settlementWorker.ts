@@ -120,6 +120,19 @@ export function makeSettlementWorker(
       "ipenovel_test"
     )
       throw Error("Unexpected database");
+    // Different processes have independent queues. Even observations take
+    // gap locks. Take the same existing sports row first, then the match and
+    // reward locks. This prevents cycles between empty reward index ranges.
+    // InnoDB releases the lock on commit, rollback or connection loss.
+    const [anchor] = await tx
+      .select({ id: sportsCompetitions.id })
+      .from(sportsCompetitions)
+      .orderBy(sportsCompetitions.id)
+      .limit(1)
+      .for("update");
+    if (!anchor) return held;
+    ensureCurrent(epoch);
+    assertSettlementGate(process.env, kind);
     const [match] = await tx
       .select()
       .from(sportsMatches)

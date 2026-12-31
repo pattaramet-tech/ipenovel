@@ -1,6 +1,6 @@
 import { resolve, relative } from "node:path";
 import { evaluateQaGate, buildCasesDocument } from "./qaGate.mjs";
-import { dbCases, financial, legacy, repeated, scratch } from "./qaProjects.mjs";
+import { inventory, dbCases, financial, legacy, repeated, scratch } from "./qaProjects.mjs";
 
 import { readFileSync } from "node:fs";
 import ts from "typescript";
@@ -28,6 +28,14 @@ export function literalPasses(file, source) {
   }
   inspect(tree);
   return hits;
+}
+
+const settlement = "server/sportsAutomation/settlementWorker.integration.test.ts";
+const pinned = inventory("qaSettlementCases.json");
+if (pinned.length < 62 || new Set(pinned).size !== pinned.length ||
+    pinned.some(name => typeof name !== "string" || !name.trim()) ||
+    !Object.hasOwn(financial, settlement) || financial[settlement] < pinned.length) {
+  throw Error("Missing or inconsistent settlement inventory");
 }
 
 const plans = { financial, legacy, scratch };
@@ -61,6 +69,12 @@ export function evaluateFull({ root, engine, unit, projects, snapshotText, readS
     let count = 0;
     for (const s of db.results) {
       if (!Object.hasOwn(plan, s.file) || seen.has(s.file) || s.cases.length < plan[s.file]) fail("Inventory drift: " + s.file);
+      if (s.file === settlement) {
+        // Totals alone allow an unrelated test to replace a required scenario.
+        const actual = new Set(s.cases.map(t => t.name));
+        if (actual.size !== s.cases.length || pinned.some(name => !actual.has(name)))
+          fail("Missing or duplicate settlement case: " + engine);
+      }
       seen.add(s.file);
       count += s.cases.length;
       if (s.status !== "passed" || s.setupFailed !== false ||
@@ -110,7 +124,7 @@ export function evaluateFull({ root, engine, unit, projects, snapshotText, readS
     snapshotText, root, reportText: JSON.stringify(report),
     exit: { status: report.success ? 0 : 1, signal: null, error: null },
   });
-  if (report.numTotalTests < 8637 || files.size < 647 || extra < 148) blocking.push("inventory floor");
+  if (report.numTotalTests < 8637 || files.size < 647 || extra < 148 + pinned.length) blocking.push("inventory floor");
   if (report.numPassedTests !== report.numTotalTests || report.numFailedTests || report.numPendingTests || report.numTodoTests) blocking.push("non-passing cases");
   return { engine, ok: result.ok && blocking.length === 0, blocking, literalChecks, extra, files: files.size,
     total: report.numTotalTests, passed: report.numPassedTests, failed: report.numFailedTests,

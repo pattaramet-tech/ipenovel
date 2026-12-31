@@ -35,7 +35,7 @@ const endpoint = docker("context", "inspect", "--format", "{{.Endpoints.docker.H
 if (!/^(unix|npipe):\/\//.test(endpoint)) throw new Error("Requires local Docker");
 const selected = { financial, legacy, scratch }[project];
 const files = Object.keys(selected);
-const minimum = { financial: 52, legacy: 17, scratch: 2 }[project];
+const minimum = { financial: 54, legacy: 17, scratch: 2 }[project];
 if (files.length < minimum || Object.values(selected).some(n => !Number.isSafeInteger(n) || n < 1))
   throw Error("Incomplete disposable test inventory");
 
@@ -82,7 +82,7 @@ function qualify(url) {
         }
       }
       const tests = results.flatMap(x => x.cases);
-      if (!report.success || report.qaUnhandled !== 0 || (project === "financial" && tests.length < 718) ||
+      if (!report.success || report.qaUnhandled !== 0 || (project === "financial" && tests.length < 799) ||
           results.some(s => !Object.hasOwn(selected, s.file) || s.cases.length < selected[s.file]) ||
           tests.length !== report.numTotalTests ||
           files.length !== results.length || files.some(f => !results.some(s => s.file === f)) ||

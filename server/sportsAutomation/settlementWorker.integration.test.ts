@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
-import { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { fork, spawnSync } from "node:child_process";
 import { confirmationDigest, validatePair } from "./confirmation";
 import { assertSettlementGate } from "./settlementGate";
 import { eq, inArray, sql } from "drizzle-orm";
@@ -103,8 +104,7 @@ async function moneyFingerprint() {
     ])
   );
 }
-function restart(config: SettlementConfig, fixture: Fixture) {
-  const { read: _read, ...bindings } = config;
+function workerEnv() {
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([k]) =>
       /^(NODE_ENV|SYSTEMROOT|TEMP|TMP|PATH|TEST_DATABASE_URL|TEST_DATABASE_TRANSPORT|SPORTS_AUTO_(ENABLED|SETTLE_ENABLED|POINTS_ENABLED|COUPONS_ENABLED|STOP))$/i.test(
@@ -112,6 +112,11 @@ function restart(config: SettlementConfig, fixture: Fixture) {
       )
     )
   );
+  return env;
+}
+function restart(config: SettlementConfig, fixture: Fixture) {
+  const { read: _read, ...bindings } = config;
+  const env = workerEnv();
   const p = spawnSync(
     process.execPath,
     ["--import", "tsx", "server/test-helpers/sportsSettlementRestart.ts"],
@@ -130,18 +135,21 @@ function restart(config: SettlementConfig, fixture: Fixture) {
 async function setup(
   kind: "points" | "coupon" = "points",
   league: League = "PL",
-  externalId = 55001
+  externalId = 55001,
+  existingCompetitionId?: number
 ) {
   const db = getTestDb();
   const stamp = Math.floor(Date.now() / 1000) * 1000,
     kick = stamp - 120 * minute;
   const season = new Date(kick).getUTCFullYear();
-  const c = await app.createSportsCompetition({
-    code: league === "PL" ? "EPL" : league,
-    name: "Test league",
-    competitionType: "league",
-  });
-  competitions.push(c.id);
+  const c = existingCompetitionId
+    ? { id: existingCompetitionId }
+    : await app.createSportsCompetition({
+        code: league === "PL" ? "EPL" : league,
+        name: "Test league",
+        competitionType: "league",
+      });
+  if (!existingCompetitionId) competitions.push(c.id);
   const pair: number[] = [];
   for (const name of ["Home", "Away"]) {
     const t = await app.createSportsTeam({ code: uniqueTestTag("team"), name });
@@ -887,4 +895,221 @@ describe("automatic sports settlement on disposable SQL", () => {
     expect((await poll())[0].state).toBe("held");
     expect((await inspect()).issued).toHaveLength(0);
   });
+});
+
+type Sample = Awaited<ReturnType<typeof setup>>;
+function contender(samples: Sample[], mode = "race") {
+  const child = fork("server/test-helpers/sportsSettlementProcess.ts", [], {
+    execArgv: ["--import", "tsx"],
+    env: workerEnv(),
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+    timeout: 45000,
+  });
+  const wait = async (type: string) => {
+    const [message] = await once(child, "message", {
+      signal: AbortSignal.timeout(30000),
+    });
+    if (message.type !== type) throw Error("unexpected worker phase");
+  };
+  const ready = wait("ready");
+  let result:
+    | { states: string[]; attempts: number; victim: number; backoff: number }
+    | undefined;
+  child.on("message", (msg: { type: string } & NonNullable<typeof result>) => {
+    if (msg.type === "result") result = msg;
+  });
+  const done = once(child, "exit").then(([code]) => ({ code, result }));
+  child.send({
+    mode,
+    now: Date.now(),
+    tasks: samples.map(({ config: { read: _, ...config }, fixture }) => ({
+      config,
+      fixture,
+    })),
+  });
+  return {
+    child,
+    ready,
+    done,
+    wait,
+    shared: samples.length > 1,
+    go: () => child.send("go"),
+  };
+}
+async function release(
+  group: ReturnType<typeof contender>[],
+  admin?: () => Promise<unknown>
+) {
+  try {
+    await Promise.all(group.map(w => w.ready));
+    const shared = group.filter(w => w.shared);
+    const second = Promise.all(shared.map(w => w.wait("shared")));
+    for (const w of group) w.go();
+    if (shared.length) {
+      await second;
+      for (const w of shared) w.go();
+    }
+    const [results] = await Promise.all([
+      Promise.all(group.map(w => w.done)),
+      admin?.(),
+    ]);
+    return results;
+  } finally {
+    for (const w of group) if (w.child.exitCode === null) w.child.kill();
+  }
+}
+
+describe("SQL process isolation", () => {
+  it.each([2, 4, 6])(
+    "releases %i Node workers on distinct fixtures then one shared fixture",
+    async count => {
+      const cases: Sample[] = [];
+      for (const [i, league] of leagues.slice(0, count).entries())
+        cases.push(
+          await setup(i % 2 ? "coupon" : "points", league, 960000 + i)
+        );
+      const shared = await setup("coupon", leagues[0], 960099, competitions[0]);
+      const baseline = await moneyFingerprint();
+      const group = cases.map(c => contender([c, shared]));
+      expect(new Set(group.map(w => w.child.pid)).size).toBe(count);
+      const outcomes = await release(group);
+      for (const { code, result } of outcomes) {
+        expect(code).toBe(0);
+        expect(result?.attempts).toBe(2);
+        expect(result?.states).toEqual([
+          "settled",
+          expect.stringMatching(/^(settled|already-settled)$/),
+        ]);
+      }
+      const states = outcomes.flatMap(r => r.result!.states);
+      expect(states.filter(s => s === "settled")).toHaveLength(count + 1);
+      for (const { inspect } of [...cases, shared]) {
+        const s = await inspect();
+        expect(s.money).toBe(baseline);
+        expect(s.proof).toHaveLength(1);
+        expect(s.rewards).toHaveLength(1);
+        const winner = s.ballots.find(b => b.prediction === "home_win")!;
+        expect(s.rewards[0]).toMatchObject({
+          voteId: winner.id,
+          userId: winner.userId,
+        });
+        expect(s.points).toHaveLength(count / 2);
+        expect(s.issued).toHaveLength(count / 2 + 1);
+        if (s.row.rewardKind === "coupon")
+          expect(
+            s.issued.find(c => c.id === s.rewards[0].couponId)?.ownerUserId
+          ).toBe(winner.userId);
+        else
+          expect(
+            s.points.find(p => p.id === s.rewards[0].pointsTransactionId)
+              ?.userId
+          ).toBe(winner.userId);
+      }
+    },
+    60000
+  );
+
+  it("arbitrates manual and child settlement under the same SQL lock", async () => {
+    const c = await setup("coupon", "PL", 961000);
+    let manualReplay: boolean | undefined;
+    const [r] = await release([contender([c])], async () => {
+      manualReplay = (await app.settleSportsMatch(c.id, "home_win")).idempotent;
+    });
+    expect(manualReplay).toBe(r.result?.states[0] === "settled");
+    expect(r.code).toBe(0);
+    expect(["held", "settled"]).toContain(r.result?.states[0]);
+    const s = await c.inspect();
+    expect(s.proof).toHaveLength(r.result!.states[0] === "settled" ? 1 : 0);
+    expect(s.rewards).toHaveLength(1);
+    expect(s.issued).toHaveLength(1);
+    expect(s.issued[0].ownerUserId).toBe(s.ballots[0].userId);
+  }, 60000);
+
+  it.each([
+    "disconnect-before",
+    "disconnect-after",
+    "exit-before",
+    "exit-after",
+    "stop",
+  ])(
+    "reconciles %s on a fresh process without blind replay",
+    async mode => {
+      const c = await setup("points", "PL", 961001);
+      const before = await c.inspect();
+      const [r] = await release([contender([c], mode)]);
+      expect(r.code).toBe(
+        mode === "exit-before" ? 71 : mode === "exit-after" ? 72 : 0
+      );
+      if (r.code === 0)
+        expect(r.result).toMatchObject({
+          states: ["interrupted"],
+          attempts: 1,
+        });
+      const paid = mode.endsWith("-after");
+      c.advance(); // Keep the restarted process on the same clock as the confirming child.
+      await c.db.transaction(tx =>
+        tx.execute(
+          sql`SELECT id FROM sportsMatches WHERE id=${c.id} FOR UPDATE`
+        )
+      );
+      const after = await c.inspect();
+      if (!paid) expect(after).toEqual(before);
+      expect(after.money).toBe(before.money);
+      expect(after.proof).toHaveLength(Number(paid));
+      expect(after.rewards).toHaveLength(Number(paid));
+      expect(after.points).toHaveLength(Number(paid));
+      expect(restart(c.config, c.fixture)).toBe(
+        paid ? "already-settled" : "observed"
+      );
+      expect(await c.inspect()).toEqual(after);
+    },
+    60000
+  );
+
+  it("recovers a real cross-process InnoDB deadlock only after rollback and backoff", async () => {
+    const c = await setup("points", "PL", 961002);
+    const before = await c.inspect();
+    const w = contender([c], "deadlock");
+    const abort = Error("rollback synthetic blocker");
+    try {
+      await w.ready;
+      const locked = w.wait("locked");
+      w.go();
+      await locked;
+      // Outweigh the child lock so that InnoDB rolls the child back.
+      await expect(
+        c.db.transaction(async tx => {
+          await tx.execute(
+            sql`UPDATE sportsMatchVotes SET pointsSpent=1 WHERE matchId=${c.id}`
+          );
+          await tx.execute(
+            sql`UPDATE walletAccounts SET balance=1 WHERE userId IN (${sql.join(
+              before.ballots.map(v => sql`${v.userId}`),
+              sql`,`
+            )})`
+          );
+          w.go();
+          await tx.execute(
+            sql`SELECT id FROM sportsMatches WHERE id=${c.id} FOR UPDATE`
+          );
+          throw abort;
+        })
+      ).rejects.toBe(abort);
+      const r = await w.done;
+      expect(r.code).toBe(0);
+      expect(r.result).toMatchObject({
+        states: ["settled"],
+        attempts: 2,
+        victim: 1213,
+      });
+      expect(r.result!.backoff).toBeGreaterThanOrEqual(23);
+      const after = await c.inspect();
+      expect(after.money).toBe(before.money);
+      expect(after.proof).toHaveLength(1);
+      expect(after.rewards).toHaveLength(1);
+      expect(after.points).toHaveLength(1);
+    } finally {
+      if (w.child.exitCode === null) w.child.kill();
+    }
+  }, 60000);
 });

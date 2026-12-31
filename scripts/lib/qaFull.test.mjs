@@ -2,15 +2,18 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { resolve } from "node:path";
 import { evaluateFull, literalPasses } from "./qaFull.mjs";
-import { dbCases, repeated, financial, legacy, scratch } from "./qaProjects.mjs";
+import { inventory, dbCases, repeated, financial, legacy, scratch } from "./qaProjects.mjs";
 
+const settlement = "server/sportsAutomation/settlementWorker.integration.test.ts";
+const pinned = inventory("qaSettlementCases.json");
+const sports = p => p.projects.financial.report.results.find(s => s.file === settlement).cases;
 function input() {
   const root = process.cwd();
   const projects = {};
   const testCases = n => Array.from({length: n}, (_, i) => ({ name: "case " + i, status: "passed", assertions: 1 }));
   for (const [project, inventory] of Object.entries({ financial, legacy, scratch })) {
     const results = Object.entries(inventory).map(([file, n]) => ({
-      file, status: "passed", setupFailed: false, cases: testCases(n),
+      file, status: "passed", setupFailed: false, cases: file === settlement ? testCases(n).map((t, i) => ({ ...t, name: pinned[i] })) : testCases(n),
     }));
     projects[project] = { exit: 0, report: {
       project, engine: "mysql", results, success: true, unhandled: 0,
@@ -23,7 +26,7 @@ function input() {
   });
   const tests = repeated.map(f => suite(f, financial[f]));
   const n = 647 - dbCases.length - repeated.length;
-  const required = 8637 - Object.values({ ...financial, ...legacy, ...scratch }).reduce((a,b) => a+b,0) + 148;
+  const required = 8637 - Object.values({ ...financial, ...legacy, ...scratch }).reduce((a,b) => a+b,0) + 148 + pinned.length;
   for (let i = 0; i < n; i++) tests.push(suite("server/u" + i + ".test.ts", i ? 1 : required - n + 1));
   const total = tests.reduce((a,t) => a + t.assertionResults.length, 0);
   const unit = { exit: 0, report: {
@@ -37,9 +40,11 @@ function input() {
 
 test("count the 647 files with all original and added cases exactly once and keep integration separate", () => {
   const r = evaluateFull(input());
-  assert.deepEqual([r.ok, r.total, r.files, r.extra], [true, 8637, 647, 148]);
+  assert.deepEqual([r.ok, r.total, r.files, r.extra], [true, 8637, 647, 210]);
 });
 for (const [name, mutate] of [
+  ["replaced settlement scenario", p => sports(p)[0].name = "unrelated"],
+  ["duplicate settlement title", p => sports(p)[1].name = sports(p)[0].name],
   ["missing engine result", p => delete p.projects.legacy],
   ["wrong engine", p => p.projects.scratch.report.engine = "mariadb"],
   ["truncated result", p => p.projects.financial.report.results.pop()],
@@ -47,6 +52,8 @@ for (const [name, mutate] of [
   ["mismatched repeated title", p => p.unit.report.testResults[0].assertionResults[0].fullName = "new"],
 ]) test(name, () => { const p = input(); mutate(p); assert.throws(() => evaluateFull(p)); });
 for (const [name, mutate] of [
+  ["skipped child process case", p => sports(p).at(-1).status = "skipped"],
+  ["settlement case without assertions", p => sports(p)[0].assertions = 0],
   ["masked unhandled error", p => p.projects.legacy.report.unhandled++],
   ["literal equality hiding a false pass", p => p.readSource = f => f.endsWith("u0.test.ts") ? "expect(true).toBe(true)" : ""],
   ["unit zero assertions", p => p.unit.report.testResults[0].assertionResults[0].meta.qaAssertions = 0],
