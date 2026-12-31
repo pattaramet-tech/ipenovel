@@ -13,7 +13,10 @@ import {
 import { readSportsSource, type SportsSource } from "./appSource";
 import { simulate, minute, type Snapshot } from "./engine";
 import { createScheduler } from "./scheduler";
-import { addMatchday } from "./nextMatchday";
+import {
+  addMatchdayWithReport,
+  type NextMatchdayRejection,
+} from "./nextMatchday";
 import type { deployedSportsWorker } from "../db";
 
 type Worker = Awaited<ReturnType<typeof deployedSportsWorker>>;
@@ -89,7 +92,13 @@ export function evaluateRound(
   });
   return {
     observations: state.observations,
-    view: { at, summary, preview, review },
+    view: {
+      at,
+      summary,
+      preview,
+      review,
+      skipped: [] as (NextMatchdayRejection & { league: League })[],
+    },
   };
 }
 type View = ReturnType<typeof evaluateRound>["view"];
@@ -160,7 +169,7 @@ function controller(plan: Plan) {
     writing = true;
     for (const round of cfg.rounds) {
       check();
-      const count = await addMatchday(
+      const { created, skipped } = await addMatchdayWithReport(
         db,
         {
           ...round,
@@ -170,7 +179,12 @@ function controller(plan: Plan) {
         feed.filter(f => f.competition.code === round.league),
         check
       );
-      if (count) record("created " + count);
+      view.skipped.push(
+        ...skipped.map(item => ({ ...item, league: round.league }))
+      );
+      if (created) record("created " + created);
+      if (skipped.length)
+        record(round.league + " · ข้าม " + skipped.length + " คู่");
     }
     for (const league of Array.from(new Set(cfg.bindings.map(x => x.league)))) {
       check();
@@ -208,11 +222,15 @@ function controller(plan: Plan) {
       workers.clear();
       record("failed");
       // A write may have committed without an ACK. Never replay on an uncertain result.
-      if (writing && !flags.shadow)
+      if (writing && !flags.shadow) {
+        // Fence this scheduler synchronously even if the shared stop cannot be persisted.
+        halt();
+        writing = false;
         void emergencyRelease().catch(() => {
           invalid = true;
           record("stop-storage-error");
         });
+      }
     },
     () => Math.max(0, last + 15 * minute - Date.now())
   );

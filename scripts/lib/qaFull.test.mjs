@@ -4,6 +4,8 @@ import { resolve } from "node:path";
 import { evaluateFull, literalPasses } from "./qaFull.mjs";
 import { inventory, dbCases, repeated, financial, legacy, scratch } from "./qaProjects.mjs";
 
+const matchday = "server/sportsAutomation/nextMatchday.integration.test.ts";
+const matchdayCases = inventory("qaMatchdayCases.json");
 const settlement = "server/sportsAutomation/settlementWorker.integration.test.ts";
 const pinned = inventory("qaSettlementCases.json");
 const sports = p => p.projects.financial.report.results.find(s => s.file === settlement).cases;
@@ -13,7 +15,8 @@ function input() {
   const testCases = n => Array.from({length: n}, (_, i) => ({ name: "case " + i, status: "passed", assertions: 1 }));
   for (const [project, inventory] of Object.entries({ financial, legacy, scratch })) {
     const results = Object.entries(inventory).map(([file, n]) => ({
-      file, status: "passed", setupFailed: false, cases: file === settlement ? testCases(n).map((t, i) => ({ ...t, name: pinned[i] })) : testCases(n),
+      file, status: "passed", setupFailed: false, cases: file === settlement ? testCases(n).map((t, i) => ({ ...t, name: pinned[i] })) :
+        file === matchday ? testCases(n).map((t, i) => ({ ...t, name: matchdayCases[i] })) : testCases(n),
     }));
     projects[project] = { exit: 0, report: {
       project, engine: "mysql", results, success: true, unhandled: 0,
@@ -26,7 +29,7 @@ function input() {
   });
   const tests = repeated.map(f => suite(f, financial[f]));
   const n = 647 - dbCases.length - repeated.length;
-  const required = 8637 - Object.values({ ...financial, ...legacy, ...scratch }).reduce((a,b) => a+b,0) + 154 + pinned.length;
+  const required = 8637 - Object.values({ ...financial, ...legacy, ...scratch }).reduce((a,b) => a+b,0) + 148 + matchdayCases.length + pinned.length;
   for (let i = 0; i < n; i++) tests.push(suite("server/u" + i + ".test.ts", i ? 1 : required - n + 1));
   const total = tests.reduce((a,t) => a + t.assertionResults.length, 0);
   const unit = { exit: 0, report: {
@@ -40,9 +43,10 @@ function input() {
 
 test("count the 647 files with all original and added cases exactly once and keep integration separate", () => {
   const r = evaluateFull(input());
-  assert.deepEqual([r.ok, r.total, r.files, r.extra], [true, 8637, 647, 216]);
+  assert.deepEqual([r.ok, r.total, r.files, r.extra], [true, 8637, 647, 222]);
 });
 for (const [name, mutate] of [
+  ["replaced cross-season league", p => p.projects.financial.report.results.find(s => s.file === matchday).cases.at(-1).name = "unrelated"],
   ["replaced settlement scenario", p => sports(p)[0].name = "unrelated"],
   ["duplicate settlement title", p => sports(p)[1].name = sports(p)[0].name],
   ["missing engine result", p => delete p.projects.legacy],

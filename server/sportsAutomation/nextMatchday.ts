@@ -1,8 +1,9 @@
 import { lockPermit } from "./releaseLock";
-import { sql, and, eq, inArray } from "drizzle-orm";
+import { sql, and, eq, inArray, or } from "drizzle-orm";
 import type { drizzle } from "drizzle-orm/mysql2";
 import {
   sportsFixtureBindings,
+  sportsSettlementEvidence,
   sportsCompetitionTeams,
   sportsCompetitions,
   sportsMatches,
@@ -13,7 +14,13 @@ import { assertSettlementGate } from "./settlementGate";
 import { activationPlan, currentPlan } from "./activationGate";
 import { validateSportsRewardConfig } from "../services/sportsVoteDomain";
 import type { Mapping } from "./catalog";
-import { day, minute, reward as rewardSchema, type Reward } from "./engine";
+import {
+  day,
+  minute,
+  reward as rewardSchema,
+  isEarlierSettlement,
+  type Reward,
+} from "./engine";
 import { leagueOf, leagues, type Fixture, type League } from "./footballData";
 
 export type NextMatchdayConfig = {
@@ -43,6 +50,8 @@ export type NextMatchdayState = {
     competitionId: number;
     teamId: number;
   }>;
+  settledFixtureIds?: readonly number[];
+  bindings?: ReadonlyArray<typeof sportsFixtureBindings.$inferSelect>;
   matches: ReadonlyArray<{
     id: number;
     competitionId: number | null;
@@ -72,6 +81,12 @@ export type NextMatchdayRejectionReason =
   | "inactive-team"
   | "missing-membership"
   | "existing-pair"
+  | "protected-pair"
+  | "settled-fixture"
+  | "fixture-bound"
+  | "binding-conflict"
+  | "missing-fixture"
+  | "outside-window"
   | "ambiguous-fixture"
   | "later-round";
 
@@ -83,7 +98,7 @@ export type NextMatchdayRejection = {
 export type NextMatchdayPlan = {
   competitionId: number | null;
   round: string | null;
-  rows: InsertSportsMatch[];
+  rows: Array<InsertSportsMatch & { fixtureId: number }>;
   rejected: NextMatchdayRejection[];
 };
 
@@ -297,7 +312,10 @@ function parseSeasonStart(value: unknown): number | null {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value))
     return null;
   const parsed = Date.parse(value + "T00:00:00.000Z");
-  return Number.isFinite(parsed) ? parsed : null;
+  return Number.isFinite(parsed) &&
+    new Date(parsed).toISOString().slice(0, 10) === value
+    ? parsed
+    : null;
 }
 
 function nextSeasonStart(start: number): number {
@@ -323,20 +341,55 @@ function isFixtureInSeason(
   );
 }
 
-function matchInSeason(
-  matchStartAt: Date | string | null | undefined,
-  seasonStart: number
-): boolean {
-  // A row without a readable kickoff cannot be attributed to another season.
-  // Treat it as a possible same-season collision rather than overwriting or
-  // duplicating an existing local fixture.
-  if (matchStartAt == null) return true;
-  const value =
-    matchStartAt instanceof Date
-      ? matchStartAt.getTime()
-      : Date.parse(String(matchStartAt));
-  if (!Number.isFinite(value)) return true;
-  return value >= seasonStart && value < nextSeasonStart(seasonStart);
+// Only a completed fixture with a known earlier kickoff can be ignored.
+// Open/postponed rows and unknown dates need review even across a season boundary.
+function pairConflict(
+  state: NextMatchdayState,
+  competitionId: number,
+  homeId: number,
+  awayId: number,
+  candidate: Candidate,
+  league: League,
+  season: number
+): NextMatchdayRejectionReason | undefined {
+  const samePair = (m: NextMatchdayState["matches"][number]) =>
+    m.competitionId === competitionId &&
+    m.homeTeamId === homeId &&
+    m.awayTeamId === awayId;
+  if (state.settledFixtureIds?.includes(candidate.fixture.id))
+    return "settled-fixture";
+  const bound = state.bindings?.find(
+    b => b.externalId === candidate.fixture.id
+  );
+  if (bound) {
+    const row = state.matches.find(m => m.id === bound.matchId);
+    if (
+      !row ||
+      !samePair(row) ||
+      bound.league !== league ||
+      bound.season !== season ||
+      !row.matchStartAt ||
+      new Date(row.matchStartAt).getTime() !== candidate.kickoff
+    )
+      return "binding-conflict";
+    return "fixture-bound";
+  }
+  for (const m of state.matches) {
+    if (!samePair(m)) continue;
+    const at =
+      m.matchStartAt == null ? NaN : new Date(m.matchStartAt).getTime();
+    if (!Number.isFinite(at)) return "protected-pair";
+    if (
+      at >= candidate.seasonStart &&
+      at < nextSeasonStart(candidate.seasonStart)
+    )
+      return "existing-pair";
+    const link = state.bindings?.find(b => b.matchId === m.id);
+    if (link && (link.league !== league || link.season >= season))
+      return "binding-conflict";
+    if (!isEarlierSettlement(m.status, at, candidate.seasonStart))
+      return "protected-pair";
+  }
 }
 
 // Champions League fixtures are opt-in through fixtureIds. A non-empty
@@ -430,6 +483,13 @@ function planNormalized(
     }
   }
 
+  for (const fixtureId of Array.from(config.fixtureIdSet)) {
+    if (!scoped.some(f => f.id === fixtureId))
+      rejected.push({
+        fixtureId,
+        reason: idCounts.has(fixtureId) ? "invalid-season" : "missing-fixture",
+      });
+  }
   const candidates: Candidate[] = [];
   const allowedScoped = scoped.filter(fixture => {
     if (!isPositiveInteger(fixture.id)) return false;
@@ -470,6 +530,10 @@ function planNormalized(
         : Number.NaN;
     if (!Number.isFinite(kickoff)) {
       rejected.push({ fixtureId, reason: "invalid-kickoff" });
+      continue;
+    }
+    if (kickoff < seasonStart || kickoff >= nextSeasonStart(seasonStart)) {
+      rejected.push({ fixtureId, reason: "invalid-season" });
       continue;
     }
     if (kickoff <= now) {
@@ -596,7 +660,7 @@ function planNormalized(
     }
   }
 
-  const rows: InsertSportsMatch[] = [];
+  const rows: NextMatchdayPlan["rows"] = [];
   for (const item of resolved) {
     const { candidate } = item;
     const fixtureId = candidate.fixture.id;
@@ -684,17 +748,17 @@ function planNormalized(
       continue;
     }
 
-    if (
-      state.matches.some(
-        match =>
-          !!match &&
-          match.competitionId === competition.id &&
-          match.homeTeamId === homeId &&
-          match.awayTeamId === awayId &&
-          matchInSeason(match.matchStartAt, candidate.seasonStart)
-      )
-    ) {
-      reject("existing-pair");
+    const conflict = pairConflict(
+      state,
+      competition.id,
+      homeId,
+      awayId,
+      candidate,
+      config.league,
+      config.season
+    );
+    if (conflict) {
+      reject(conflict);
       continue;
     }
 
@@ -704,6 +768,7 @@ function planNormalized(
     }
 
     rows.push({
+      fixtureId,
       title: `${homeTeam.name.trim()} vs ${awayTeam.name.trim()}`.slice(0, 255),
       leagueName: competition.name,
       competitionId: competition.id,
@@ -773,6 +838,15 @@ export async function addMatchday(
   feed: Fixture[],
   check: () => void
 ): Promise<number> {
+  return (await addMatchdayWithReport(db, config, feed, check)).created;
+}
+
+export async function addMatchdayWithReport(
+  db: DB,
+  config: NextMatchdayConfig,
+  feed: Fixture[],
+  check: () => void
+): Promise<{ created: number; skipped: NextMatchdayRejection[] }> {
   const plan =
     process.env.NODE_ENV === "test" ? null : activationPlan(process.env);
   const schema = plan?.schema ?? "ipenovel_test";
@@ -803,7 +877,13 @@ export async function addMatchday(
   if (!Array.isArray(feed)) throw new Error("Invalid feed");
   guard();
 
-  return withLeagueQueue(normalized.league, () =>
+  const skipped: NextMatchdayRejection[] = [];
+  const skipAll = (reason: NextMatchdayRejectionReason) => {
+    for (const fixtureId of Array.from(normalized.fixtureIdSet))
+      skipped.push({ fixtureId, reason });
+    return 0;
+  };
+  const total = await withLeagueQueue(normalized.league, () =>
     db.transaction(async tx => {
       guard();
       const [identity] = await tx.execute(sql`SELECT DATABASE() AS dbname`);
@@ -829,7 +909,7 @@ export async function addMatchday(
         target.name.trim().length === 0
       ) {
         guard();
-        return 0;
+        return skipAll("competition");
       }
 
       const mappedLocalIds = Array.from(
@@ -841,7 +921,7 @@ export async function addMatchday(
       ).sort((a, b) => a - b);
       if (mappedLocalIds.length === 0) {
         guard();
-        return 0;
+        return skipAll("team-mapping");
       }
 
       const teams = await tx
@@ -879,6 +959,8 @@ export async function addMatchday(
           competitionId: sportsMatches.competitionId,
           homeTeamId: sportsMatches.homeTeamId,
           awayTeamId: sportsMatches.awayTeamId,
+          matchStartAt: sportsMatches.matchStartAt,
+          status: sportsMatches.status,
         })
         .from(sportsMatches)
         .where(eq(sportsMatches.competitionId, target.id))
@@ -886,11 +968,55 @@ export async function addMatchday(
         .for("update");
       guard();
 
+      // Lock the approved provider IDs as well as prior bindings for these rows.
+      // A manual change to kickoff or teams must not release an ID for insertion.
+      const bindings = await tx
+        .select()
+        .from(sportsFixtureBindings)
+        .where(
+          or(
+            inArray(
+              sportsFixtureBindings.externalId,
+              Array.from(normalized.fixtureIdSet)
+            ),
+            matches.length
+              ? inArray(
+                  sportsFixtureBindings.matchId,
+                  matches.map(m => m.id)
+                )
+              : undefined
+          )
+        )
+        .orderBy(sportsFixtureBindings.matchId)
+        .for("update");
+      const receipts = await tx
+        .select({ externalId: sportsSettlementEvidence.externalId })
+        .from(sportsSettlementEvidence)
+        .where(
+          inArray(
+            sportsSettlementEvidence.externalId,
+            Array.from(normalized.fixtureIdSet)
+          )
+        )
+        .orderBy(sportsSettlementEvidence.externalId)
+        .for("update");
       const selection = planNormalized(
         normalized,
         feed,
-        { competitions, teams, memberships, matches },
+        {
+          competitions,
+          teams,
+          memberships,
+          matches,
+          bindings,
+          settledFixtureIds: receipts.map(r => r.externalId),
+        },
         Date.now()
+      );
+      skipped.push(
+        ...selection.rejected.filter(x =>
+          normalized.fixtureIdSet.has(x.fixtureId)
+        )
       );
       if (selection.rows.length === 0) {
         guard();
@@ -899,36 +1025,27 @@ export async function addMatchday(
 
       guard();
       let created = 0;
-      for (const row of selection.rows) {
+      for (const { fixtureId, ...row } of selection.rows) {
         guard();
-        // Never expose a draft early. Re-evaluate distant fixtures on the next poll.
-        if (row.status !== "open" || row.voteDeadlineAt.getTime() <= Date.now())
+        if (
+          row.status !== "open" ||
+          row.voteDeadlineAt.getTime() <= Date.now()
+        ) {
+          skipped.push({
+            fixtureId,
+            reason:
+              row.status === "open" ? "voting-window-closed" : "outside-window",
+          });
           continue;
-        const local = (id: number | null | undefined) =>
-          normalized.mappings.find(
-            x => x.league === config.league && x.localId === id
-          )?.externalId;
-        const item = feed.find(
-          f =>
-            f.competition.code === config.league &&
-            f.homeTeam.id === local(row.homeTeamId) &&
-            f.awayTeam.id === local(row.awayTeamId) &&
-            config.fixtureIds.includes(f.id) &&
-            Date.parse(f.utcDate) === row.matchStartAt?.getTime()
-        );
-        if (!item) throw Error("Ambiguous fixture");
-        const prior = await tx
-          .select({ id: sportsFixtureBindings.matchId })
-          .from(sportsFixtureBindings)
-          .where(eq(sportsFixtureBindings.externalId, item.id))
-          .for("update");
-        if (prior.length) throw Error("Fixture binding changed");
+        }
+        if (!normalized.fixtureIdSet.has(fixtureId))
+          throw Error("Fixture outside approved scope");
         guard();
         const [inserted] = await tx.insert(sportsMatches).values(row);
         guard();
         await tx.insert(sportsFixtureBindings).values({
           matchId: inserted.insertId,
-          externalId: item.id,
+          externalId: fixtureId,
           league: config.league,
           season: config.season,
         });
@@ -938,4 +1055,5 @@ export async function addMatchday(
       return created;
     })
   );
+  return { created: total, skipped };
 }

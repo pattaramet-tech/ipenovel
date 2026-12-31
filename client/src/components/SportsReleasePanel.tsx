@@ -11,6 +11,34 @@ const switches = {
   coupon: "คูปอง",
   shadow: "จำลองจากข้อมูลจริง",
 };
+const skipReasons: Record<string, string> = {
+  competition: "ไม่พบลีกที่เปิดใช้งานเพียงรายการเดียว",
+  "invalid-season": "ลีก ฤดูกาล หรือวันแข่งไม่ตรงกับแผน",
+  "missing-fixture": "ไม่พบรหัสการแข่งขันในข้อมูลล่าสุด",
+  "not-timed": "ยังไม่ยืนยันเวลาแข่ง อาจเลื่อนหรือยกเลิก",
+  "unsupported-round": "ยังไม่รองรับรอบนี้",
+  "invalid-kickoff": "เวลาเริ่มแข่งขันไม่ถูกต้อง",
+  "past-kickoff": "เลยเวลาเริ่มแข่งขัน",
+  "voting-window-closed": "ปิดรับโหวตแล้ว",
+  "outside-window": "รอให้เหลือไม่เกิน 7 วันก่อนแข่ง",
+  "unknown-participants": "ยังไม่ยืนยันทีมที่แข่งขัน",
+  "duplicate-id": "รหัสการแข่งขันซ้ำในข้อมูลจาก API",
+  "duplicate-pair": "พบทีมเหย้าและเยือนชุดเดียวกันหลายครั้งในฤดูกาลนี้",
+  "team-mapping": "ยังจับคู่ทีมกับรหัสจาก API ไม่ได้",
+  "ambiguous-team": "ข้อมูลทีมซ้ำหรือขัดแย้งกัน",
+  "inactive-team": "ทีมไม่เปิดใช้งานหรือข้อมูลไม่ครบ",
+  "missing-membership": "ทีมยังไม่ได้เป็นสมาชิกลีก",
+  "existing-pair": "มีคู่นี้ในฤดูกาลเดียวกันแล้ว คงข้อมูลเดิมไว้",
+  "protected-pair":
+    "เวลาเดิมไม่ชัดเจนหรือคู่เก่ายังไม่สรุป โปรดตรวจสอบก่อนเพิ่ม",
+  "fixture-bound": "รหัสการแข่งขันนี้เชื่อมกับแมตช์เดิมแล้ว",
+  "settled-fixture": "รหัสการแข่งขันนี้มีหลักฐานสรุปผลแล้ว",
+  "binding-conflict":
+    "รหัสเดิมมีทีม เวลาแข่ง หรือลีกและฤดูกาลไม่ตรงกัน โปรดตรวจสอบ",
+  "ambiguous-fixture": "รายการแข่งขันซ้ำในรอบเดียวกัน",
+  "reward-policy": "รางวัลไม่เข้าเงื่อนไขหรือคูปองหมดอายุ",
+  "later-round": "รอเพิ่มในรอบถัดไป",
+};
 export function SportsReleasePanel() {
   const api = trpc.admin.sportsAutomation;
   const query = api.releaseStatus.useQuery(undefined, {
@@ -105,6 +133,21 @@ export function SportsReleasePanel() {
                   </tbody>
                 </table>
               </div>
+              {!!s.view.skipped?.length && (
+                <details open>
+                  <summary>
+                    แมตช์ที่ข้ามในรอบล่าสุด ({s.view.skipped.length} คู่)
+                  </summary>
+                  <ul className="space-y-1 text-sm">
+                    {s.view.skipped.map(x => (
+                      <li key={x.league + "-" + x.fixtureId + "-" + x.reason}>
+                        {x.league} · Fixture {x.fixtureId} ·{" "}
+                        {skipReasons[x.reason] ?? "โปรดตรวจสอบรายการนี้"}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
               <details>
                 <summary>
                   ตัวอย่างผลก่อนดำเนินการ ({s.view.preview.length} คู่)

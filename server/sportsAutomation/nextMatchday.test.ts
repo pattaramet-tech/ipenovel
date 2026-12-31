@@ -11,6 +11,7 @@ import { minute, type Reward } from "./engine";
 import type { Fixture, League } from "./footballData";
 import {
   addMatchday,
+  addMatchdayWithReport,
   planNextMatchday,
   type NextMatchdayConfig,
   type NextMatchdayState,
@@ -528,6 +529,75 @@ describe("planNextMatchday", () => {
     ).toHaveLength(2);
   });
 
+  it("only ignores settled older seasons with an unambiguous kickoff and identity", () => {
+    const old = {
+      id: 55,
+      competitionId: 7,
+      homeTeamId: 11,
+      awayTeamId: 12,
+      status: "settled",
+      matchStartAt: "2025-11-03T12:00:00Z",
+    };
+    const check = (over: Partial<NextMatchdayState> = {}) =>
+      planNextMatchday(
+        config("PL", { fixtureIds: [101] }),
+        [fixture("PL")],
+        state("PL", { matches: [old], ...over }),
+        now
+      );
+    expect(check().rows.map(x => x.fixtureId)).toEqual([101]);
+    for (const matchStartAt of [
+      null,
+      "unknown",
+      "2026-08-01T00:00:00Z",
+      "2027-08-02T00:00:00Z",
+    ]) {
+      expect(check({ matches: [{ ...old, matchStartAt }] }).rows).toHaveLength(
+        0
+      );
+    }
+    for (const status of ["open", "closed", "draft", "cancelled"]) {
+      expect(check({ matches: [{ ...old, status }] }).rejected[0].reason).toBe(
+        "protected-pair"
+      );
+    }
+    const bound = { matchId: 55, externalId: 99, league: "PL", season: 2025 };
+    expect(check({ bindings: [bound] }).rows).toHaveLength(1);
+    for (const b of [
+      { ...bound, season: 2026 },
+      { ...bound, league: "CL" },
+      { ...bound, externalId: 101 },
+    ]) {
+      expect(check({ bindings: [b] }).rejected[0].reason).toBe(
+        "binding-conflict"
+      );
+    }
+    expect(check({ settledFixtureIds: [101] }).rejected[0].reason).toBe(
+      "settled-fixture"
+    );
+  });
+
+  it("rejects a kickoff outside its provider season and absent approved fixtures", () => {
+    const check = (override: Partial<Fixture>) =>
+      planNextMatchday(
+        config("PL", { fixtureIds: [101, 102] }),
+        [fixture("PL", override)],
+        state("PL"),
+        now
+      );
+    for (const utcDate of ["2027-08-01T00:00:00Z", "2026-07-31T23:59:59Z"]) {
+      expect(check({ utcDate }).rejected).toContainEqual({
+        fixtureId: 101,
+        reason: "invalid-season",
+      });
+    }
+    expect(check({ season: { startDate: "2026-02-30" } }).rows).toHaveLength(0);
+    expect(check({}).rejected).toContainEqual({
+      fixtureId: 102,
+      reason: "missing-fixture",
+    });
+  });
+
   it("rejects an existing local pair in the same season regardless of time or status", () => {
     const existing = state("PL", {
       matches: [
@@ -691,6 +761,20 @@ describe("addMatchday transaction", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.useRealTimers();
+  });
+  it("reports only approved skips without exposing the rest of the feed", async () => {
+    const fake = fakeDb(transactionState("PL"));
+    const result = await addMatchdayWithReport(
+      fake.db,
+      config("PL", { fixtureIds: [101] }),
+      [fixture("PL", { status: "POSTPONED" }), fixture("PL", { id: 222 })],
+      () => {}
+    );
+    expect(result).toEqual({
+      created: 0,
+      skipped: [{ fixtureId: 101, reason: "not-timed" }],
+    });
+    expect(fake.mutations()).toBe(0);
   });
   it("rejects an empty domestic write scope", async () => {
     const fake = fakeDb(transactionState("PL"));

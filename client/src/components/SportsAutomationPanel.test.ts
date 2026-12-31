@@ -139,6 +139,16 @@ describe("Admin simulation panel", () => {
             view: {
               at: 0,
               preview: [],
+              skipped:
+                mode === "Live"
+                  ? [
+                      {
+                        league: "PL",
+                        fixtureId: 560694,
+                        reason: "binding-conflict",
+                      },
+                    ]
+                  : [],
               review: [],
               summary: [
                 {
@@ -159,6 +169,11 @@ describe("Admin simulation panel", () => {
       );
       open();
       expect(screen.getByRole("heading").textContent).toContain(mode);
+      if (mode === "Live")
+        expect(
+          screen.getByText(/PL · Fixture 560694 .*โปรดตรวจสอบ/)
+        ).toBeTruthy();
+      else expect(screen.queryByText(/แมตช์ที่ข้าม/)).toBeNull();
       expect(screen.getByText("380")).toBeTruthy();
       expect(screen.getByText("2")).toBeTruthy();
       const stop = screen.getByRole("button", { name: "หยุดฉุกเฉิน" });

@@ -243,6 +243,18 @@ function upcoming(
 }
 
 // This is a copy-on-write simulation. There is no database handle or live reward sink here.
+// Dates alone cannot prove a repeat pairing is new. The old match must be final.
+// Shared by simulation and the locked SQL planner, including short off-seasons.
+export function isEarlierSettlement(
+  status: string | undefined,
+  kickoff: number,
+  seasonStart: number
+) {
+  return (
+    status === "settled" && Number.isFinite(kickoff) && kickoff < seasonStart
+  );
+}
+
 export function simulate(source: Snapshot, feed: Fixture[], policy: Policy) {
   const s = snapshot.parse(source);
   verify(s);
@@ -413,7 +425,13 @@ export function simulate(source: Snapshot, feed: Fixture[], policy: Policy) {
       if (
         !m &&
         candidates.some(
-          x => !x.kickoff || Math.abs(Date.parse(x.kickoff) - kick) < 300 * day
+          x =>
+            !x.kickoff ||
+            !isEarlierSettlement(
+              x.status,
+              Date.parse(x.kickoff),
+              Date.parse(f.season.startDate)
+            )
         )
       ) {
         if (candidates.length === 1) m = candidates[0];
