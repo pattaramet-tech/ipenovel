@@ -631,6 +631,13 @@
       "when": 1795000018000,
       "tag": "0089_sports_settlement_evidence",
       "breakpoints": true
+    },
+    {
+      "idx": 90,
+      "version": "5",
+      "when": 1795000019000,
+      "tag": "0090_sports_fixture_bindings",
+      "breakpoints": true
     }
   ]
 }

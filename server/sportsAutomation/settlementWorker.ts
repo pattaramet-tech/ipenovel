@@ -1,3 +1,4 @@
+import { lockPermit } from "./releaseLock";
 import { runSettlementTransaction } from "./settlementRetry";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { drizzle } from "drizzle-orm/mysql2";
@@ -70,6 +71,55 @@ export function makeSettlementWorker(
   target: () => DB,
   apply: Apply
 ) {
+  return worker(config, target, apply, "ipenovel_test", kind =>
+    assertSettlementGate(process.env, kind)
+  );
+}
+
+import { currentPlan, type Plan } from "./activationGate";
+export function makeDeployedWorker(
+  plan: Plan,
+  league: League,
+  read: FetchSeason,
+  target: () => DB,
+  apply: Apply
+) {
+  const active = currentPlan(plan);
+  if (active.flags.shadow || !active.flags.settle)
+    throw Error("Settlement disabled");
+  const config = {
+    league,
+    season: active.cfg.season,
+    read,
+    mappings: active.cfg.mappings.filter(m => m.league === league),
+    bindings: active.cfg.bindings.filter(b => b.league === league),
+  };
+  return worker(
+    config,
+    target,
+    apply,
+    active.schema,
+    kind => {
+      const { flags } = currentPlan(active);
+      if (
+        flags.shadow ||
+        !flags.settle ||
+        !(kind === "points" ? flags.points : flags.coupon)
+      )
+        throw Error("Settlement disabled");
+    },
+    active.digest
+  );
+}
+
+function worker(
+  config: SettlementConfig,
+  target: () => DB,
+  apply: Apply,
+  schema: string,
+  guard: (kind: Kind) => void,
+  permitDigest?: string
+) {
   const { read, ...data } = config;
   const { league, season, bindings, mappings } = structuredClone(data);
   if (
@@ -95,7 +145,7 @@ export function makeSettlementWorker(
   }
   const enabled = (b: Binding) => {
     try {
-      assertSettlementGate(process.env, b.kind);
+      guard(b.kind);
       return true;
     } catch {
       return false;
@@ -115,11 +165,12 @@ export function makeSettlementWorker(
     if (!fixture || fixture.status !== "FINISHED") return held;
     ensureCurrent(epoch);
     const [identity] = await tx.execute(sql`SELECT DATABASE() AS dbname`);
-    if (
-      (identity as unknown as { dbname: string }[])[0]?.dbname !==
-      "ipenovel_test"
-    )
+    if ((identity as unknown as { dbname: string }[])[0]?.dbname !== schema)
       throw Error("Unexpected database");
+    if (schema !== "ipenovel_test") {
+      if (!permitDigest) throw Error("Missing permit");
+      await lockPermit(tx, permitDigest);
+    }
     // Different processes have independent queues. Even observations take
     // gap locks. Take the same existing sports row first, then the match and
     // reward locks. This prevents cycles between empty reward index ranges.
@@ -132,14 +183,14 @@ export function makeSettlementWorker(
       .for("update");
     if (!anchor) return held;
     ensureCurrent(epoch);
-    assertSettlementGate(process.env, kind);
+    guard(kind);
     const [match] = await tx
       .select()
       .from(sportsMatches)
       .where(eq(sportsMatches.id, matchId))
       .for("update");
     ensureCurrent(epoch);
-    assertSettlementGate(process.env, kind);
+    guard(kind);
     if (
       !match ||
       !match.isActive ||
@@ -151,6 +202,28 @@ export function makeSettlementWorker(
       match.homeTeamId === match.awayTeamId
     )
       return held;
+    if (schema !== "ipenovel_test") {
+      const [bound] =
+        await tx.execute(sql`SELECT matchId,externalId,league,season FROM sportsFixtureBindings
+        WHERE matchId=${matchId} OR externalId=${externalId} FOR UPDATE`);
+      const rows = bound as unknown as {
+        matchId: number;
+        externalId: number;
+        league: string;
+        season: number;
+      }[];
+      if (
+        rows.length > 1 ||
+        rows.some(
+          row =>
+            row.matchId !== matchId ||
+            row.externalId !== externalId ||
+            row.league !== league ||
+            row.season !== season
+        )
+      )
+        return held;
+    }
     const item = fixture;
     if (
       Date.parse(item.utcDate) !== match.matchStartAt.getTime() ||
@@ -349,7 +422,7 @@ export function makeSettlementWorker(
     )
       return held;
     ensureCurrent(epoch);
-    assertSettlementGate(process.env, kind);
+    guard(kind);
     const result = await apply(tx, matchId, action.result);
     if (result.idempotent || result.winnerCount !== action.winners)
       throw Error("Settlement mismatch");
@@ -362,7 +435,7 @@ export function makeSettlementWorker(
     await tx.execute(sql`INSERT INTO sportsSettlementEvidence (matchId,externalId,body,checksum)
       VALUES (${matchId},${externalId},${body},${confirmationDigest(body)})`);
     ensureCurrent(epoch);
-    assertSettlementGate(process.env, kind);
+    guard(kind);
     return {
       outcome: { matchId, state: "settled", winners: result.winnerCount },
     };
@@ -417,7 +490,7 @@ export function makeSettlementWorker(
           tx => check(tx, b, item, epoch, sampled, prior),
           () => {
             ensureCurrent(epoch);
-            assertSettlementGate(process.env, b.kind);
+            guard(b.kind);
           }
         );
         ensureCurrent(epoch);

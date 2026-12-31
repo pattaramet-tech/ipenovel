@@ -36,6 +36,7 @@
   "server/tests/final-regression.test.ts": 26,
   "server/tests/phase1-2.test.ts": 20,
   "server/tests/regression.test.ts": 23,
+  "server/sportsAutomation/nextMatchday.integration.test.ts": 6,
   "server/sportsAutomation/settlementWorker.integration.test.ts": 62,
   "server/wallet-behavior.test.ts": 7,
   "server/wallet-bonus-smoke-test.test.ts": 9,

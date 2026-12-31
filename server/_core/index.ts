@@ -6,6 +6,7 @@ import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { registerOAuthRoutes } from "./oauth";
 import { registerGoogleOAuthRoutes } from "./googleOAuth";
 import { appRouter } from "../routers";
+import { startRelease, stopRelease } from "../sportsAutomation/releaseRuntime";
 import { startLocalSports, stopLocalSports } from "../sportsAutomation/admin";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
@@ -186,11 +187,13 @@ async function startServer() {
   server.on("close", () => unattendedPublishWorker.stop());
   server.on("close", () => pluginTokenSweeper.stop());
   server.on("close", stopLocalSports);
+  server.on("close", stopRelease);
   await startLocalSports().catch(() => {
     console.warn("[sports] Local simulation unavailable");
   });
   server.listen(port, () => {
     console.log(`Server running on http://localhost:${port}/`);
+    startRelease();
     unattendedPublishWorker.start();
     pluginTokenSweeper.start();
     // Check upload service health

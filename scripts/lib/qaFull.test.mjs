@@ -26,7 +26,7 @@ function input() {
   });
   const tests = repeated.map(f => suite(f, financial[f]));
   const n = 647 - dbCases.length - repeated.length;
-  const required = 8637 - Object.values({ ...financial, ...legacy, ...scratch }).reduce((a,b) => a+b,0) + 148 + pinned.length;
+  const required = 8637 - Object.values({ ...financial, ...legacy, ...scratch }).reduce((a,b) => a+b,0) + 154 + pinned.length;
   for (let i = 0; i < n; i++) tests.push(suite("server/u" + i + ".test.ts", i ? 1 : required - n + 1));
   const total = tests.reduce((a,t) => a + t.assertionResults.length, 0);
   const unit = { exit: 0, report: {
@@ -40,7 +40,7 @@ function input() {
 
 test("count the 647 files with all original and added cases exactly once and keep integration separate", () => {
   const r = evaluateFull(input());
-  assert.deepEqual([r.ok, r.total, r.files, r.extra], [true, 8637, 647, 210]);
+  assert.deepEqual([r.ok, r.total, r.files, r.extra], [true, 8637, 647, 216]);
 });
 for (const [name, mutate] of [
   ["replaced settlement scenario", p => sports(p)[0].name = "unrelated"],

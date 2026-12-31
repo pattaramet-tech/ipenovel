@@ -32,7 +32,7 @@ export function literalPasses(file, source) {
 
 const settlement = "server/sportsAutomation/settlementWorker.integration.test.ts";
 const pinned = inventory("qaSettlementCases.json");
-if (pinned.length < 62 || new Set(pinned).size !== pinned.length ||
+if (financial["server/sportsAutomation/nextMatchday.integration.test.ts"] !== 6 || pinned.length < 62 || new Set(pinned).size !== pinned.length ||
     pinned.some(name => typeof name !== "string" || !name.trim()) ||
     !Object.hasOwn(financial, settlement) || financial[settlement] < pinned.length) {
   throw Error("Missing or inconsistent settlement inventory");
@@ -124,7 +124,7 @@ export function evaluateFull({ root, engine, unit, projects, snapshotText, readS
     snapshotText, root, reportText: JSON.stringify(report),
     exit: { status: report.success ? 0 : 1, signal: null, error: null },
   });
-  if (report.numTotalTests < 8637 || files.size < 647 || extra < 148 + pinned.length) blocking.push("inventory floor");
+  if (report.numTotalTests < 8637 || files.size < 647 || extra < 154 + pinned.length) blocking.push("inventory floor");
   if (report.numPassedTests !== report.numTotalTests || report.numFailedTests || report.numPendingTests || report.numTodoTests) blocking.push("non-passing cases");
   return { engine, ok: result.ok && blocking.length === 0, blocking, literalChecks, extra, files: files.size,
     total: report.numTotalTests, passed: report.numPassedTests, failed: report.numFailedTests,

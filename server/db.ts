@@ -181,6 +181,8 @@ import {
  */
 export const DAILY_CHECKIN_POINTS_REFERENCE_TYPE = "daily_checkin";
 
+import { databaseIdentityFingerprint as sportsFingerprint } from "../scripts/lib/databaseIdentity.mjs";
+let sportsDbIdentity: string | undefined;
 let _db: ReturnType<typeof drizzle> | null = null;
 
 // Test-only dependency-injection hook - lets integration test setup point
@@ -204,6 +206,11 @@ export async function getDb() {
   if (!_db && process.env.DATABASE_URL) {
     try {
       _db = drizzle(process.env.DATABASE_URL);
+      try {
+        sportsDbIdentity = sportsFingerprint(process.env.DATABASE_URL);
+      } catch {
+        sportsDbIdentity = undefined;
+      }
     } catch (error) {
       console.warn("[Database] Failed to connect:", safeErrorSummary(error));
       _db = null;
@@ -7424,6 +7431,64 @@ export function createSportsSettlementWorker(config: SettlementConfig) {
     if (!_dbOverrideForTests) throw Error("Isolated sports database required");
     return _dbOverrideForTests;
   }, settleLockedSportsMatch);
+}
+
+// The local factory above always requires the isolated test override.
+export async function deployedSportsDatabase(
+  plan: import("./sportsAutomation/activationGate").Plan,
+) {
+  const { currentPlan } = await import("./sportsAutomation/activationGate");
+  const active = currentPlan(plan);
+  const db = await getDb();
+  if (
+    !db ||
+    _dbOverrideForTests ||
+    db !== _db ||
+    active.identity !== sportsDbIdentity
+  )
+    throw Error("Sports pool mismatch");
+  return db;
+}
+
+export async function deployedSportsWorker(
+  plan: import("./sportsAutomation/activationGate").Plan,
+  league: SettlementConfig["league"],
+  read: SettlementConfig["read"],
+) {
+  const db = await deployedSportsDatabase(plan);
+  const { makeDeployedWorker } =
+    await import("./sportsAutomation/settlementWorker");
+  return makeDeployedWorker(
+    plan,
+    league,
+    read,
+    () => {
+      if (_dbOverrideForTests || _db !== db) throw Error("Sports pool changed");
+      return db;
+    },
+    settleLockedSportsMatch,
+  );
+}
+
+export async function revokeSportsPermit() {
+  const env = process.env;
+  const identity = env.PRODUCTION_DB_FINGERPRINT?.trim().toLowerCase();
+  const url = env.DATABASE_URL;
+  if (
+    env.NODE_ENV !== "production" ||
+    env.DEPLOYMENT_ENVIRONMENT !== "production" ||
+    env.TEST_DATABASE_URL !== undefined ||
+    !identity ||
+    !url ||
+    identity === env.PRODUCTION_STAGING_DB_FINGERPRINT?.trim().toLowerCase() ||
+    sportsFingerprint(url) !== identity
+  )
+    throw Error("Unverified stop target");
+  const db = await getDb();
+  if (!db || _dbOverrideForTests || db !== _db || sportsDbIdentity !== identity)
+    throw Error("Wrong stop target");
+  const { stopPermit } = await import("./sportsAutomation/releaseLock");
+  await stopPermit(db, new URL(url).pathname.slice(1));
 }
 
 // Both callers own a transaction and a SELECT ... FOR UPDATE lock on this match.
