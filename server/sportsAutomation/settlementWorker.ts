@@ -1,3 +1,4 @@
+import { runSettlementTransaction } from "./settlementRetry";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { drizzle } from "drizzle-orm/mysql2";
 import {
@@ -395,8 +396,16 @@ export function makeSettlementWorker(
           outcomes.push({ matchId: b.matchId, state: "held" });
           continue;
         }
-        const { outcome, next } = await db.transaction(tx =>
-          check(tx, b, item, epoch, sampled, prior)
+        const { outcome, next } = await runSettlementTransaction<
+          Tx,
+          Awaited<ReturnType<typeof check>>
+        >(
+          body => db.transaction(body),
+          tx => check(tx, b, item, epoch, sampled, prior),
+          () => {
+            ensureCurrent(epoch);
+            assertSettlementGate(process.env, b.kind);
+          }
         );
         ensureCurrent(epoch);
         if (next) seen.set(b.matchId, next);

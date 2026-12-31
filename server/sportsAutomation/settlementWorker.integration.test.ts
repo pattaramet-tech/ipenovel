@@ -142,9 +142,11 @@ async function setup(
     competitionType: "league",
   });
   competitions.push(c.id);
+  const pair: number[] = [];
   for (const name of ["Home", "Away"]) {
     const t = await app.createSportsTeam({ code: uniqueTestTag("team"), name });
     teams.push(t.id);
+    pair.push(t.id);
     await app.setSportsCompetitionTeamMembership({
       competitionId: c.id,
       teamId: t.id,
@@ -153,8 +155,8 @@ async function setup(
   }
   const [ins] = await db.insert(sportsMatches).values({
     competitionId: c.id,
-    homeTeamId: teams[0],
-    awayTeamId: teams[1],
+    homeTeamId: pair[0],
+    awayTeamId: pair[1],
     homeTeamName: "Home",
     awayTeamName: "Away",
     title: "Local automatic settlement",
@@ -228,7 +230,7 @@ async function setup(
     read,
     league,
     season,
-    mappings: teams.map((localId, i) => ({
+    mappings: pair.map((localId, i) => ({
       league,
       localId,
       externalId: [57, 61][i],
@@ -639,6 +641,79 @@ describe("automatic sports settlement on disposable SQL", () => {
       expect(await inspect()).toEqual(paid);
     }
   );
+  it("settles six different leagues on the same tick without partial grants", async () => {
+    const cases = [];
+    for (const [i, league] of leagues.entries()) {
+      cases.push(await setup(i % 2 ? "coupon" : "points", league, 950000 + i));
+    }
+    const baseline = await moneyFingerprint();
+    const tick = async () =>
+      (await Promise.all(cases.map(x => x.poll()))).flat();
+    expect((await tick()).map(x => x.state)).toEqual(Array(6).fill("observed"));
+    cases[5].advance();
+    expect(await tick()).toEqual(
+      cases.map(x => ({ matchId: x.id, state: "settled", winners: 1 }))
+    );
+    cases[5].advance();
+    expect((await tick()).map(x => x.state)).toEqual(
+      Array(6).fill("already-settled")
+    );
+    for (const { inspect } of cases) {
+      const s = await inspect();
+      expect(s.money).toBe(baseline);
+      expect(s.proof).toHaveLength(1);
+      expect(s.rewards).toHaveLength(1);
+      expect(s.rewards[0].userId).toBe(
+        s.ballots.find(v => v.prediction === "home_win")!.userId
+      );
+      expect(s.issued).toHaveLength(3);
+      expect(s.points).toHaveLength(3);
+    }
+  }, 60000);
+
+  it.each(["points", "coupon"] as const)(
+    "rechecks under lock after a deadlock writing %s evidence",
+    async kind => {
+      const { poll, advance, inspect, db } = await setup(kind);
+      await poll();
+      advance();
+      const before = await inspect();
+      const run = db.transaction.bind(db);
+      let injected = false;
+      const calls = vi.spyOn(db, "transaction").mockImplementationOnce(fn =>
+        run(async tx => {
+          const execute = tx.execute.bind(tx);
+          vi.spyOn(tx, "execute").mockImplementation(async query => {
+            if (
+              typeof query !== "string" &&
+              /^INSERT INTO sportsSettlementEvidence/i.test(
+                new MySqlDialect().sqlToQuery(query.getSQL()).sql
+              )
+            ) {
+              injected = true;
+              throw Object.assign(Error("deadlock victim"), {
+                errno: 1213,
+                code: "ER_LOCK_DEADLOCK",
+                sqlState: "40001",
+              });
+            }
+            return execute(query);
+          });
+          return fn(tx);
+        })
+      );
+      expect((await poll())[0]).toMatchObject({ state: "settled", winners: 2 });
+      expect(injected).toBe(true);
+      expect(calls).toHaveBeenCalledTimes(2);
+      const paid = await inspect();
+      expect(paid.money).toEqual(before.money);
+      expect(paid.proof).toHaveLength(1);
+      expect(paid.rewards).toHaveLength(2);
+      expect(paid.points).toHaveLength(kind === "points" ? 2 : 0);
+      expect(paid.issued).toHaveLength(kind === "coupon" ? 2 : 0);
+    }
+  );
+
   it("shares the lock and unique ledger with concurrent manual settlement", async () => {
     const { id, poll, advance, inspect } = await setup();
     await poll();
