@@ -1,5 +1,6 @@
 {
   "server/services/orderService.test.ts": 18,
+  "server/_core/shutdown.integration.test.ts": 3,
   "server/admin-orders.test.ts": 35,
   "server/adminSessionSlots.integration.test.ts": 11,
   "server/approval-metadata.test.ts": 14,

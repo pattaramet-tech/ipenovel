@@ -10,6 +10,7 @@ import {
 } from '@shared/const';
 import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
+import { pendingProcedures } from "./shutdown";
 import type { TrpcContext } from "./context";
 import { safeErrorSummary } from "../../scripts/lib/safeErrorSummary.mjs";
 import {
@@ -183,7 +184,8 @@ const t = initTRPC.context<TrpcContext>().create({
 });
 
 export const router = t.router;
-export const publicProcedure = t.procedure;
+const trackedProcedure = t.procedure.use(({ next }) => pendingProcedures.run(() => next()));
+export const publicProcedure = trackedProcedure;
 
 const requireUser = t.middleware(async opts => {
   const { ctx, next } = opts;
@@ -273,12 +275,12 @@ const requireSessionSlotResolved = t.middleware(async opts => {
   return next();
 });
 
-export const authenticatedProcedure = t.procedure
+export const authenticatedProcedure = trackedProcedure
   .use(requireUser)
   .use(requireSessionSlotResolved);
 
 // Allowlist chain: identical auth (requireUser) WITHOUT the pending gate.
-export const sessionSelfProcedure = t.procedure.use(requireUser);
+export const sessionSelfProcedure = trackedProcedure.use(requireUser);
 
 const requireAccountMergeSessionCurrent = t.middleware(async opts => {
   const { ctx, next } = opts;

@@ -1,5 +1,7 @@
 import "dotenv/config";
 import express from "express";
+import { createShutdown } from "./shutdown";
+import { closeServerDatabase } from "../db";
 import { createServer } from "http";
 import net from "net";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
@@ -112,6 +114,8 @@ async function startServer() {
   // never be true even when the client is genuinely on HTTPS.
   app.set("trust proxy", 1);
   const server = createServer(app);
+  const shutdown = createShutdown(server, closeServerDatabase);
+  app.use(shutdown.gate);
   // Coolify liveness/readiness probes - registered immediately after `trust
   // proxy` and before every other middleware/route below (canonical domain
   // redirect, body parsers, OAuth, tRPC, static SPA fallback) so a health
@@ -192,6 +196,7 @@ async function startServer() {
     console.warn("[sports] Local simulation unavailable");
   });
   server.listen(port, () => {
+    shutdown.listenForSignals();
     console.log(`Server running on http://localhost:${port}/`);
     startRelease();
     unattendedPublishWorker.start();

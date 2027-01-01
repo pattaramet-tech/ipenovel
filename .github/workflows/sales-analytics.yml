@@ -99,6 +99,11 @@ jobs:
             sales-history-benchmark-*.json
           if-no-files-found: ignore
       - run: pnpm test:db:prepare
+      # Run fixed-date, zero-receipt assertions before other suites seed orders at wall-clock time.
+      - name: Financial analytics on the clean SQL baseline
+        run: >-
+          pnpm exec vitest run -c vitest.integration.config.ts
+          server/services/financialAnalytics.integration.test.ts
       - name: Campaign and account merge qualification
         run: >-
           pnpm exec vitest run -c vitest.integration.config.ts
@@ -109,7 +114,6 @@ jobs:
       - name: Financial reconciliation and authorization regressions
         run: >-
           pnpm exec vitest run -c vitest.integration.config.ts
-          server/services/financialAnalytics.integration.test.ts
           server/analytics-top-selling.integration.test.ts
           server/couponOwnership.integration.test.ts
           server/notifications/s6PurchaseOrderRealDb.integration.test.ts
