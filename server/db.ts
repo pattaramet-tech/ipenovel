@@ -201,6 +201,17 @@ export function __setDbForTests(db: ReturnType<typeof drizzle> | null): void {
   _dbOverrideForTests = db;
 }
 
+/** Only the HTTP process owns this pool. Do not open a connection on shutdown. */
+export async function closeServerDatabase(): Promise<void> {
+  const pool = (_db as { $client?: import("mysql2").Pool } | null)?.$client;
+  if (!pool) return;
+  await new Promise<void>((resolve, reject) => {
+    pool.end(error => error ? reject(error) : resolve());
+  });
+  _db = null;
+  sportsDbIdentity = undefined;
+}
+
 export async function getDb() {
   if (_dbOverrideForTests) return _dbOverrideForTests;
   if (!_db && process.env.DATABASE_URL) {

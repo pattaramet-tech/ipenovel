@@ -8,6 +8,8 @@ const matchday = "server/sportsAutomation/nextMatchday.integration.test.ts";
 const matchdayCases = inventory("qaMatchdayCases.json");
 const settlement = "server/sportsAutomation/settlementWorker.integration.test.ts";
 const pinned = inventory("qaSettlementCases.json");
+const shutdown = "server/_core/shutdown.integration.test.ts";
+const shutdownCases = ["commit", "rollback", "disconnect"].map(mode => "graceful shutdown during SQL " + mode);
 const voteStats = "server/sportsAutomation/voteStats.integration.test.ts";
 const sports = p => p.projects.financial.report.results.find(s => s.file === settlement).cases;
 function input() {
@@ -17,6 +19,7 @@ function input() {
   for (const [project, inventory] of Object.entries({ financial, legacy, scratch })) {
     const results = Object.entries(inventory).map(([file, n]) => ({
       file, status: "passed", setupFailed: false, cases: file === settlement ? testCases(n).map((t, i) => ({ ...t, name: pinned[i] })) :
+        file === shutdown ? testCases(n).map((t, i) => ({ ...t, name: shutdownCases[i] })) :
         file === matchday ? testCases(n).map((t, i) => ({ ...t, name: matchdayCases[i] })) : testCases(n),
     }));
     projects[project] = { exit: 0, report: {
@@ -30,7 +33,7 @@ function input() {
   });
   const tests = repeated.map(f => suite(f, financial[f]));
   const n = 647 - dbCases.length - repeated.length;
-  const required = 8637 - Object.values({ ...financial, ...legacy, ...scratch }).reduce((a,b) => a+b,0) + 148 + matchdayCases.length + pinned.length + financial[voteStats];
+  const required = 8637 - Object.values({ ...financial, ...legacy, ...scratch }).reduce((a,b) => a+b,0) + 148 + matchdayCases.length + pinned.length + financial[voteStats] + shutdownCases.length;
   for (let i = 0; i < n; i++) tests.push(suite("server/u" + i + ".test.ts", i ? 1 : required - n + 1));
   const total = tests.reduce((a,t) => a + t.assertionResults.length, 0);
   const unit = { exit: 0, report: {
@@ -44,12 +47,13 @@ function input() {
 
 test("count the 647 files with all original and added cases exactly once and keep integration separate", () => {
   const r = evaluateFull(input());
-  assert.deepEqual([r.ok, r.total, r.files, r.extra], [true, 8637, 647, 223]);
+  assert.deepEqual([r.ok, r.total, r.files, r.extra], [true, 8637, 647, 226]);
 });
 for (const [name, mutate] of [
   ["replaced cross-season league", p => p.projects.financial.report.results.find(s => s.file === matchday).cases.at(-1).name = "unrelated"],
   ["replaced settlement scenario", p => sports(p)[0].name = "unrelated"],
   ["duplicate settlement title", p => sports(p)[1].name = sports(p)[0].name],
+  ["replaced shutdown case", p => p.projects.financial.report.results.find(s => s.file === shutdown).cases[0].name = "other"],
   ["missing engine result", p => delete p.projects.legacy],
   ["wrong engine", p => p.projects.scratch.report.engine = "mariadb"],
   ["missing vote stats suite", p => { const db = p.projects.financial.report; db.results = db.results.filter(s => s.file !== voteStats); db.total -= financial[voteStats]; }],
@@ -58,6 +62,7 @@ for (const [name, mutate] of [
   ["mismatched repeated title", p => p.unit.report.testResults[0].assertionResults[0].fullName = "new"],
 ]) test(name, () => { const p = input(); mutate(p); assert.throws(() => evaluateFull(p)); });
 for (const [name, mutate] of [
+  ["skipped shutdown case", p => p.projects.financial.report.results.find(s => s.file === shutdown).cases[1].status = "skipped"],
   ["skipped vote stats", p => p.projects.financial.report.results.find(s => s.file === voteStats).cases[0].status = "skipped"],
   ["skipped child process case", p => sports(p).at(-1).status = "skipped"],
   ["settlement case without assertions", p => sports(p)[0].assertions = 0],
