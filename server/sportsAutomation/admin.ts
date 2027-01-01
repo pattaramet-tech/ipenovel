@@ -1,3 +1,4 @@
+import { voteStatsRouter } from "./voteStats";
 import { releaseStatus, emergencyRelease } from "./releaseRuntime";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
@@ -138,6 +139,7 @@ export function buildMonitorRouter(get: () => Monitor | undefined) {
     }
   }
   return router({
+    voteStats: voteStatsRouter(() => get()?.statsTrial() ?? null),
     releaseStatus: adminProcedure.query(() => releaseStatus()),
     stopRelease: adminProcedure.mutation(async () => {
       try {

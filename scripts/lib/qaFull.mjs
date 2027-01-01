@@ -42,6 +42,8 @@ if (financial[matchday] !== matchdayCases.length || matchdayCases.length < 12 ||
   throw Error("Missing or inconsistent settlement inventory");
 }
 
+const voteStats = "server/sportsAutomation/voteStats.integration.test.ts";
+if (!Number.isSafeInteger(financial[voteStats]) || financial[voteStats] < 1) throw Error("Missing vote stats inventory");
 const plans = { financial, legacy, scratch };
 const pathOf = (root, name) => relative(root, name).replaceAll("\\", "/");
 const names = suite => suite.assertionResults.map(t => t.fullName).sort();
@@ -133,7 +135,7 @@ export function evaluateFull({ root, engine, unit, projects, snapshotText, readS
     snapshotText, root, reportText: JSON.stringify(report),
     exit: { status: report.success ? 0 : 1, signal: null, error: null },
   });
-  if (report.numTotalTests < 8637 || files.size < 647 || extra < 148 + matchdayCases.length + pinned.length) blocking.push("inventory floor");
+  if (report.numTotalTests < 8637 || files.size < 647 || extra < 148 + matchdayCases.length + pinned.length + financial[voteStats]) blocking.push("inventory floor");
   if (report.numPassedTests !== report.numTotalTests || report.numFailedTests || report.numPendingTests || report.numTodoTests) blocking.push("non-passing cases");
   return { engine, ok: result.ok && blocking.length === 0, blocking, literalChecks, extra, files: files.size,
     total: report.numTotalTests, passed: report.numPassedTests, failed: report.numFailedTests,

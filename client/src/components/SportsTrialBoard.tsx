@@ -1,3 +1,4 @@
+import { SportsFixtures, stageLabel } from "./SportsFixtures";
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
@@ -27,6 +28,8 @@ type Board = {
     id: number;
     league: string;
     day: number | null;
+    leg?: number | null;
+    stage?: string | null;
     home: string;
     away: string;
     kick: string;
@@ -126,20 +129,21 @@ export function SportsTrialBoard({
   onActivate,
   busy,
 }: SportsTrialBoardProps) {
+  const [now, tick] = useState(Date.now);
+  useEffect(() => {
+    if (admin) return;
+    const t = window.setInterval(() => tick(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [admin]);
   const [league, setLeague] = useState("all");
   const [day, setDay] = useState("all");
   const [tab, setTab] = useState<"all" | "mine" | "rewards">("all");
   const [page, setPage] = useState(0);
-  const [pending, setPending] = useState<{
-    id: number;
-    pick: Prediction;
-  } | null>(null);
   const [openLeagues, setOpenLeagues] = useState<string[]>([]);
   const [confirmActivate, setConfirmActivate] = useState(false);
 
   useEffect(() => {
     setConfirmActivate(false);
-    setPending(null);
   }, [
     board.version,
     board.stale,
@@ -152,18 +156,25 @@ export function SportsTrialBoard({
   ]);
   const locked = busy || board.stale || board.halted;
 
+  const round = (row: Board["rows"][number]) =>
+    stageLabel({
+      ...row,
+      leagueCode: row.league,
+      kickoff: row.kick,
+      open: false,
+    });
   const days = Array.from(
     new Set(
       board.rows
         .filter(r => league === "all" || r.league === league)
-        .map(r => r.day)
-        .filter((d): d is number => d !== null)
+        .map(round)
+        .filter(Boolean)
     )
-  ).sort((a, b) => a - b);
+  ).sort((a, b) => a.localeCompare(b, "th", { numeric: true }));
 
   const filtered = board.rows.filter(r => {
     if (league !== "all" && r.league !== league) return false;
-    if (day !== "all" && String(r.day ?? "") !== day) return false;
+    if (day !== "all" && round(r) !== day) return false;
     if (tab === "mine" && !r.prediction) return false;
     if (tab === "rewards" && !r.reward) return false;
     return true;
@@ -214,10 +225,10 @@ export function SportsTrialBoard({
       prev.includes(code) ? prev.filter(c => c !== code) : [...prev, code]
     );
 
-  return (
-    <section className="mx-auto w-full min-w-0 max-w-6xl space-y-4 rounded-2xl bg-slate-950 p-3 text-slate-100 sm:p-4">
+  const banner = (
+    <>
       {/* แบนเนอร์กำกับชัดเจนว่าเป็นการจำลอง */}
-      <div className="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-200 ring-1 ring-amber-500/20">
+      <div className="flex items-center gap-2 rounded-lg border border-amber-500/40 px-3 py-2 text-amber-950 dark:text-amber-200 bg-amber-100 dark:bg-amber-950 ring-1 ring-amber-500/20">
         <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden />
         <p className="text-xs font-semibold sm:text-sm">
           Simulation · ใช้โปรแกรมแข่งจาก Football-Data.org
@@ -226,7 +237,7 @@ export function SportsTrialBoard({
       </div>
 
       {/* ส่วนหัวกระดาน */}
-      <header className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-3 sm:p-4">
+      <header className="rounded-xl border border-slate-700/60 bg-slate-900 text-slate-100 p-3 sm:p-4">
         <div className="flex flex-wrap items-center gap-2">
           <Trophy className="h-5 w-5 text-sky-400" aria-hidden />
           <h2 className="text-base font-bold sm:text-lg">
@@ -249,7 +260,7 @@ export function SportsTrialBoard({
             </span>
           )}
         </div>
-        <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-400">
+        <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-300">
           <span className="inline-flex items-center gap-1">
             <Clock className="h-3.5 w-3.5" aria-hidden />
             อัปเดต {bangkok(board.updated)} (เวลากรุงเทพฯ) · รอบข้อมูล v
@@ -275,7 +286,51 @@ export function SportsTrialBoard({
           </div>
         )}
       </header>
-
+    </>
+  );
+  if (!admin)
+    return (
+      <section className="mx-auto w-full min-w-0 max-w-6xl space-y-4 rounded-2xl bg-background pt-3 text-foreground sm:p-4">
+        {banner}
+        <SportsFixtures
+          sim
+          busy={busy}
+          key={String(board.halted || board.stale || !board.active)}
+          version={board.version}
+          now={now}
+          onPick={(id, pick) => {
+            const r = board.rows.find(x => x.id === id);
+            if (r && canVote(r) && !busy) onVote?.(id, pick);
+          }}
+          rows={board.rows.map(r => ({
+            ...r,
+            leagueCode: r.league,
+            league: leagueNames[r.league] ?? r.league,
+            kickoff: r.kick,
+            deadline: Number.isFinite(Date.parse(r.kick))
+              ? new Date(Date.parse(r.kick) - 1800000).toISOString()
+              : undefined,
+            open: canVote(r),
+            won:
+              r.status === "settled" &&
+              !!r.prediction &&
+              r.prediction === r.result,
+            lost:
+              r.status === "settled" &&
+              !!r.result &&
+              !!r.prediction &&
+              r.prediction !== r.result,
+            lockReason:
+              r.status === "open" && (board.stale || board.halted)
+                ? "พักโหวต"
+                : undefined,
+          }))}
+        />
+      </section>
+    );
+  return (
+    <section className="mx-auto w-full min-w-0 max-w-6xl space-y-4 rounded-2xl bg-slate-950 p-3 text-slate-100 sm:p-4">
+      {banner}
       {/* ตัวกรอง */}
       <div className="flex flex-wrap items-center gap-2">
         <label className="sr-only" htmlFor="stb-league">
@@ -316,10 +371,10 @@ export function SportsTrialBoard({
           value={day}
           onChange={e => pickDay(e.target.value)}
         >
-          <option value="all">ทุกรอบ</option>
+          <option value="all">ทุกนัด</option>
           {days.map(d => (
             <option key={d} value={String(d)}>
-              รอบ {d}
+              {d}
             </option>
           ))}
         </select>
@@ -507,7 +562,6 @@ export function SportsTrialBoard({
       ) : (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
           {slice.map(row => {
-            const votable = canVote(row);
             const validKick = Number.isFinite(Date.parse(row.kick));
             const displayStatus =
               row.status !== "open"
@@ -524,7 +578,7 @@ export function SportsTrialBoard({
                           !board.active
                         ? "paused"
                         : "open";
-            const confirming = pending !== null && pending.id === row.id;
+
             return (
               <article
                 key={row.id}
@@ -532,8 +586,7 @@ export function SportsTrialBoard({
               >
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="rounded-full bg-slate-800 px-2 py-0.5 text-slate-300 ring-1 ring-slate-600">
-                    {leagueNames[row.league] ?? row.league}
-                    {row.day !== null ? ` · รอบ ${row.day}` : ""}
+                    {leagueNames[row.league] ?? row.league} {round(row)}
                   </span>
                   <span
                     className={`rounded-full px-2 py-0.5 font-semibold ring-1 ${
@@ -603,7 +656,7 @@ export function SportsTrialBoard({
                         น.
                       </p>
                     )}
-                    {votable && <p>เลือกผลด้านล่าง แล้วกดยืนยัน</p>}
+
                     {displayStatus === "paused" && (
                       <p>
                         {board.halted
@@ -652,71 +705,6 @@ export function SportsTrialBoard({
                       <p className="text-emerald-300">
                         รางวัลจำลอง: {row.reward}
                       </p>
-                    )}
-                  </div>
-                )}
-                {votable && (
-                  <div className="space-y-2 border-t border-slate-700/60 pt-2">
-                    {!confirming ? (
-                      <div className="grid grid-cols-3 gap-1.5">
-                        {(["home_win", "away_win", "draw"] as const).map(
-                          pick => (
-                            <button
-                              key={pick}
-                              type="button"
-                              className="min-h-10 rounded-md bg-slate-800 px-1 py-1.5 text-center font-semibold text-slate-200 ring-1 ring-slate-600 transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
-                              disabled={busy}
-                              onClick={() => setPending({ id: row.id, pick })}
-                            >
-                              {predictionLabels[pick]}
-                            </button>
-                          )
-                        )}
-                      </div>
-                    ) : (
-                      <div className="space-y-1.5 rounded-md bg-slate-800/70 p-2 ring-1 ring-slate-600">
-                        <p className="text-slate-200">
-                          ยืนยันโหวต{" "}
-                          <span className="font-semibold text-sky-300">
-                            {predictionLabels[pending.pick]}
-                          </span>{" "}
-                          สำหรับ {row.home} vs {row.away}? (จำลอง ไม่มีผลจริง)
-                        </p>
-                        <div className="flex gap-1.5">
-                          <button
-                            type="button"
-                            className="inline-flex flex-1 items-center justify-center gap-1 rounded-md bg-emerald-600 px-2 py-1.5 font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
-                            disabled={busy}
-                            onClick={() => {
-                              if (!canVote(row) || busy) return;
-                              const pick = pending.pick;
-                              setPending(null);
-                              onVote?.(row.id, pick);
-                            }}
-                          >
-                            {busy ? (
-                              <Loader2
-                                className="h-3.5 w-3.5 animate-spin"
-                                aria-hidden
-                              />
-                            ) : (
-                              <CheckCircle2
-                                className="h-3.5 w-3.5"
-                                aria-hidden
-                              />
-                            )}
-                            ยืนยัน
-                          </button>
-                          <button
-                            type="button"
-                            className="rounded-md px-2 py-1.5 font-semibold text-slate-300 ring-1 ring-slate-600 transition hover:bg-slate-700/60"
-                            disabled={busy}
-                            onClick={() => setPending(null)}
-                          >
-                            ยกเลิก
-                          </button>
-                        </div>
-                      </div>
                     )}
                   </div>
                 )}

@@ -1,8 +1,9 @@
+import { SportsFixtures } from "@/components/SportsFixtures";
 import { SportsLogo } from "@/components/SportsLogo";
 import {
-  competitionKey, competitionLabel, displayBangkokTime, isVotingOpen,
-  predictionLabel, scheduleLabels, scheduleOrder, scheduleSections, scheduleState,
-  type ScheduleState, type SportsPrediction,
+  competitionKey, competitionLabel, isVotingOpen,
+  scheduleLabels, scheduleOrder, scheduleSections,
+  type ScheduleState,
 } from "@/lib/sportsVotePresentation";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { Button } from "@/components/ui/button";
@@ -11,11 +12,11 @@ import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { trpc } from "@/lib/trpc";
 import { useLocation } from "wouter";
-import { Trophy, Gift, Clock, Coins, Copy, AlertCircle } from "lucide-react";
+import { Trophy, Gift, Coins, Copy, AlertCircle } from "lucide-react";
 import { toast } from "sonner";
 import { useLanguage } from "@/contexts/LanguageContext";
 import { useState, useEffect } from "react";
-import { formatDateThai, getCountdownText } from "@/lib/utils";
+import { formatDateThai } from "@/lib/utils";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -42,27 +43,21 @@ const rewardStatusConfig: Record<string, { text: string; color: string; badgeVar
   void: { text: "sports.voided", color: "bg-red-50", badgeVariant: "destructive" },
 };
 
-const sportStatusMap: Record<string, string> = {
-  open: "sports.open",
-  closed: "sports.closed",
-  pending: "sports.pending",
-  won: "sports.won",
-  lost: "sports.lost",
-  settled: "sports.settled",
-  cancelled: "sports.cancelled",
-  draft: "sports.draft",
-};
+function iso(value: string | Date | null | undefined) {
+  const ms = value ? new Date(value).getTime() : NaN;
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
 
-function getSportStatusLabel(t: any, status?: string): string {
-  if (!status) return "-";
-  return t(sportStatusMap[status] || status);
+function acceptsVote(match: Parameters<typeof isVotingOpen>[0], now: number) {
+  const kickoff = iso(match.matchStartAt);
+  return !!kickoff && Date.parse(kickoff) > now && isVotingOpen(match, now);
 }
 
 function rewardText(match: any): string {
-  if (match.rewardKind === "points") return `${Number(match.rewardPointsAmount || 0).toFixed(2)} pts`;
+  if (match.rewardKind === "points") return `${Number(match.rewardPointsAmount || 0).toFixed(2)} คะแนน`;
   const value = Number(match.rewardDiscountValue || 0);
-  if (match.rewardDiscountType === "percentage") return `${value}% coupon`;
-  return `฿${value.toFixed(2)} coupon`;
+  if (match.rewardDiscountType === "percentage") return `คูปอง ${value}%`;
+  return `คูปอง ${value.toFixed(2)} บาท`;
 }
 
 import { TrialPage } from "@/components/SportsTrial";
@@ -115,7 +110,7 @@ function LiveSportsVotesPage() {
 
   if (!isAuthenticated) {
     return (
-      <div className="min-h-screen bg-slate-50 py-8">
+      <div className="min-h-screen bg-background text-foreground py-8">
         <div className="container mx-auto px-4 max-w-xl">
           <Card>
             <CardContent className="pt-6 text-center">{t("common.pleaseSignIn")}</CardContent>
@@ -143,7 +138,7 @@ function LiveSportsVotesPage() {
   const visibleError = activeTab === "rewards" ? rewardsError : matchesError;
 
   const handleVoteClick = (match: any, prediction: string) => {
-    if (!isVotingOpen(match, Date.now()) || match.myVote) {
+    if (!acceptsVote(match, Date.now()) || match.myVote) {
       toast.error(t("sports.closedForVoting"));
       return;
     }
@@ -163,7 +158,19 @@ function LiveSportsVotesPage() {
   };
 
   const confirmVote = () => {
-    if (!confirmVoteData) return;
+    if (!confirmVoteData || voteMutation.isPending) return;
+    const current = visibleMatches.find(m => m.id === confirmVoteData.matchId);
+    if (
+      !current || current.myVote || !acceptsVote(current, Date.now()) ||
+      Number(current.voteCostPoints) !== Number(confirmVoteData.cost) ||
+      Number(current.voteCostPoints) > pointBalance ||
+      current.homeTeamName !== confirmVoteData.homeTeam ||
+      current.awayTeamName !== confirmVoteData.awayTeam
+    ) {
+      setConfirmVoteData(null);
+      toast.error("ข้อมูลเปลี่ยนแล้ว กรุณาตรวจสอบอีกครั้ง");
+      return;
+    }
     voteMutation.mutate({
       matchId: confirmVoteData.matchId,
       prediction: confirmVoteData.prediction as "home_win" | "draw" | "away_win",
@@ -187,15 +194,15 @@ function LiveSportsVotesPage() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 py-8">
+    <div className="min-h-screen bg-background text-foreground py-8">
       <div className="container mx-auto max-w-6xl px-4">
         {/* Header */}
-        <div className="mb-5 flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-5 md:flex-row md:items-center md:justify-between">
+        <div className="mb-3 flex flex-col gap-2 rounded-2xl border border-border bg-card p-3 md:flex-row md:items-center md:justify-between">
           <div>
-            <h1 className="text-3xl font-bold flex items-center gap-2">
+            <h1 className="text-2xl font-bold flex items-center gap-2">
               <Trophy className="w-7 h-7 text-amber-600" /> {t("sports.title")}
             </h1>
-            <p className="text-slate-600">{t("sports.subtitle")}</p>
+            <p className="text-sm text-muted-foreground">{t("sports.subtitle")}</p>
           </div>
           <Badge variant="secondary" className="text-base px-4 py-2 w-fit">
             <Coins className="w-4 h-4 mr-1" /> {t("sports.points")}: {pointBalance.toFixed(2)}
@@ -203,7 +210,7 @@ function LiveSportsVotesPage() {
         </div>
 
         {/* Tabs */}
-        <div className="mb-6 border-b">
+        <div className="mb-2 border-b">
           <div className="flex gap-2 overflow-x-auto">
             {tabs.map((tab) => (
               <button
@@ -213,8 +220,8 @@ function LiveSportsVotesPage() {
                 onClick={() => setActiveTab(tab.id)}
                 className={`min-h-11 px-4 py-2 font-medium text-sm whitespace-nowrap border-b-2 transition ${
                   activeTab === tab.id
-                    ? "border-blue-600 text-blue-600"
-                    : "border-transparent text-slate-600 hover:text-slate-900"
+                    ? "border-primary text-primary"
+                    : "border-transparent text-muted-foreground hover:text-foreground"
                 }`}
               >
                 {tab.label}
@@ -225,7 +232,7 @@ function LiveSportsVotesPage() {
         </div>
 
         {activeTab === "schedule" && (
-          <div className="mb-5 space-y-3">
+          <div className="mb-3 space-y-1">
             <div role="group" aria-label="รายการแข่งขัน" className="flex gap-2 overflow-x-auto p-1">
               <Button type="button" variant={league === "all" ? "default" : "outline"} aria-pressed={league === "all"}
                 className="min-h-11 shrink-0" onClick={() => setLeague("all")}>ทุกรายการ</Button>
@@ -347,7 +354,7 @@ function LiveSportsVotesPage() {
           </div>
         )}
 
-        {/* Matches Grid */}
+        {/* Match schedule */}
         {visibleError ? (
           <Card><CardContent className="flex flex-wrap items-center justify-between gap-3 pt-6">
             <span role="alert">โหลดข้อมูลไม่สำเร็จ</span>
@@ -359,139 +366,46 @@ function LiveSportsVotesPage() {
               <Skeleton key={i} className="h-64 rounded-xl" />
             ))}
           </div>
-        ) : (activeTab === "rewards" ? rewards.length === 0 : sections.length === 0) ? (
-          <Card>
-            <CardContent className="pt-6 text-center text-slate-500">
-              <p>{activeTab === "rewards" ? "ยังไม่มีรางวัล" : activeTab === "voted" ? "ไม่พบรายการโหวต" : "ไม่พบแมตช์ในตัวกรองนี้"}</p>
-              {activeTab === "schedule" && (league !== "all" || scheduleFilter !== "all") && (
-                <Button type="button" variant="outline" className="mt-3" onClick={() => { setLeague("all"); setScheduleFilter("all"); }}>ล้างตัวกรอง</Button>
-              )}
-            </CardContent>
-          </Card>
+        ) : activeTab === "rewards" ? (
+          !rewards.length && <p>ยังไม่มีรางวัล</p>
         ) : (
-          <div className="space-y-6">
-            {sections.map(section => (
-              <section key={section.state || "votes"} className="space-y-3">
-                {section.state && <h2 className="text-xl font-bold">{scheduleLabels[section.state]}</h2>}
-                <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-            {section.matches.map(match => {
-              const myVote = match.myVote;
-              const isOpen = isVotingOpen(match, now);
-              const cost = Number(match.voteCostPoints);
-              const disabled = !isOpen || voteMutation.isPending;
-              const insufficientPoints = pointBalance < cost;
-
-              return (
-                <Card key={match.id} className="overflow-hidden">
-                  {match.coverImageUrl && (
-                    <div className="w-full h-40 sm:h-44 bg-slate-100 flex items-center justify-center overflow-hidden">
-                      <img src={match.coverImageUrl} alt={match.title} className="w-full h-full object-contain" />
-                    </div>
-                  )}
-                  <CardHeader className="pb-2">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <CardTitle className="text-lg line-clamp-1">{match.title}</CardTitle>
-                        <p className="mt-1 flex items-center gap-2 text-sm text-slate-600">
-                          <SportsLogo src={match.competitionLogoImageUrl} label={competitionLabel(match)} code={match.competitionCode} className="size-6" />
-                          {competitionLabel(match)}
-                        </p>
-                      </div>
-                      <Badge variant={isOpen ? "default" : "secondary"}>{isOpen ? "เปิดโหวต" : match.status === "open" ? "หมดเวลาโหวต" : getSportStatusLabel(t, match.status)}</Badge>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="space-y-4">
-                    <div className="grid grid-cols-[1fr_auto_1fr] gap-2 items-center text-center">
-                      <div>
-                        <SportsLogo src={match.homeTeamImageUrl} label={match.homeTeamName} className="size-12 sm:size-14" />
-                        <p className="mt-1 break-words text-sm font-semibold">{match.homeTeamName}</p>
-                      </div>
-                      <div className="font-bold text-slate-500">VS</div>
-                      <div>
-                        <SportsLogo src={match.awayTeamImageUrl} label={match.awayTeamName} className="size-12 sm:size-14" />
-                        <p className="mt-1 break-words text-sm font-semibold">{match.awayTeamName}</p>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1 text-sm text-slate-600">
-                      <p><b>เวลาแข่ง:</b> {displayBangkokTime(match.matchStartAt)} <span className="text-xs">เวลาไทย</span></p>
-                      {activeTab !== "schedule" && <p><b>สถานะแข่ง:</b> {scheduleLabels[scheduleState(match, now)]}</p>}
-                      {match.status === "settled" && (match.result === "home_win" || match.result === "away_win" || match.result === "draw") &&
-                        <p><b>ผล:</b> {predictionLabel(match, match.result)}</p>}
-                      <div className="flex items-center gap-1">
-                        <Clock className="w-3 h-3" /> {t("sports.deadline")}: {displayBangkokTime(match.voteDeadlineAt)} {isOpen && `· ${getCountdownText(match.voteDeadlineAt)}`}
-                      </div>
-                      <div className="flex items-center gap-1">
-                        <Coins className="w-3 h-3" /> {t("sports.cost")}: {cost} {t("sports.pts")}
-                      </div>
-                      <div className="flex items-center gap-1">
-                        <Gift className="w-3 h-3" /> {t("sports.reward")}: {rewardText(match)}
-                      </div>
-                    </div>
-
-                    {myVote ? (
-                      <div className="rounded-lg bg-slate-100 p-3 text-sm">
-                        <p>
-                          {t("sports.yourPrediction")}: <b>{predictionLabel(match, myVote.prediction as SportsPrediction)}</b>
-                        </p>
-                        <p>
-                          {t("sports.status")}: <b>{getSportStatusLabel(t, myVote.status)}</b>
-                        </p>
-                        {myVote.rewardCouponCode && (
-                          <p className="mt-1">
-                            {t("sports.couponCode")}: <code className="font-bold">{myVote.rewardCouponCode}</code>
-                          </p>
-                        )}
-                      </div>
-                    ) : (
-                      <div>
-                        {!isOpen ? (
-                          <Button disabled className="w-full">
-                            {t("sports.closedForVoting")}
-                          </Button>
-                        ) : insufficientPoints ? (
-                          <Button disabled className="w-full">
-                            {t("sports.insufficientPoints").replace("{cost}", cost.toString())}
-                          </Button>
-                        ) : (
-                          <div className="grid grid-cols-3 gap-1 sm:gap-2">
-                            <Button
-                              size="sm"
-                              disabled={disabled}
-                              onClick={() => handleVoteClick(match, "home_win")}
-                              className="h-auto min-h-11 whitespace-normal px-2 py-2 text-xs"
-                            >
-                              {predictionLabel(match, "home_win")}
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={disabled}
-                              onClick={() => handleVoteClick(match, "draw")}
-                              className="h-auto min-h-11 whitespace-normal px-2 py-2 text-xs"
-                            >
-                              {t("sports.draw")}
-                            </Button>
-                            <Button
-                              size="sm"
-                              disabled={disabled}
-                              onClick={() => handleVoteClick(match, "away_win")}
-                              className="h-auto min-h-11 whitespace-normal px-2 py-2 text-xs"
-                            >
-                              {predictionLabel(match, "away_win")}
-                            </Button>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </CardContent>
-                </Card>
-              );
-            })}
-                </div>
-              </section>
-            ))}
-          </div>
+          <SportsFixtures
+            key={activeTab + league + scheduleFilter + pendingOnly}
+            initialAll={activeTab === "voted" || scheduleFilter !== "all"}
+            filtered={activeTab === "schedule" && scheduleFilter !== "all"}
+            now={now}
+            busy={voteMutation.isPending}
+            onPick={(id, pick) => {
+              const m = visibleMatches.find(m => m.id === id);
+              if (m) handleVoteClick(m, pick);
+            }}
+            rows={sections.flatMap(section => section.matches).map((m: any) => ({
+              id: m.id,
+              league: competitionLabel(m),
+              leagueCode: m.competitionCode,
+              leagueLogo: m.competitionLogoImageUrl,
+              stage: m.stage,
+              day: m.matchday,
+              leg: m.leg,
+              home: m.homeTeamName,
+              away: m.awayTeamName,
+              homeLogo: m.homeTeamImageUrl,
+              awayLogo: m.awayTeamImageUrl,
+              title: m.title,
+              kickoff: iso(m.matchStartAt),
+              deadline: iso(m.voteDeadlineAt) ?? undefined,
+              status: m.status,
+              result: m.result,
+              prediction: m.myVote?.prediction,
+              won: m.status === "settled" && m.myVote?.status === "won" && m.myVote.prediction === m.result,
+              lost: m.status === "settled" && !!m.result && m.myVote?.status === "lost" && m.myVote.prediction !== m.result,
+              coupon: m.myVote?.rewardCouponCode,
+              cost: Number(m.voteCostPoints),
+              reward: rewardText(m),
+              open: acceptsVote(m, now) && !m.myVote,
+              insufficient: pointBalance < Number(m.voteCostPoints),
+            }))}
+          />
         )}
 
         {/* Confirmation Dialog */}
@@ -503,18 +417,18 @@ function LiveSportsVotesPage() {
             </AlertDialogHeader>
             <div className="bg-blue-50 p-4 rounded text-sm space-y-2">
               <div>
-                <p className="text-slate-600">{t("sports.matchup")}</p>
-                <p className="font-semibold text-slate-900">
+                <p className="text-muted-foreground">{t("sports.matchup")}</p>
+                <p className="font-semibold text-foreground">
                   {confirmVoteData?.homeTeam} vs {confirmVoteData?.awayTeam}
                 </p>
               </div>
               <div>
-                <p className="text-slate-600">{t("sports.yourPrediction")}</p>
-                <p className="font-semibold text-slate-900">{getPredictionText()}</p>
+                <p className="text-muted-foreground">{t("sports.yourPrediction")}</p>
+                <p className="font-semibold text-foreground">{getPredictionText()}</p>
               </div>
               <div>
-                <p className="text-slate-600">{t("sports.pointsUsed")}</p>
-                <p className="font-semibold text-slate-900">{confirmVoteData?.cost} {t("sports.pts")}</p>
+                <p className="text-muted-foreground">{t("sports.pointsUsed")}</p>
+                <p className="font-semibold text-foreground">{confirmVoteData?.cost} {t("sports.pts")}</p>
               </div>
             </div>
             <div className="flex gap-2 justify-end">

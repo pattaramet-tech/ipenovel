@@ -190,6 +190,35 @@ export function trialVote(
     status: "pending",
   });
 }
+// Only label a leg when a unique reverse fixture in the same knockout tie is known.
+function knockoutLeg(t: Trial, link: Snapshot["links"][number]) {
+  if (
+    link.league !== "CL" ||
+    !/^(?:PLAYOFFS|PLAY_OFF_ROUND|LAST_16|ROUND_OF_16|QUARTER_FINALS|SEMI_FINALS)$/.test(
+      link.stage
+    )
+  )
+    return null;
+  const legs = t.feed.filter(
+    f =>
+      f.competition.code === "CL" &&
+      f.stage === link.stage &&
+      Number(f.season.startDate.slice(0, 4)) === link.season &&
+      !["POSTPONED", "CANCELLED", "SUSPENDED"].includes(f.status) &&
+      ((f.homeTeam.id === link.home && f.awayTeam.id === link.away) ||
+        (f.homeTeam.id === link.away && f.awayTeam.id === link.home))
+  );
+  if (
+    legs.length !== 2 ||
+    legs[0].homeTeam.id === legs[1].homeTeam.id ||
+    Date.parse(legs[0].utcDate) === Date.parse(legs[1].utcDate)
+  )
+    return null;
+  const index = legs
+    .sort((a, b) => Date.parse(a.utcDate) - Date.parse(b.utcDate))
+    .findIndex(f => f.id === link.externalId);
+  return index < 0 ? null : index + 1;
+}
 export function trialBoard(t: Trial, actor: number, admin: boolean) {
   const s = t.active || !admin ? t.seed : preview(t, t.updated).state;
   const names = new Map(t.clubs.map(c => [idKey(c.league, c.id), c.name]));
@@ -206,6 +235,8 @@ export function trialBoard(t: Trial, actor: number, admin: boolean) {
         id: m.id,
         league: m.league,
         day: link?.matchday ?? null,
+        stage: link?.stage ?? null,
+        leg: link ? knockoutLeg(t, link) : null,
         home: names.get(idKey(m.league, m.homeId!)) ?? "–",
         away: names.get(idKey(m.league, m.awayId!)) ?? "–",
         kick: m.kickoff!,
