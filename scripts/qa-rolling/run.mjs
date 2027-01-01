@@ -3,9 +3,8 @@
 // Docker socket or published ports are mounted in the test containers.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { buildSync } from "esbuild";
 
@@ -33,9 +32,42 @@ assert.match(
 assert(!process.env.DATABASE_URL && !process.env.TEST_DATABASE_URL);
 const sha = cmd("git", "rev-parse", "HEAD");
 if (ci) assert.equal(sha, process.env.QA_HEAD);
-const dir = mkdtempSync(join(tmpdir(), "ipe-rolling-"));
-const write = (file, src) =>
-  writeFileSync(join(dir, file), src, { flag: "wx" });
+// Stream just the fixtures via stdin. A hosted daemon may see a different
+// filesystem from the runner. Verify every byte inside its private tmpfs.
+const files = {};
+const write = (file, src) => {
+  files[file] = Buffer.from(src).toString("base64");
+};
+function installFixtures(id) {
+  const expected = Object.entries(files).map(([file, content]) => [
+    file,
+    createHash("sha256").update(Buffer.from(content, "base64")).digest("hex"),
+  ]);
+  const install = `
+    const fs = require("node:fs");
+    const { createHash } = require("node:crypto");
+    const files = JSON.parse(fs.readFileSync(0,"utf8"));
+    const actual = Object.entries(files).map(([name, data]) => {
+      if (!/^[a-z]+[.](mjs|ts)$/.test(name)) throw Error("bad fixture name");
+      const path = "/exp/" + name;
+      fs.writeFileSync(path, Buffer.from(data,"base64"), { flag:"wx", mode:0o400 });
+      return [name,createHash("sha256").update(fs.readFileSync(path)).digest("hex")];
+    });
+    console.log(JSON.stringify(actual));
+  `;
+  const result = execFileSync(
+    "docker",
+    ["exec", "-i", id, "node", "-e", install],
+    {
+      input: JSON.stringify(files),
+      encoding: "utf8",
+      timeout: 30000,
+    }
+  );
+  assert.equal(expected.length, 6);
+  assert.deepEqual(JSON.parse(result), expected);
+  console.log("Verified six fixture hashes");
+}
 // Freeze the last pre-withdrawal release. Full history is required in CI.
 const baseline = "f47f08a07833cf9cbbae08321d12cb70cdf9f7ab";
 write("old.ts", cmd("git", "show", baseline + ":server/_core/shutdown.ts"));
@@ -46,7 +78,7 @@ for (const file of ["backend.mjs", "roll.mjs"])
 const src = readFileSync("server/_core/healthReadiness.ts", "utf8");
 const dbImport = 'import { getDb } from "../db";';
 assert(src.includes(dbImport));
-buildSync({
+const bundle = buildSync({
   stdin: {
     contents: src.replace(
       dbImport,
@@ -58,8 +90,9 @@ buildSync({
   platform: "node",
   bundle: true,
   format: "esm",
-  outfile: join(dir, "health.mjs"),
+  write: false,
 });
+write("health.mjs", bundle.outputFiles[0].contents);
 if (ci) for (const image of Object.values(images)) docker("pull", image);
 
 const token = randomUUID();
@@ -87,13 +120,13 @@ for (const engine of ["traefik", "caddy"]) {
     const node = start(
       "--init",
       "--network=none",
-      "--mount",
-      "type=bind,src=" + dir + ",dst=/exp,readonly",
+      "--tmpfs=/exp:rw,noexec,nosuid,nodev,size=4m",
       images.node,
       "node",
       "-e",
       'const keep=setInterval(()=>{},90000);process.on("SIGTERM",()=>clearInterval(keep))'
     );
+    installFixtures(node);
     const args =
       engine === "traefik"
         ? [
