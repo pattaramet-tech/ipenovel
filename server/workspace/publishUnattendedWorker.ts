@@ -1,3 +1,4 @@
+import { backgroundWork } from "../_core/shutdown";
 import { createIpeNovelWorkspacePublishProvider } from "./ipenovelPublish.provider";
 import {
   resolveWorkspacePublishExecutionPolicy,
@@ -109,7 +110,7 @@ export function createUnattendedPublishWorker(
   const schedule = (delayMs: number) => {
     if (stopped) return;
     timer = setTimer(() => {
-      void tick();
+      void backgroundWork.run(tick);
     }, delayMs);
     (timer as any)?.unref?.();
   };

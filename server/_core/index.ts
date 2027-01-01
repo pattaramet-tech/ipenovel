@@ -8,8 +8,8 @@ import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { registerOAuthRoutes } from "./oauth";
 import { registerGoogleOAuthRoutes } from "./googleOAuth";
 import { appRouter } from "../routers";
-import { startRelease, stopRelease } from "../sportsAutomation/releaseRuntime";
-import { startLocalSports, stopLocalSports } from "../sportsAutomation/admin";
+import { startRelease, stopRelease, beginReleaseDrain } from "../sportsAutomation/releaseRuntime";
+import { startLocalSports, stopLocalSports, beginLocalSportsDrain, localSportsReady } from "../sportsAutomation/simulationRuntime";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { storagePut } from "../storage";
@@ -114,7 +114,19 @@ async function startServer() {
   // never be true even when the client is genuinely on HTTPS.
   app.set("trust proxy", 1);
   const server = createServer(app);
-  const shutdown = createShutdown(server, closeServerDatabase);
+  const shutdown = createShutdown(server, async () => {
+    try {
+      stopRelease();
+      stopLocalSports();
+    } finally {
+      await closeServerDatabase();
+    }
+  }, undefined, () => {
+    beginLocalSportsDrain();
+    beginReleaseDrain();
+    unattendedPublishWorker.stop();
+    pluginTokenSweeper.stop();
+  });
   app.use(shutdown.gate);
   // Coolify liveness/readiness probes - registered immediately after `trust
   // proxy` and before every other middleware/route below (canonical domain
@@ -123,7 +135,7 @@ async function startServer() {
   // fallback. /healthz never touches the database; /readyz does, but only
   // ever *after* ensureDatabaseMigrated() above has already succeeded and
   // the port is open, so it cannot report ready during startup migration.
-  registerHealthReadinessRoutes(app);
+  registerHealthReadinessRoutes(app, undefined, undefined, undefined, undefined, localSportsReady);
   // Canonical domain redirect (old Manus subdomain -> ipenovel.com) - must
   // run before body parsers/routes so a redirected request does no
   // unnecessary work, and after `trust proxy` so it agrees with the rest of
@@ -190,13 +202,11 @@ async function startServer() {
   // the plugin sweeper registers its own independent close listener.
   server.on("close", () => unattendedPublishWorker.stop());
   server.on("close", () => pluginTokenSweeper.stop());
-  server.on("close", stopLocalSports);
-  server.on("close", stopRelease);
-  await startLocalSports().catch(() => {
-    console.warn("[sports] Local simulation unavailable");
-  });
   server.listen(port, () => {
     shutdown.listenForSignals();
+    void startLocalSports().catch(() => {
+      console.warn("[sports] Local simulation unavailable");
+    });
     console.log(`Server running on http://localhost:${port}/`);
     startRelease();
     unattendedPublishWorker.start();

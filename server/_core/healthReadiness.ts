@@ -186,7 +186,8 @@ export function registerHealthReadinessRoutes(
   ping: DatabasePing = pingDatabase,
   timeoutMs: number = READYZ_PING_TIMEOUT_MS,
   revisionProvider: RevisionProvider = getDeploymentRevision,
-  environmentProvider: EnvironmentProvider = getDeploymentEnvironment
+  environmentProvider: EnvironmentProvider = getDeploymentEnvironment,
+  workerReady: () => boolean | Promise<boolean> = () => true
 ): void {
   app.get("/healthz", (_req: Request, res: Response) => {
     res.set("Cache-Control", "no-store");
@@ -238,9 +239,17 @@ export function registerHealthReadinessRoutes(
     });
 
     try {
-      const outcome = await Promise.race([pingPromise.then(() => "ready" as const), timeoutPromise]);
+      // Worker checks share the same request deadline as the database.
+      const checks = pingPromise.then(async () => {
+        try { return await workerReady(); } catch { return false; }
+      });
+      const outcome = await Promise.race([checks, timeoutPromise]);
       if (outcome === READYZ_TIMED_OUT) {
         logReadyFailureThrottled(new Error("[readyz] database ping timed out"));
+        res.status(503).json({ status: "not_ready" });
+        return;
+      }
+      if (!outcome) {
         res.status(503).json({ status: "not_ready" });
         return;
       }

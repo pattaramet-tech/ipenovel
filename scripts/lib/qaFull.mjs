@@ -42,6 +42,13 @@ if (financial[matchday] !== matchdayCases.length || matchdayCases.length < 12 ||
   throw Error("Missing or inconsistent settlement inventory");
 }
 
+const recovery = "server/sportsAutomation/startupRecovery.test.ts";
+const recoveryCases = inventory("qaStartupRecoveryCases.json");
+if (!Array.isArray(recoveryCases) || recoveryCases.length < 11 ||
+    new Set(recoveryCases).size !== recoveryCases.length ||
+    recoveryCases.some(name => typeof name !== "string" || !name.trim()))
+  throw Error("Missing or inconsistent worker recovery inventory");
+
 const shutdown = "server/_core/shutdown.integration.test.ts";
 const shutdownCases = ["commit", "rollback", "disconnect"].map(mode => "graceful shutdown during SQL " + mode);
 if (financial[shutdown] !== shutdownCases.length) throw Error("Missing shutdown inventory");
@@ -69,6 +76,18 @@ export function evaluateFull({ root, engine, unit, projects, snapshotText, readS
           t.meta.qaAssertions < 1)) blocking.push(file);
     files.set(file, suite);
   }
+  // Require the actual DB-free suite before SQL results can contribute.
+  // Extra tests cannot substitute for any pinned startup or drain scenario.
+  const recoverySuite = files.get(recovery);
+  if (!recoverySuite) fail("Missing worker recovery suite");
+  const actualRecovery = new Set(names(recoverySuite));
+  if (actualRecovery.size !== recoverySuite.assertionResults.length ||
+      recoveryCases.some(name => !actualRecovery.has(name)))
+    fail("Missing or duplicate worker recovery case");
+  const recoveryPassed = recoverySuite.assertionResults.filter(t =>
+    recoveryCases.includes(t.fullName) && t.status === "passed" &&
+    Number.isSafeInteger(t.meta?.qaAssertions) && t.meta.qaAssertions > 0
+  ).length;
   if (unit.exit !== 0 || report.success !== true || report.qaUnhandled !== 0) blocking.push("unit");
   for (const [id, plan] of Object.entries(plans)) {
     const { report: db, exit } = projects[id] ?? {};
@@ -143,9 +162,12 @@ export function evaluateFull({ root, engine, unit, projects, snapshotText, readS
     snapshotText, root, reportText: JSON.stringify(report),
     exit: { status: report.success ? 0 : 1, signal: null, error: null },
   });
-  if (report.numTotalTests < 8637 || files.size < 647 || extra < 148 + matchdayCases.length + pinned.length + financial[voteStats] + shutdownCases.length) blocking.push("inventory floor");
+  if (report.numTotalTests < 8637 + recoveryCases.length || files.size < 648 || extra < 148 + matchdayCases.length + pinned.length + financial[voteStats] + shutdownCases.length) blocking.push("inventory floor");
   if (report.numPassedTests !== report.numTotalTests || report.numFailedTests || report.numPendingTests || report.numTodoTests) blocking.push("non-passing cases");
-  return { engine, ok: result.ok && blocking.length === 0, blocking, literalChecks, extra, files: files.size,
+  if (result.ok && !blocking.length)
+    console.log(engine, "shared worker recovery cases", recoveryPassed, "/", recoveryCases.length);
+  return { engine, recovery: { passed: recoveryPassed, required: recoveryCases.length },
+    ok: result.ok && blocking.length === 0, blocking, literalChecks, extra, files: files.size,
     total: report.numTotalTests, passed: report.numPassedTests, failed: report.numFailedTests,
     pending: report.numPendingTests, audit: buildCasesDocument(result) };
 }
