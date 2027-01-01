@@ -27,6 +27,19 @@ export const pendingProcedures = new PendingProcedures();
 
 export const backgroundWork = new PendingProcedures();
 
+// Print counts only. Resource names from custom async providers may contain
+// user data, so never log arbitrary names, arguments or handle contents.
+function reportActiveResources() {
+  const counts = { timers: 0, sockets: 0, listeners: 0, other: 0 };
+  for (const type of process.getActiveResourcesInfo()) {
+    if (type === "Timeout" || type === "Immediate") counts.timers++;
+    else if (type === "TCPSocketWrap" || type === "TCPWrap") counts.sockets++;
+    else if (type === "TCPServerWrap") counts.listeners++;
+    else counts.other++;
+  }
+  console.warn("[shutdown] Active resources after cleanup", counts);
+}
+
 export function createShutdown(
   server: Server,
   closePool: () => Promise<void>,
@@ -60,8 +73,8 @@ export function createShutdown(
   function stop() {
     if (phase !== "serving") return;
     phase = "withdrawing";
-    const started = Date.now();
-    const log = (phase: string) => console.info(`[shutdown] +${Date.now() - started}ms ${phase}`);
+    const started = performance.now();
+    const log = (phase: string) => console.info(`[shutdown] +${Math.round(performance.now() - started)}ms ${phase}`);
     // Bound both phases, preserving the full 15s drain within the 25s
     // staging stop grace period. Set the deadline before touching producers.
     const withdrawalMs = withdrawFromProxy ? 3_000 : 0;
@@ -74,13 +87,13 @@ export function createShutdown(
     stopScheduling();
     if (withdrawFromProxy) {
       log("Withdrawing from proxy");
-      setTimeout(() => close(log, deadline), withdrawalMs);
+      setTimeout(() => close(log, deadline, started), withdrawalMs);
     } else {
-      close(log, deadline);
+      close(log, deadline, started);
     }
   }
 
-  function close(log: (phase: string) => void, deadline: NodeJS.Timeout) {
+  function close(log: (phase: string) => void, deadline: NodeJS.Timeout, started: number) {
     phase = "closing";
     console.info("[shutdown] Draining HTTP requests");
     server.close(async error => {
@@ -97,7 +110,14 @@ export function createShutdown(
         console.error("[shutdown] Could not complete shutdown");
         process.exitCode = 1;
       } finally {
-        deadline.unref();
+        // unref alone would still fire a false drain timeout if another
+        // resource kept Node running. Keep a separate, bounded exit guard.
+        clearTimeout(deadline);
+        setTimeout(reportActiveResources, 1_000).unref();
+        setTimeout(() => {
+          console.error("[shutdown] Process still active after cleanup");
+          process.exit(1);
+        }, Math.max(1, 22_000 - (performance.now() - started))).unref();
       }
     });
   }

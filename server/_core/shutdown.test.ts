@@ -77,4 +77,25 @@ describe("HTTP shutdown", () => {
     expect(exit).toHaveBeenCalledWith(1);
     expect(s.pool).not.toHaveBeenCalled();
   });
+
+  it("cancels the drain timer and reports only resource counts before the exit limit", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+    const s = setup();
+    const exit = vi.spyOn(process, "exit").mockImplementation(() => { throw Error("exit limit"); });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(process, "getActiveResourcesInfo").mockReturnValue(["Timeout", "TCPServerWrap", "private-name"]);
+    s.stop();
+    vi.advanceTimersByTime(4_000);
+    await s.closed();
+    vi.advanceTimersByTime(17_999);
+    expect(exit).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith("[shutdown] Active resources after cleanup",
+      { timers: 1, sockets: 0, listeners: 1, other: 1 });
+    expect(() => vi.advanceTimersByTime(1)).toThrow("exit limit");
+    expect(error).toHaveBeenCalledWith("[shutdown] Process still active after cleanup");
+    expect(exit).toHaveBeenCalledWith(1);
+  });
 });
