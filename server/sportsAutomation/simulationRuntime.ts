@@ -50,6 +50,13 @@ function simulationRequired() {
   );
 }
 
+// Opt-in only after the Staging proxy has a per-backend readiness check.
+// The existing target guard rejects mixed live flags and mismatched databases.
+export function stagingProxyWithdrawalEnabled(env: NodeJS.ProcessEnv) {
+  return env.STAGING_PROXY_WITHDRAWAL_ENABLED === "1" &&
+    simulationTarget(env)?.scope === "staging";
+}
+
 export function localSportsReady() {
   return probeWorkerState(
     () =>

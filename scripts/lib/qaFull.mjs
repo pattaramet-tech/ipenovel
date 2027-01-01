@@ -49,8 +49,17 @@ if (!Array.isArray(recoveryCases) || recoveryCases.length < 11 ||
     recoveryCases.some(name => typeof name !== "string" || !name.trim()))
   throw Error("Missing or inconsistent worker recovery inventory");
 
+const proxy = "server/_core/proxyWithdrawal.test.ts";
+const proxyCases = inventory("qaProxyWithdrawalCases.json");
+if (!Array.isArray(proxyCases) || proxyCases.length < 5 ||
+    new Set(proxyCases).size !== proxyCases.length ||
+    proxyCases.some(name => typeof name !== "string" || !name.trim()))
+  throw Error("Missing or inconsistent proxy withdrawal inventory");
+
 const shutdown = "server/_core/shutdown.integration.test.ts";
-const shutdownCases = ["commit", "rollback", "disconnect"].map(mode => "graceful shutdown during SQL " + mode);
+const shutdownCases = ["commit", "rollback", "disconnect"].flatMap(mode =>
+  ["", " after withdrawal"].map(suffix => "graceful shutdown during SQL " + mode + suffix)
+);
 if (financial[shutdown] !== shutdownCases.length) throw Error("Missing shutdown inventory");
 const voteStats = "server/sportsAutomation/voteStats.integration.test.ts";
 if (!Number.isSafeInteger(financial[voteStats]) || financial[voteStats] < 1) throw Error("Missing vote stats inventory");
@@ -78,6 +87,12 @@ export function evaluateFull({ root, engine, unit, projects, snapshotText, readS
   }
   // Require the actual DB-free suite before SQL results can contribute.
   // Extra tests cannot substitute for any pinned startup or drain scenario.
+  const proxySuite = files.get(proxy);
+  if (!proxySuite) fail("Missing proxy withdrawal suite");
+  const actualProxy = new Set(names(proxySuite));
+  if (actualProxy.size !== proxySuite.assertionResults.length ||
+      proxyCases.some(name => !actualProxy.has(name)))
+    fail("Missing or duplicate proxy withdrawal case");
   const recoverySuite = files.get(recovery);
   if (!recoverySuite) fail("Missing worker recovery suite");
   const actualRecovery = new Set(names(recoverySuite));
@@ -162,10 +177,12 @@ export function evaluateFull({ root, engine, unit, projects, snapshotText, readS
     snapshotText, root, reportText: JSON.stringify(report),
     exit: { status: report.success ? 0 : 1, signal: null, error: null },
   });
-  if (report.numTotalTests < 8637 + recoveryCases.length || files.size < 648 || extra < 148 + matchdayCases.length + pinned.length + financial[voteStats] + shutdownCases.length) blocking.push("inventory floor");
+  if (report.numTotalTests < 8637 + recoveryCases.length + proxyCases.length || files.size < 649 || extra < 148 + matchdayCases.length + pinned.length + financial[voteStats] + shutdownCases.length) blocking.push("inventory floor");
   if (report.numPassedTests !== report.numTotalTests || report.numFailedTests || report.numPendingTests || report.numTodoTests) blocking.push("non-passing cases");
-  if (result.ok && !blocking.length)
+  if (result.ok && !blocking.length) {
     console.log(engine, "shared worker recovery cases", recoveryPassed, "/", recoveryCases.length);
+    console.log(engine, "proxy withdrawal cases", proxyCases.length, "SQL drain cases", shutdownCases.length);
+  }
   return { engine, recovery: { passed: recoveryPassed, required: recoveryCases.length },
     ok: result.ok && blocking.length === 0, blocking, literalChecks, extra, files: files.size,
     total: report.numTotalTests, passed: report.numPassedTests, failed: report.numFailedTests,

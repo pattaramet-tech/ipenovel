@@ -1,0 +1,7 @@
+[
+  "requires explicit opt-in, a verified staging simulation and no live writes",
+  "withdraws once, refuses readiness, and serves remaining routed requests exactly once",
+  "keeps the pool open for a disconnected procedure and a worker across both phases",
+  "only reaps idle sockets after a pre-signal response finishes during close",
+  "preserves the full drain budget after withdrawal without closing a busy pool"
+]

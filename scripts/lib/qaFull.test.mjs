@@ -11,8 +11,13 @@ const pinned = inventory("qaSettlementCases.json");
 const recovery = "server/sportsAutomation/startupRecovery.test.ts";
 const recoveryCases = inventory("qaStartupRecoveryCases.json");
 const recoverySuite = p => p.unit.report.testResults.find(s => s.name === resolve(p.root, recovery));
+const proxy = "server/_core/proxyWithdrawal.test.ts";
+const proxyCases = inventory("qaProxyWithdrawalCases.json");
+const proxySuite = p => p.unit.report.testResults.find(s => s.name === resolve(p.root, proxy));
 const shutdown = "server/_core/shutdown.integration.test.ts";
-const shutdownCases = ["commit", "rollback", "disconnect"].map(mode => "graceful shutdown during SQL " + mode);
+const shutdownCases = ["commit", "rollback", "disconnect"].flatMap(mode =>
+  ["", " after withdrawal"].map(suffix => "graceful shutdown during SQL " + mode + suffix)
+);
 const voteStats = "server/sportsAutomation/voteStats.integration.test.ts";
 const sports = p => p.projects.financial.report.results.find(s => s.file === settlement).cases;
 function input() {
@@ -40,7 +45,9 @@ function input() {
   for (let i = 0; i < n; i++) tests.push(suite("server/u" + i + ".test.ts", i ? 1 : required - n + 1));
   const worker = suite(recovery, recoveryCases.length);
   worker.assertionResults.forEach((t, i) => { t.fullName = recoveryCases[i]; });
-  tests.push(worker);
+  const withdrawal = suite(proxy, proxyCases.length);
+  withdrawal.assertionResults.forEach((t, i) => { t.fullName = proxyCases[i]; });
+  tests.push(worker, withdrawal);
   const total = tests.reduce((a,t) => a + t.assertionResults.length, 0);
   const unit = { exit: 0, report: {
     testResults: tests, numTotalTests: total, numPassedTests: total,
@@ -51,12 +58,16 @@ function input() {
   return { root, engine: "mysql", projects, unit, snapshotText, readSource: () => "" };
 }
 
-test("count the 648 files with all original and added cases exactly once and keep integration separate", () => {
+test("count the 649 files with all original and added cases exactly once and keep integration separate", () => {
   const r = evaluateFull(input());
-  assert.deepEqual([r.ok, r.total, r.files, r.extra], [true, 8648, 648, 226]);
+  assert.deepEqual([r.ok, r.total, r.files, r.extra], [true, 8653, 649, 229]);
   assert.deepEqual(r.recovery, { passed: 11, required: 11 });
 });
 for (const [name, mutate] of [
+  ["missing proxy suite with unchanged totals", p => { proxySuite(p).name = resolve(p.root, "server/other.test.ts"); }],
+  ["replaced withdrawal case", p => { proxySuite(p).assertionResults[0].fullName = "other"; }],
+  ["duplicate withdrawal case", p => { const rows = proxySuite(p).assertionResults; rows[1].fullName = rows[0].fullName; }],
+  ["replaced withdrawal SQL case", p => { p.projects.financial.report.results.find(s => s.file === shutdown).cases.at(-1).name = "other"; }],
   ["missing recovery suite with unchanged totals", p => { recoverySuite(p).name = resolve(p.root, "server/other.test.ts"); }],
   ["replaced recovery case", p => { recoverySuite(p).assertionResults[0].fullName = "unrelated"; }],
   ["duplicate recovery case", p => { const rows = recoverySuite(p).assertionResults; rows[1].fullName = rows[0].fullName; }],
@@ -72,6 +83,9 @@ for (const [name, mutate] of [
   ["mismatched repeated title", p => p.unit.report.testResults[0].assertionResults[0].fullName = "new"],
 ]) test(name, () => { const p = input(); mutate(p); assert.throws(() => evaluateFull(p)); });
 for (const [name, mutate] of [
+  ["skipped withdrawal case", p => { proxySuite(p).assertionResults[0].status = "skipped"; }],
+  ["withdrawal with no assertions", p => { proxySuite(p).assertionResults[0].meta.qaAssertions = 0; }],
+  ["skipped withdrawal SQL case", p => { p.projects.financial.report.results.find(s => s.file === shutdown).cases.at(-1).status = "skipped"; }],
   ["skipped recovery case", p => { recoverySuite(p).assertionResults[0].status = "skipped"; }],
   ["assertion-free recovery case", p => { recoverySuite(p).assertionResults[0].meta.qaAssertions = 0; }],
   ["skipped shutdown case", p => p.projects.financial.report.results.find(s => s.file === shutdown).cases[1].status = "skipped"],

@@ -32,29 +32,57 @@ export function createShutdown(
   closePool: () => Promise<void>,
   pending = pendingProcedures,
   stopScheduling: () => void = () => {},
+  withdrawFromProxy = false,
 ) {
-  let draining = false;
-  const gate: RequestHandler = (_req, res, next) => {
-    if (!draining) return next();
+  let phase: "serving" | "withdrawing" | "closing" = "serving";
+  const gate: RequestHandler = (req, res, next) => {
+    if (phase === "serving") {
+      if (withdrawFromProxy) {
+        // A request admitted before SIGTERM can finish after server.close()
+        // has already swept idle sockets. Recheck once it becomes idle.
+        res.once("finish", () => {
+          if (phase === "closing") setImmediate(() => server.closeIdleConnections());
+        });
+      }
+      return next();
+    }
     res.setHeader("Connection", "close");
+    if (phase === "withdrawing") {
+      // Keep serving traffic already routed here, without replaying requests.
+      if (!/^\/readyz\/?$/i.test(req.path)) return next();
+      res.setHeader("Cache-Control", "no-store");
+      res.status(503).json({ status: "not_ready" });
+      return;
+    }
     res.status(503).end();
   };
 
   function stop() {
-    if (draining) return;
-    draining = true;
+    if (phase !== "serving") return;
+    phase = "withdrawing";
     const started = Date.now();
     const log = (phase: string) => console.info(`[shutdown] +${Date.now() - started}ms ${phase}`);
-    console.info("[shutdown] Draining HTTP requests");
-    // Allow the runtime to exit naturally once all handles have closed.
-    // The container stop timeout must exceed this deadline.
+    // Bound both phases, preserving the full 15s drain within the 25s
+    // staging stop grace period. Set the deadline before touching producers.
+    const withdrawalMs = withdrawFromProxy ? 3_000 : 0;
     const deadline = setTimeout(() => {
       console.error("[shutdown] Drain deadline exceeded; verify pending operations");
       process.exit(1);
-    }, 15_000);
-    // Quiesce producers before waiting on consumers. Keep storage open
-    // while the last tick or a disconnected request can still commit.
+    }, withdrawalMs + 15_000);
+
+    // Quiesce producers immediately; the pool stays open through both phases.
     stopScheduling();
+    if (withdrawFromProxy) {
+      log("Withdrawing from proxy");
+      setTimeout(() => close(log, deadline), withdrawalMs);
+    } else {
+      close(log, deadline);
+    }
+  }
+
+  function close(log: (phase: string) => void, deadline: NodeJS.Timeout) {
+    phase = "closing";
+    console.info("[shutdown] Draining HTTP requests");
     server.close(async error => {
       try {
         if (error) throw error;
