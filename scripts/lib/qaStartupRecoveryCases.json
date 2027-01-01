@@ -1,0 +1,13 @@
+[
+  "only retries a wrapped transient failure and bounds the backoff",
+  "recovers once without replaying a successful read",
+  "does not retry identity failure",
+  "does not retry commit failure",
+  "does not retry access failure",
+  "cancels a pending retry on shutdown",
+  "reports a missing required simulation without breaking liveness or intentional disable",
+  "drains the scheduled poll after HTTP closes, without restarting the timer",
+  "distinguishes a missing enabled timer from a persisted emergency stop",
+  "retries only explicitly busy SQLite initialization and cancels before another open",
+  "rechecks a short exclusive lock without accepting a stale ready state"
+]

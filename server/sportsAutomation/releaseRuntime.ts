@@ -1,3 +1,4 @@
+import { backgroundWork } from "../_core/shutdown";
 import {
   activationPlan,
   currentPlan,
@@ -226,7 +227,7 @@ function controller(plan: Plan) {
         // Fence this scheduler synchronously even if the shared stop cannot be persisted.
         halt();
         writing = false;
-        void emergencyRelease().catch(() => {
+        void backgroundWork.run(emergencyRelease).catch(() => {
           invalid = true;
           record("stop-storage-error");
         });
@@ -252,6 +253,7 @@ function controller(plan: Plan) {
   }
   return {
     halt,
+    drain: () => timer.stop(),
     emergency,
     status,
     start() {
@@ -272,6 +274,9 @@ export function startRelease() {
     invalid = true;
     runtime?.halt();
   }
+}
+export function beginReleaseDrain() {
+  runtime?.drain();
 }
 export function stopRelease() {
   runtime?.halt();

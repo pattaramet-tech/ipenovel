@@ -421,7 +421,7 @@ export function createMonitor(
       owner = randomUUID();
     edit(
       s => {
-        if (stopping) throw Error("Stopped");
+        if (draining || stopping) throw Error("Stopped");
         if (actor === null && !s.enabled) throw Error("Disabled");
         if (s.attempt !== undefined && at - s.attempt < interval)
           throw Error("Too early");
@@ -494,6 +494,7 @@ export function createMonitor(
     }
   }
   let stopping = false;
+  let draining = false;
   const scheduler = createScheduler(
     async () => {
       if (current().enabled && clock() >= status().allowedAt) await poll(null);
@@ -532,6 +533,7 @@ export function createMonitor(
     );
   }
   function setEnabled(enabled: boolean, version: number, actor: number) {
+    if (draining || stopping) throw Error("Stopped");
     edit(
       s => {
         if (version !== s.version) throw Error("Stale");
@@ -643,7 +645,18 @@ export function createMonitor(
     releaseStop,
     setEnabled,
     review,
+    ready() {
+      if (draining || stopping) return false;
+      const state = current();
+      return !!state.halted || state.enabled === false ||
+        (state.enabled === true && scheduler.running());
+    },
+    beginDrain() {
+      draining = true;
+      scheduler.stop();
+    },
     resume() {
+      if (draining || stopping) return;
       if (!current().halted && current().enabled)
         scheduler.start(clock() >= status().allowedAt);
     },

@@ -8,6 +8,9 @@ const matchday = "server/sportsAutomation/nextMatchday.integration.test.ts";
 const matchdayCases = inventory("qaMatchdayCases.json");
 const settlement = "server/sportsAutomation/settlementWorker.integration.test.ts";
 const pinned = inventory("qaSettlementCases.json");
+const recovery = "server/sportsAutomation/startupRecovery.test.ts";
+const recoveryCases = inventory("qaStartupRecoveryCases.json");
+const recoverySuite = p => p.unit.report.testResults.find(s => s.name === resolve(p.root, recovery));
 const shutdown = "server/_core/shutdown.integration.test.ts";
 const shutdownCases = ["commit", "rollback", "disconnect"].map(mode => "graceful shutdown during SQL " + mode);
 const voteStats = "server/sportsAutomation/voteStats.integration.test.ts";
@@ -35,6 +38,9 @@ function input() {
   const n = 647 - dbCases.length - repeated.length;
   const required = 8637 - Object.values({ ...financial, ...legacy, ...scratch }).reduce((a,b) => a+b,0) + 148 + matchdayCases.length + pinned.length + financial[voteStats] + shutdownCases.length;
   for (let i = 0; i < n; i++) tests.push(suite("server/u" + i + ".test.ts", i ? 1 : required - n + 1));
+  const worker = suite(recovery, recoveryCases.length);
+  worker.assertionResults.forEach((t, i) => { t.fullName = recoveryCases[i]; });
+  tests.push(worker);
   const total = tests.reduce((a,t) => a + t.assertionResults.length, 0);
   const unit = { exit: 0, report: {
     testResults: tests, numTotalTests: total, numPassedTests: total,
@@ -45,11 +51,15 @@ function input() {
   return { root, engine: "mysql", projects, unit, snapshotText, readSource: () => "" };
 }
 
-test("count the 647 files with all original and added cases exactly once and keep integration separate", () => {
+test("count the 648 files with all original and added cases exactly once and keep integration separate", () => {
   const r = evaluateFull(input());
-  assert.deepEqual([r.ok, r.total, r.files, r.extra], [true, 8637, 647, 226]);
+  assert.deepEqual([r.ok, r.total, r.files, r.extra], [true, 8648, 648, 226]);
+  assert.deepEqual(r.recovery, { passed: 11, required: 11 });
 });
 for (const [name, mutate] of [
+  ["missing recovery suite with unchanged totals", p => { recoverySuite(p).name = resolve(p.root, "server/other.test.ts"); }],
+  ["replaced recovery case", p => { recoverySuite(p).assertionResults[0].fullName = "unrelated"; }],
+  ["duplicate recovery case", p => { const rows = recoverySuite(p).assertionResults; rows[1].fullName = rows[0].fullName; }],
   ["replaced cross-season league", p => p.projects.financial.report.results.find(s => s.file === matchday).cases.at(-1).name = "unrelated"],
   ["replaced settlement scenario", p => sports(p)[0].name = "unrelated"],
   ["duplicate settlement title", p => sports(p)[1].name = sports(p)[0].name],
@@ -62,6 +72,8 @@ for (const [name, mutate] of [
   ["mismatched repeated title", p => p.unit.report.testResults[0].assertionResults[0].fullName = "new"],
 ]) test(name, () => { const p = input(); mutate(p); assert.throws(() => evaluateFull(p)); });
 for (const [name, mutate] of [
+  ["skipped recovery case", p => { recoverySuite(p).assertionResults[0].status = "skipped"; }],
+  ["assertion-free recovery case", p => { recoverySuite(p).assertionResults[0].meta.qaAssertions = 0; }],
   ["skipped shutdown case", p => p.projects.financial.report.results.find(s => s.file === shutdown).cases[1].status = "skipped"],
   ["skipped vote stats", p => p.projects.financial.report.results.find(s => s.file === voteStats).cases[0].status = "skipped"],
   ["skipped child process case", p => sports(p).at(-1).status = "skipped"],

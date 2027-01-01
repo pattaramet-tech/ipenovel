@@ -1,3 +1,4 @@
+import { backgroundWork } from "../_core/shutdown";
 import { interval } from "./worker";
 
 // Re-check the persisted deadline if the timer fires a few milliseconds early.
@@ -10,7 +11,7 @@ export function createScheduler(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let busy = false;
   function arm(delay: number) {
-    timer = setTimeout(() => void tick(), delay);
+    timer = setTimeout(() => void backgroundWork.run(tick), delay);
     timer.unref?.();
   }
   async function tick() {

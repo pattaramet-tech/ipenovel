@@ -97,10 +97,11 @@ export function simulationTarget(env: NodeJS.ProcessEnv) {
 export async function readSportsSource(
   db: Reader,
   mappings: Mapping[],
-  expectedSchema = "ipenovel_test"
+  expectedSchema = "ipenovel_test",
+  beforeCommit?: () => void
 ): Promise<SportsSource> {
   return db.transaction(
-    async tx => {
+    afterRead(async tx => {
       const [identity] = await tx.execute(sql`SELECT DATABASE() AS dbname`);
       if (
         (identity as unknown as { dbname: string }[])[0]?.dbname !==
@@ -220,7 +221,20 @@ export async function readSportsSource(
         ),
         rewarded: awarded.map(a => a.matchId),
       };
-    },
+    }, beforeCommit),
     { isolationLevel: "repeatable read", accessMode: "read only" }
   );
+}
+
+// Mark the boundary before Drizzle takes over COMMIT, including empty
+// catalog returns. A lost acknowledgment past this point is not retryable.
+function afterRead(
+  select: (tx: Parameters<Parameters<Reader["transaction"]>[0]>[0]) => Promise<SportsSource>,
+  beforeCommit?: () => void
+): typeof select {
+  return async tx => {
+    const source = await select(tx);
+    beforeCommit?.();
+    return source;
+  };
 }

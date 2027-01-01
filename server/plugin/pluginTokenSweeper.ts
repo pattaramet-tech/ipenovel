@@ -1,3 +1,4 @@
+import { backgroundWork } from "../_core/shutdown";
 import { deleteExpiredPluginAuthArtifacts, type PluginSweepResult } from "./store";
 
 // IPE-PLUGIN-001B expired-artifact sweeper - factory pattern copied from
@@ -72,7 +73,7 @@ export function createPluginTokenSweeper(
   const schedule = (delayMs: number) => {
     if (stopped) return;
     timer = setTimer(() => {
-      void tick();
+      void backgroundWork.run(tick);
     }, delayMs);
     (timer as unknown as { unref?: () => void })?.unref?.();
   };
