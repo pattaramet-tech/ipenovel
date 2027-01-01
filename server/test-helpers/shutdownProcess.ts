@@ -12,6 +12,7 @@ import { closeTestDb, ensureVerifiedTestDb } from "./testDb";
 
 async function run() {
   const mode = process.argv[2];
+  const withdrawal = process.argv[3] === "withdraw";
   assert.equal(process.env.NODE_ENV, "test");
   assert.ok(["commit", "rollback", "disconnect"].includes(mode));
   const db = await ensureVerifiedTestDb();
@@ -31,7 +32,7 @@ async function run() {
     conn.release();
     await closeTestDb();
     drained.resolve();
-  });
+  }, undefined, undefined, withdrawal);
   app.use(shutdown.gate);
   const probe = router({
     work: publicProcedure.query(async () => {
@@ -65,17 +66,36 @@ async function run() {
   const url = "http://127.0.0.1:" + addr.port + "/api/work";
   const closed = once(server, "close");
   const controller = new AbortController();
+  async function terminate() {
+    const signal = once(process, "SIGTERM");
+    // Windows TerminateProcess cannot deliver a catchable POSIX signal.
+    if (process.platform === "win32") process.emit("SIGTERM", "SIGTERM");
+    else process.kill(process.pid, "SIGTERM");
+    await signal;
+  }
+
+  shutdown.listenForSignals();
+  if (withdrawal) {
+    await terminate();
+    assert.ok(server.listening);
+    const readiness = await fetch(new URL("/readyz", url));
+    assert.equal(readiness.status, 503);
+    assert.deepEqual(await readiness.json(), { status: "not_ready" });
+  }
+  // Exercise a request routed to the retiring backend after SIGTERM.
   const response = fetch(url, { signal: controller.signal })
     .then(async r => ({ status: r.status, body: await r.text() }))
     .catch(() => ({ status: 0, body: "" }));
   await entered.promise;
 
-  shutdown.listenForSignals();
-  const signal = once(process, "SIGTERM");
-  // Windows TerminateProcess cannot deliver a catchable POSIX signal.
-  if (process.platform === "win32") process.emit("SIGTERM", "SIGTERM");
-  else process.kill(process.pid, "SIGTERM");
-  await signal;
+  if (withdrawal) {
+    const limit = performance.now() + 5000;
+    while (server.listening && performance.now() < limit) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  } else {
+    await terminate();
+  }
   assert.equal(server.listening, false);
   await assert.rejects(fetch(url, { headers: { Connection: "close" }, signal: AbortSignal.timeout(2000) }), TypeError);
   if (mode === "disconnect") {
@@ -90,7 +110,7 @@ async function run() {
   assert.ok(complete && !earlyClose);
   assert.equal(result.status, mode === "disconnect" ? 0 : mode === "rollback" ? 500 : 200);
   if (mode === "commit") assert.match(result.body, /"done"/);
-  console.log("drain verified " + mode);
+  console.log("drain verified " + mode + (withdrawal ? " after withdrawal" : ""));
 }
 
 run().catch(() => {

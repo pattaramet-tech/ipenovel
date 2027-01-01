@@ -9,7 +9,7 @@ import { registerOAuthRoutes } from "./oauth";
 import { registerGoogleOAuthRoutes } from "./googleOAuth";
 import { appRouter } from "../routers";
 import { startRelease, stopRelease, beginReleaseDrain } from "../sportsAutomation/releaseRuntime";
-import { startLocalSports, stopLocalSports, beginLocalSportsDrain, localSportsReady } from "../sportsAutomation/simulationRuntime";
+import { startLocalSports, stopLocalSports, beginLocalSportsDrain, localSportsReady, stagingProxyWithdrawalEnabled } from "../sportsAutomation/simulationRuntime";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { storagePut } from "../storage";
@@ -126,7 +126,7 @@ async function startServer() {
     beginReleaseDrain();
     unattendedPublishWorker.stop();
     pluginTokenSweeper.stop();
-  });
+  }, stagingProxyWithdrawalEnabled(process.env));
   app.use(shutdown.gate);
   // Coolify liveness/readiness probes - registered immediately after `trust
   // proxy` and before every other middleware/route below (canonical domain
