@@ -608,6 +608,12 @@ export function createMonitor(
     );
   }
   return {
+    // Internal only. Never attach the vote roster to the public trial board.
+    statsTrial() {
+      if (!trialEnabled()) return null;
+      const state = current();
+      return state.trialError ? null : state.trial ?? null;
+    },
     trial(actor: number, admin: boolean) {
       if (!trialEnabled()) return null;
       const s = current();

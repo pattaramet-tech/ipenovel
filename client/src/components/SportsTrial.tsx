@@ -128,7 +128,7 @@ export function TrialPage() {
   });
   const b = q.data;
   return (
-    <main className="min-h-screen bg-slate-950 py-6 text-slate-100">
+    <main className="min-h-screen bg-background py-6 text-foreground">
       <div className="mx-auto max-w-6xl px-4">
         <h1 className="text-2xl font-bold">สนามโหวตฟุตบอล · Simulation</h1>
         <p role="status" className="my-3">
