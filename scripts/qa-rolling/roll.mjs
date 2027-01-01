@@ -43,12 +43,12 @@ function hit(port = 9000, path = "/read", fresh = false) {
         );
       }
     );
-    r.on("error", e => done(e.code || "error"));
-    r.setTimeout(9000, () => r.destroy());
+    r.on("error", e => done(e.code || e.message || "error"));
+    r.setTimeout(9000, () => r.destroy(new Error("request timeout")));
   });
 }
-async function until(fn, msg) {
-  const end = Date.now() + 12000;
+async function until(fn, msg, limit = 12000) {
+  const end = Date.now() + limit;
   while (Date.now() < end) {
     if (await fn()) return;
     await wait(70);
@@ -58,6 +58,7 @@ async function until(fn, msg) {
 async function apply(ports) {
   config = backendConfig(engine, ports);
   if (!t) {
+    config.apps.http.metrics = {};
     const r = await fetch(target(2019) + "/load", {
       signal: AbortSignal.timeout(5000),
       method: "POST",
@@ -89,6 +90,38 @@ async function apply(ports) {
     }
   }, "routing not confirmed " + ports);
 }
+// Keep Caddy's listener stable under traffic. A full config reload can race
+// an idle keep-alive socket. Observe active upstream health, not just elapsed
+// time. The worker switch below is fixture-only, never a real admin endpoint.
+async function caddyHealth(active, inactive) {
+  await until(
+    async () => {
+      const res = await fetch(target(2019) + "/metrics", {
+        headers: { Origin: target(2019) },
+        signal: AbortSignal.timeout(1500),
+      });
+      assert.equal(res.status, 200);
+      const metrics = (await res.text()).split("\n");
+      const value = p =>
+        metrics
+          .find(
+            line =>
+              line.startsWith("caddy_reverse_proxy_upstreams_healthy{") &&
+              line.includes('upstream="127.0.0.1:' + p + '"')
+          )
+          ?.trim()
+          .split(/\s+/)
+          .at(-1);
+      return (
+        active.every(p => value(p) === "1") &&
+        inactive.every(p => value(p) === "0")
+      );
+    },
+    "Caddy upstream health not confirmed for " + active,
+    20000
+  );
+}
+
 async function worker(rev, port) {
   const cp = fork("/exp/backend.mjs", [rev, "" + port], { silent: true });
   children.add(cp);
@@ -161,7 +194,8 @@ try {
       b = await worker("candidate", np);
     await set(a, { ready: true });
     assert(await accept(a));
-    await apply([op]);
+    await apply(t ? [op] : [op, np]);
+    if (!t) await caddyHealth([op], [np]);
     await until(async () => (await hit()) === "old", "not old");
     seen = [];
     stop = false;
@@ -171,7 +205,8 @@ try {
     assert(seen.every(s => s === "old"));
     await set(b, { ready: true });
     assert(await accept(b));
-    await apply([op, np]);
+    if (t) await apply([op, np]);
+    else await caddyHealth([op, np], []);
     await until(() => seen.includes("candidate"), "candidate unavailable");
     if (run === 1) {
       for (const lag of [1200, 2400]) {
@@ -193,10 +228,19 @@ try {
     }
     assert(await accept(b));
     // Hold one procedure and a transaction on the retiring server. Only signal
-    // after both the proxy's config and actual responses show the handoff.
+    // after the route update or health probe AND actual traffic confirm handoff.
     const tx = hit(op, "/tx", true);
     await until(() => a.buf.includes("TX_ENTERED"), "transaction not open");
-    await apply([np]);
+    if (t) await apply([np]);
+    else {
+      await set(a, { ready: false });
+      // The previous transaction must not wait on a sampled metrics gauge.
+      // Only the proxy probes this endpoint after the old worker stands down.
+      await until(
+        () => a.buf.includes("RETIRING_PROBE_503"),
+        "missing Caddy probe"
+      );
+    }
     await wait(140);
     const k = seen.length;
     await until(
@@ -208,6 +252,7 @@ try {
       "old still receiving"
     );
     await retire(a, tx);
+    if (!t) await caddyHealth([np], [op]);
     await wait(3800);
     stop = true;
     await traffic;
@@ -234,6 +279,7 @@ try {
     );
     report.push({
       run,
+      method: t ? "remove-route" : "active-health",
       counts,
       slow,
       oldTx: op % 2 ? "rollback" : "commit",

@@ -165,6 +165,10 @@ for (const engine of ["traefik", "caddy"]) {
     assert.equal(engine, actual);
     assert.equal(report.length, 3);
     for (const [i, row] of report.entries()) {
+      assert.equal(
+        row.method,
+        engine === "traefik" ? "remove-route" : "active-health"
+      );
       assert.equal(row.run, i + 1);
       assert.equal(row.lag, [0, 2400, 1200][i]);
       assert.equal(row.oldTx, i === 1 ? "commit" : "rollback");

@@ -41,6 +41,11 @@ const app = http.createServer((req, res) => {
   res.set = (k, v) => res.setHeader(k, v);
   res.json = v => res.end(JSON.stringify(v));
   ctl.gate(req, res, () => {
+    if (req.url === "/readyz" && work && !workerReady) {
+      res.once("finish", () => {
+        if (res.statusCode === 503) console.log("RETIRING_PROBE_503");
+      });
+    }
     if (routes[req.url]) return routes[req.url](req, res);
     if (req.url === "/tx") {
       assert(!work);
