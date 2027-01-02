@@ -47,7 +47,7 @@ function setup() {
   const closeIdleConnections = vi.fn();
   const pool = vi.fn(async () => {});
   const stopScheduling = vi.fn();
-  const ctl = createShutdown({ close, closeIdleConnections } as unknown as Server, pool, pending, stopScheduling, true);
+  const ctl = createShutdown({ on: vi.fn(), close, closeIdleConnections } as unknown as Server, pool, pending, stopScheduling, true);
   function request(path: string) {
     const next = vi.fn();
     const res = {

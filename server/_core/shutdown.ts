@@ -1,4 +1,5 @@
 import type { Server } from "node:http";
+import type { Socket } from "node:net";
 import type { RequestHandler } from "express";
 
 // A client disconnect can close the HTTP socket before its transaction ends.
@@ -48,15 +49,28 @@ export function createShutdown(
   withdrawFromProxy = false,
 ) {
   let phase: "serving" | "withdrawing" | "closing" = "serving";
+  // HTTP's idle sweep can miss TCP connections that never sent a request.
+  // Observe sockets without consuming data or changing normal timeouts.
+  const sockets = new Set<Socket>();
+  server.on("connection", socket => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+
+  let sweepQueued = false;
+  function afterResponse() {
+    if (phase !== "closing" || sweepQueued) return;
+    sweepQueued = true;
+    setImmediate(() => {
+      sweepQueued = false;
+      server.closeIdleConnections();
+    });
+  }
+
   const gate: RequestHandler = (req, res, next) => {
     if (phase === "serving") {
-      if (withdrawFromProxy) {
-        // A request admitted before SIGTERM can finish after server.close()
-        // has already swept idle sockets. Recheck once it becomes idle.
-        res.once("finish", () => {
-          if (phase === "closing") setImmediate(() => server.closeIdleConnections());
-        });
-      }
+      // Requests admitted before close may become idle after its initial sweep.
+      res.once("finish", afterResponse);
       return next();
     }
     res.setHeader("Connection", "close");
@@ -96,7 +110,21 @@ export function createShutdown(
   function close(log: (phase: string) => void, deadline: NodeJS.Timeout, started: number) {
     phase = "closing";
     console.info("[shutdown] Draining HTTP requests");
+    // Give already accepted connections a turn to deliver their first bytes.
+    // Never evict partial headers, uploads, or active responses on this path.
+    const unused = setTimeout(() => {
+      let retired = 0;
+      sockets.forEach(socket => {
+        if (!socket.destroyed && socket.bytesRead === 0 && socket.bytesWritten === 0) {
+          socket.destroySoon();
+          retired++;
+        }
+      });
+      if (retired) log(`Retired unused connections: ${retired}`);
+    }, 250);
+    unused.unref();
     server.close(async error => {
+      clearTimeout(unused);
       try {
         if (error) throw error;
         log("HTTP closed");
