@@ -62,3 +62,25 @@ stop and each enabled automation switch. These checks use no database or
 mounted app data. Inspect both files in the `green-proof` artifact. The job
 does not publish an image. Its local image ID is not a registry digest or a
 rollback reference.
+
+## Optional NQA history review
+
+The base file has no NQA audit directory. A healthy sports startup does not
+prove the admin run history is available. The optional second Compose file
+`compose.nqa-readonly.yaml` adds read-only access to the existing
+`admin-runs` subdirectory for private qualification. It disables NQA
+writeback and the private inference bridge. It grants no scheduler rights.
+
+Use this layer only after confirming that the approved Staging volume has
+the expected directory directly below its root and the Compose implementation
+retains the subpath and read-only options. Stop on a mismatch. Never expose
+the entire parent, initialize an empty history, or import a runtime loader
+from the shared mount. Confirm the application can read a known synthetic
+run for its owner and cannot retrieve it as another actor. Run the offline
+checks with `node --test ops/staging-green/compose.test.mjs`.
+
+This layer is for review while writes are fenced. Jobs that persist new runs
+need a separately qualified single writer. Verify actual runtime bindings,
+OAuth, session continuity and the intended writable audit path before any
+traffic change. Do not print resolved Compose configuration or copy secret
+values into files.

@@ -1,0 +1,21 @@
+# Optional cold-start review only. Merge after compose.yaml.
+# Confirm the external volume contains the approved admin-runs directory
+# directly under its root. Do not mount the parent or execute code from it.
+services:
+  green:
+    environment:
+      NQA_AUTOLINK_AUDIT_DIR: /data/nqa
+      NQA_ADMIN_WRITEBACK_ENABLED: "false"
+      NQA_PRIVATE_INFERENCE_BRIDGE_ENABLED: "false"
+    volumes:
+      - type: volume
+        source: audit
+        target: /data/nqa/admin-runs
+        read_only: true
+        volume:
+          nocopy: true
+          subpath: admin-runs
+volumes:
+  audit:
+    external: true
+    name: kzrhcao7vn7fyzsddxieauxz-nqa-runtime-staging

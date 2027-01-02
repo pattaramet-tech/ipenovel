@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { devNull } from "node:os";
 
 const file = fileURLToPath(new URL("./compose.yaml", import.meta.url));
-function render(omit) {
+function render(omit, audit = false) {
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([k]) =>
       /^(Path|SystemRoot|WINDIR|USERPROFILE|HOME|TEMP|TMP|ProgramFiles|LOCALAPPDATA|APPDATA)$/i.test(
@@ -44,6 +44,14 @@ function render(omit) {
         "greencheck",
         "-f",
         file,
+        ...(audit
+          ? [
+              "-f",
+              fileURLToPath(
+                new URL("./compose.nqa-readonly.yaml", import.meta.url)
+              ),
+            ]
+          : []),
         "config",
         "--format",
         "json",
@@ -115,3 +123,30 @@ for (const key of [
     )
   );
 }
+
+test("optional NQA review exposes just existing admin runs read-only", () => {
+  const base = render();
+  const spec = render(undefined, true);
+  const g = spec.services.green;
+  const v = g.volumes.find(m => m.target === "/data/nqa/admin-runs");
+  assert.equal(
+    spec.volumes.audit.name,
+    "kzrhcao7vn7fyzsddxieauxz-nqa-runtime-staging"
+  );
+  assert.equal(spec.volumes.audit.external, true);
+  assert.equal(v.type, "volume");
+  assert.equal(v.source, "audit");
+  assert.equal(v.read_only, true);
+  assert.equal(v.volume.nocopy, true);
+  assert.equal(v.volume.subpath, "admin-runs");
+  assert.equal(g.environment.NQA_AUTOLINK_AUDIT_DIR, "/data/nqa");
+  assert.equal(g.environment.NQA_ADMIN_WRITEBACK_ENABLED, "false");
+  assert.equal(g.environment.NQA_PRIVATE_INFERENCE_BRIDGE_ENABLED, "false");
+  // The optional layer must leave all original controls and mounts intact.
+  g.volumes = g.volumes.filter(m => m !== v);
+  delete spec.volumes.audit;
+  delete g.environment.NQA_AUTOLINK_AUDIT_DIR;
+  delete g.environment.NQA_ADMIN_WRITEBACK_ENABLED;
+  delete g.environment.NQA_PRIVATE_INFERENCE_BRIDGE_ENABLED;
+  assert.deepEqual(spec, base);
+});
