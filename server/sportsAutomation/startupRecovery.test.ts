@@ -130,6 +130,7 @@ it("drains the scheduled poll after HTTP closes, without restarting the timer", 
   );
   let close!: () => Promise<void>;
   const server = {
+    on: vi.fn(),
     close(fn: typeof close) {
       close = fn;
     },

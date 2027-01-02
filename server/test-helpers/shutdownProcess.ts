@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { connect } from "node:net";
 import express from "express";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import type { Pool } from "mysql2";
@@ -82,6 +83,15 @@ async function run() {
     assert.equal(readiness.status, 503);
     assert.deepEqual(await readiness.json(), { status: "not_ready" });
   }
+  // A proxy may preconnect but never send a request. Ensure this connection
+  // was accepted, including when it arrives during the withdrawal window.
+  const accepted = once(server, "connection");
+  const unused = connect(addr.port, "127.0.0.1");
+  const retired = once(unused, "close");
+  unused.resume();
+  await accepted;
+  assert.equal(unused.destroyed, false);
+
   // Exercise a request routed to the retiring backend after SIGTERM.
   const response = fetch(url, { signal: controller.signal })
     .then(async r => ({ status: r.status, body: await r.text() }))
@@ -107,6 +117,8 @@ async function run() {
   release.resolve();
   const result = await response;
   await drained.promise;
+  await retired;
+  assert.equal(unused.bytesRead, 0);
   assert.ok(complete && !earlyClose);
   assert.equal(result.status, mode === "disconnect" ? 0 : mode === "rollback" ? 500 : 200);
   if (mode === "commit") assert.match(result.body, /"done"/);
