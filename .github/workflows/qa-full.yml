@@ -28,6 +28,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: node --test scripts/lib/qaGate.test.mjs scripts/lib/qaRuntime.test.mjs scripts/lib/qaFull.test.mjs scripts/lib/qaMerchant.test.mjs
+      - name: Exercise development Vite middleware on loopback
+        run: node --import tsx ops/staging-green/check-development.mjs
       - name: Prepare Chromium and local disposable images
         run: |
           pnpm exec playwright install --with-deps chromium
@@ -119,5 +121,62 @@ jobs:
         with:
           name: sports-transition-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sports-transition.json
+          if-no-files-found: error
+          retention-days: 7
+
+  green-image:
+    name: Green image verification and cold-start regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      QA_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check candidate and render isolated Compose fixtures
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$QA_HEAD"
+          test -z "$(git status --porcelain)"
+          mkdir "$RUNNER_TEMP/green-proof"
+          node --test --test-reporter=tap ops/staging-green/compose.test.mjs | tee "$RUNNER_TEMP/green-proof/compose.tap"
+          grep -Eq '^# pass ([6-9]|[1-9][0-9]+)$' "$RUNNER_TEMP/green-proof/compose.tap"
+          for key in fail skipped cancelled todo; do
+            grep -Fx "# $key 0" "$RUNNER_TEMP/green-proof/compose.tap"
+          done
+      - name: Build the pinned runtime without publishing
+        run: |
+          set -euo pipefail
+          git archive --format=tar "$QA_HEAD" | docker build \
+            --file ops/staging-green/Dockerfile --tag "ipe-green-ci:$QA_HEAD" \
+            --build-arg GREEN_SHA="$QA_HEAD" \
+            --build-arg VITE_PAYMENT_QR_IMAGE_URL=https://assets.invalid/isolated.png -
+      - name: Check runtime imports, guard bytes and fail-closed startup
+        run: |
+          set -euo pipefail
+          export GREEN_ID="$(docker image inspect --format '{{.Id}}' "ipe-green-ci:$QA_HEAD")"
+          node ops/staging-green/verify-image.mjs "$GREEN_ID" "$QA_HEAD" | tee "$RUNNER_TEMP/green-proof/image.json"
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const r = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/green-proof/image.json', 'utf8'));
+          assert.equal(r.revision, process.env.QA_HEAD);
+          assert.equal(r.image, process.env.GREEN_ID);
+          assert.match(r.guard, /^[0-9a-f]{64}$/);
+          assert(Number.isInteger(r.imports) && r.imports > 0);
+          for (const k of ['missingConfiguration','missingMounts','stopReleased']) assert.equal(r[k], 'blocked');
+          assert.deepEqual(r.rejectedSwitches, ['ENABLED','SYNC_ENABLED','MATCHDAY_ENABLED','SETTLE_ENABLED',
+            'POINTS_ENABLED','COUPONS_ENABLED','SHADOW'].map(k => 'SPORTS_AUTO_' + k));
+          JS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: green-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/green-proof/
           if-no-files-found: error
           retention-days: 7
