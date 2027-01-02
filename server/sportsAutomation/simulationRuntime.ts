@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { simulationTarget, readSportsSource } from "./appSource";
 import { leagues, footballData } from "./footballData";
 import { reward } from "./engine";
+import { storageWitness } from "./simulationStorage";
 import { createMonitor } from "./monitor";
 import {
   probeSimulationSource,
@@ -53,8 +54,10 @@ function simulationRequired() {
 // Opt-in only after the Staging proxy has a per-backend readiness check.
 // The existing target guard rejects mixed live flags and mismatched databases.
 export function stagingProxyWithdrawalEnabled(env: NodeJS.ProcessEnv) {
-  return env.STAGING_PROXY_WITHDRAWAL_ENABLED === "1" &&
-    simulationTarget(env)?.scope === "staging";
+  return (
+    env.STAGING_PROXY_WITHDRAWAL_ENABLED === "1" &&
+    simulationTarget(env)?.scope === "staging"
+  );
 }
 
 export function localSportsReady() {
@@ -127,13 +130,18 @@ async function initialize(signal: AbortSignal) {
     if (!sameTarget()) throw Error("Simulation target changed");
     const store = openSandbox(profile);
     try {
+      const shared =
+        target.scope === "staging"
+          ? storageWitness(store, target.identity)
+          : () => true;
       const monitor = createMonitor(
         store,
         read,
         footballData(token),
         settings,
         Date.now,
-        () => process.env.SPORTS_SIM_UAT === "1" && sameTarget()
+        () => process.env.SPORTS_SIM_UAT === "1" && sameTarget(),
+        () => sameTarget() && shared()
       );
       return { monitor, store };
     } catch (error) {
@@ -144,7 +152,7 @@ async function initialize(signal: AbortSignal) {
   try {
     signal.throwIfAborted();
     if (!sameTarget()) throw Error("Simulation target changed");
-    monitor.resume();
+    monitor.watchScheduler(sameTarget);
     targetValid = sameTarget;
     instance = monitor;
     closeDb = () => store.close();

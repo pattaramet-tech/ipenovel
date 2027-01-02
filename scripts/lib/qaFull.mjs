@@ -49,6 +49,15 @@ if (!Array.isArray(recoveryCases) || recoveryCases.length < 11 ||
     recoveryCases.some(name => typeof name !== "string" || !name.trim()))
   throw Error("Missing or inconsistent worker recovery inventory");
 
+const schedulerCases = inventory("qaSchedulerCases.json");
+for (const [file, minimum] of [["simulationLease", 4], ["simulationStorage", 1]]) {
+  const cases = schedulerCases["server/sportsAutomation/" + file + ".test.ts"];
+  if (!Array.isArray(cases) || cases.length < minimum || new Set(cases).size !== cases.length ||
+      cases.some(name => typeof name !== "string" || !name.trim()))
+    throw Error("Missing or inconsistent scheduler inventory");
+}
+const schedulerCount = Object.values(schedulerCases).flat().length;
+
 const proxy = "server/_core/proxyWithdrawal.test.ts";
 const proxyCases = inventory("qaProxyWithdrawalCases.json");
 if (!Array.isArray(proxyCases) || proxyCases.length < 5 ||
@@ -87,6 +96,13 @@ export function evaluateFull({ root, engine, unit, projects, snapshotText, readS
   }
   // Require the actual DB-free suite before SQL results can contribute.
   // Extra tests cannot substitute for any pinned startup or drain scenario.
+  for (const [file, expected] of Object.entries(schedulerCases)) {
+    const suite = files.get(file);
+    if (!suite) fail("Missing scheduler suite: " + file);
+    const actual = new Set(names(suite));
+    if (actual.size !== suite.assertionResults.length || expected.some(name => !actual.has(name)))
+      fail("Missing or duplicate scheduler case: " + file);
+  }
   const proxySuite = files.get(proxy);
   if (!proxySuite) fail("Missing proxy withdrawal suite");
   const actualProxy = new Set(names(proxySuite));
@@ -177,7 +193,7 @@ export function evaluateFull({ root, engine, unit, projects, snapshotText, readS
     snapshotText, root, reportText: JSON.stringify(report),
     exit: { status: report.success ? 0 : 1, signal: null, error: null },
   });
-  if (report.numTotalTests < 8637 + recoveryCases.length + proxyCases.length || files.size < 649 || extra < 148 + matchdayCases.length + pinned.length + financial[voteStats] + shutdownCases.length) blocking.push("inventory floor");
+  if (report.numTotalTests < 8637 + recoveryCases.length + proxyCases.length + schedulerCount || files.size < 651 || extra < 148 + matchdayCases.length + pinned.length + financial[voteStats] + shutdownCases.length) blocking.push("inventory floor");
   if (report.numPassedTests !== report.numTotalTests || report.numFailedTests || report.numPendingTests || report.numTodoTests) blocking.push("non-passing cases");
   if (result.ok && !blocking.length) {
     console.log(engine, "shared worker recovery cases", recoveryPassed, "/", recoveryCases.length);

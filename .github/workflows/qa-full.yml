@@ -77,3 +77,47 @@ jobs:
           path: ${{ runner.temp }}/rolling-proxy.json
           if-no-files-found: error
           retention-days: 7
+
+  sports-transition:
+    name: Mixed-version sports scheduler and rollback
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Verify pinned legacy scheduler and candidate on shared and split SQLite stores
+        env:
+          QA_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          node --import tsx scripts/qualify-sports-transition.ts > "$RUNNER_TEMP/sports-transition.json"
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const result = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/sports-transition.json', 'utf8'));
+          assert.equal(result.head, process.env.QA_HEAD);
+          assert.equal(result.base, 'd22bd4cc46877ff24fbb3d6c7757ff4baf3ad65f');
+          assert.equal(result.suite, 'sports-mixed-version');
+          assert.equal(result.status, 'passed');
+          assert.equal(result.legacyRollback, true);
+          assert.equal(result.splitRejected, true);
+          assert.equal(result.calls, 6);
+          assert.deepEqual(result.leagues.sort(), ['BL1', 'CL', 'FL1', 'PD', 'PL', 'SA']);
+          console.log(result);
+          JS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sports-transition-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sports-transition.json
+          if-no-files-found: error
+          retention-days: 7

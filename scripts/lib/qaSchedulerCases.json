@@ -1,0 +1,11 @@
+{
+  "server/sportsAutomation/simulationLease.test.ts": [
+    "converges after cross-slot toggles without rearming either peer manually",
+    "fences a suspended poll after lease expiry and preserves the original deadline",
+    "hands off after graceful exit and does not cancel a manual poll on takeover",
+    "rejects an outdated result even when disabled and re-enabled within one heartbeat"
+  ],
+  "server/sportsAutomation/simulationStorage.test.ts": [
+    "prevents resume, manual polls and stale commits after the volume proof is withdrawn"
+  ]
+}
