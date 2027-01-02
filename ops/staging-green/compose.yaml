@@ -1,0 +1,104 @@
+{
+  "services": {
+    "green": {
+      "image": "${GREEN_REPOSITORY:?Approved image required}@sha256:${GREEN_DIGEST:?Digest required}",
+      "pull_policy": "never",
+      "restart": "no",
+      "working_dir": "/app",
+      "entrypoint": [
+        "node",
+        "--import",
+        "/app/ops/staging-green/preflight.mjs"
+      ],
+      "command": [
+        "dist/index.js"
+      ],
+      "environment": {
+        "NODE_ENV": "production",
+        "DEPLOYMENT_ENVIRONMENT": "production-staging",
+        "SPORTS_AUTO_ENABLED": "0",
+        "SPORTS_AUTO_STOP": "1",
+        "SPORTS_AUTO_SYNC_ENABLED": "0",
+        "SPORTS_AUTO_MATCHDAY_ENABLED": "0",
+        "SPORTS_AUTO_SETTLE_ENABLED": "0",
+        "SPORTS_AUTO_POINTS_ENABLED": "0",
+        "SPORTS_AUTO_COUPONS_ENABLED": "0",
+        "SPORTS_AUTO_SHADOW": "0",
+        "SPORTS_SIM_LOCAL": "0",
+        "SPORTS_SIM_STAGING": "1",
+        "SPORTS_SIM_UAT": "0",
+        "WORKSPACE_PUBLISH_EXTERNAL_PROVIDER_ENABLED": "false",
+        "WORKSPACE_PUBLISH_UNATTENDED_ENABLED": "false",
+        "PLUGIN_TOKEN_SWEEPER_ENABLED": "false",
+        "PLUGIN_FOUNDATION_ENABLED": "false",
+        "AUTHOR_PAYOUT_RECORD_ENABLED": "false",
+        "NOTIFICATIONS_CATALOG_FANOUT_ENABLED": "false",
+        "NOTIFICATIONS_CHECKIN_REMINDERS_ENABLED": "false",
+        "NOTIFICATIONS_DELIVERY_ENABLED": "false",
+        "NOTIFICATIONS_ENABLED": "false",
+        "NOTIFICATIONS_INBOX_ENABLED": "false",
+        "NOTIFICATIONS_WISHLIST_ENABLED": "false",
+        "HOME": "/root",
+        "PORT": "3000",
+        "STAGING_PROXY_WITHDRAWAL_ENABLED": "0",
+        "SOURCE_COMMIT": "${GREEN_SHA:?Exact Green SHA required}",
+        "DATABASE_URL": "${DATABASE_URL:?Required staging binding}",
+        "PRODUCTION_STAGING_DB_FINGERPRINT": "${PRODUCTION_STAGING_DB_FINGERPRINT:?Required staging binding}",
+        "PRODUCTION_DB_FINGERPRINT": "${PRODUCTION_DB_FINGERPRINT:?Required staging binding}",
+        "SPORTS_SIM_SETTINGS": "${SPORTS_SIM_SETTINGS:?Required staging binding}",
+        "FOOTBALL_DATA_TOKEN": "${FOOTBALL_DATA_TOKEN:?Required staging binding}",
+        "VITE_APP_ID": "${VITE_APP_ID:?Required staging binding}",
+        "JWT_SECRET": "${JWT_SECRET:?Required staging binding}"
+      },
+      "read_only": true,
+      "init": true,
+      "stop_grace_period": "25s",
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "cap_drop": [
+        "ALL"
+      ],
+      "tmpfs": [
+        "/tmp:rw,noexec,nosuid,size=32m"
+      ],
+      "volumes": [
+        "sports:/root/.ipenovel-sport-sim:rw",
+        "proof:/run/ipenovel-sports:ro",
+        "review:/run/ipe-green-review:ro"
+      ],
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:'+process.env.PORT+'/readyz',{signal:AbortSignal.timeout(3500)}).then(async r=>{const s=await r.json();process.exit(r.status===200&&s.status==='ready'&&s.revision===process.env.SOURCE_COMMIT?0:1)}).catch(()=>process.exit(1))"
+        ],
+        "interval": "5s",
+        "timeout": "5s",
+        "retries": 4,
+        "start_period": "40s"
+      }
+    }
+  },
+  "volumes": {
+    "sports": {
+      "name": "kzrhcao7vn7fyzsddxieauxz-sports-sim-staging",
+      "external": true
+    },
+    "proof": {
+      "name": "ipenovel-production-staging-scheduler-proof",
+      "external": true
+    },
+    "review": {
+      "name": "ipenovel-production-staging-green-review",
+      "external": true
+    }
+  },
+  "networks": {
+    "default": {
+      "name": "${GREEN_STAGING_NETWORK:?Verified staging-only network required}",
+      "external": true
+    }
+  }
+}

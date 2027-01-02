@@ -3,11 +3,15 @@ import fs from "fs";
 import { type Server } from "http";
 import { nanoid } from "nanoid";
 import path from "path";
-import { createServer as createViteServer } from "vite";
-import viteConfig from "../../vite.config";
 import { renderSeoHtml } from "../services/serverSeoRenderer";
 
 export async function setupVite(app: Express, server: Server) {
+  // Keep the static server loadable with only production dependencies.
+  const { createServer: createViteServer } = await import("vite");
+  // Resolve the source config at runtime so esbuild cannot hoist its dev-only plugins.
+  const configUrl = new URL("../../vite.config.ts", import.meta.url);
+  const { default: viteConfig }: typeof import("../../vite.config") =
+    await import(configUrl.href);
   const serverOptions = {
     middlewareMode: true,
     hmr: { server },
