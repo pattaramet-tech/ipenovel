@@ -10,6 +10,7 @@ import {
   type Fixture,
 } from "./footballData";
 import { validatePair, type Confirmation } from "./confirmation";
+import { createSimulationLease } from "./simulationLease";
 import { createScheduler } from "./scheduler";
 
 type Rule = Pick<Policy, "season" | "newCosts" | "newRewards">;
@@ -74,6 +75,7 @@ type State = {
   enabled: boolean;
   version: number;
   owner?: string;
+  pollTerm?: string;
   attempt?: number;
   failed: boolean;
   sample?: Sample;
@@ -328,7 +330,8 @@ export function createMonitor(
   read: FetchSeason,
   rules: Rule,
   clock = Date.now,
-  trialEnabled: () => boolean = () => false
+  trialEnabled: () => boolean = () => false,
+  permitted: () => boolean = () => true
 ) {
   db.exec(`CREATE TABLE IF NOT EXISTS sport_review (id INTEGER PRIMARY KEY CHECK(id=1),body TEXT NOT NULL,policy TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS sport_events (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor INTEGER, kind TEXT NOT NULL, match_id INTEGER, stamp TEXT);`);
@@ -337,6 +340,7 @@ export function createMonitor(
     JSON.stringify(empty()),
     policy
   );
+  const lease = createSimulationLease(db, clock);
   function current(): State {
     const row = db.prepare("SELECT * FROM sport_review WHERE id=1").get()!;
     if (row.policy !== policy) throw Error("Review settings changed");
@@ -355,6 +359,7 @@ export function createMonitor(
       if (state.halted && kind !== "released" && kind !== "halted")
         throw Error("Halted");
       change(state);
+      if (kind === "disabled" || kind === "halted") lease.invalidate();
       state.version++;
       db.prepare("UPDATE sport_review SET body=? WHERE id=1").run(
         JSON.stringify(state)
@@ -398,6 +403,17 @@ export function createMonitor(
       enabled,
       version,
       halted,
+      schedulerPermitted: permitted(),
+      schedulerRole:
+        !enabled || halted
+          ? "off"
+          : draining || stopping
+            ? "draining"
+            : lease.owns(lease.term()) && scheduler.running()
+              ? "active"
+              : lease.watching()
+                ? "standby"
+                : "unavailable",
       serverTime: now,
       trialAvailable: trialEnabled(),
       trialError: trialEnabled() && !!trialError,
@@ -419,14 +435,24 @@ export function createMonitor(
   async function poll(actor: number | null) {
     const at = clock(),
       owner = randomUUID();
+    const term = actor === null ? lease.term() : null;
+    const fenced = () => !permitted() || (term !== null && !lease.owns(term));
+    const expired = (s: State) =>
+      stopping ||
+      s.owner !== owner ||
+      clock() < at ||
+      clock() - at >= interval ||
+      fenced();
     edit(
       s => {
         if (draining || stopping) throw Error("Stopped");
-        if (actor === null && !s.enabled) throw Error("Disabled");
+        if (fenced() || (actor === null && !s.enabled)) throw Error("Disabled");
         if (s.attempt !== undefined && at - s.attempt < interval)
           throw Error("Too early");
         if (s.owner) s.observations = [];
         s.owner = owner;
+        if (term) s.pollTerm = term;
+        else delete s.pollTerm;
         s.attempt = at;
       },
       "begin",
@@ -434,8 +460,7 @@ export function createMonitor(
     );
     try {
       const assertOwner = () => {
-        if (stopping || current().owner !== owner || clock() - at >= interval)
-          throw Error("Expired poll");
+        if (expired(current())) throw Error("Expired poll");
       };
       const errors: League[] = [],
         feed: Fixture[] = [];
@@ -458,8 +483,7 @@ export function createMonitor(
       assertOwner();
       edit(
         s => {
-          if (stopping || s.owner !== owner || clock() - at >= interval)
-            throw Error("Expired poll");
+          if (expired(s)) throw Error("Expired poll");
           inspect(data, feed, errors, s, rules, at);
           if (trialEnabled()) {
             s.trialError = true;
@@ -473,17 +497,21 @@ export function createMonitor(
             }
             if (s.trialError && s.trial) s.trial.seed.observations = [];
           }
+          if (expired(s)) throw Error("Expired poll");
           delete s.owner;
+          delete s.pollTerm;
           s.failed = errors.length > 0;
         },
         errors.length ? "partial" : "complete",
         actor
       );
     } catch {
-      if (!stopping && current().owner === owner)
+      if (!expired(current()))
         edit(
           s => {
+            if (expired(s)) throw Error("Expired poll");
             delete s.owner;
+            delete s.pollTerm;
             s.observations = [];
             s.failed = true;
           },
@@ -499,9 +527,51 @@ export function createMonitor(
     async () => {
       if (current().enabled && clock() >= status().allowedAt) await poll(null);
     },
-    undefined,
+    () => scheduler.stop(),
     () => Math.max(0, status().allowedAt - clock())
   );
+  function reconcile() {
+    if (stopping) return;
+    if (draining) {
+      // Keep the current term while an accepted poll drains, never re-elect.
+      if (permitted() && lease.owns(lease.term())) lease.acquire();
+      return;
+    }
+    const state = current();
+    if (
+      state.halted ||
+      state.enabled !== true ||
+      !permitted() ||
+      !lease.acquire()
+    ) {
+      scheduler.stop();
+      return;
+    }
+    if (state.owner && state.pollTerm && state.pollTerm !== lease.term()) {
+      // Fence the abandoned attempt. Keep its deadline and never replay it.
+      edit(
+        s => {
+          if (
+            !permitted() ||
+            !lease.owns(lease.term()) ||
+            s.owner !== state.owner ||
+            s.pollTerm !== state.pollTerm
+          )
+            throw Error("Stale takeover");
+          delete s.owner;
+          delete s.pollTerm;
+          s.failed = true;
+          s.observations = [];
+          if (s.trial) s.trial.seed.observations = [];
+        },
+        "failed",
+        null
+      );
+    }
+    scheduler.start(
+      state.attempt === undefined || clock() >= state.attempt + interval
+    );
+  }
   function emergencyStop(actor: number) {
     // Ignore stale versions for the stop command, including during an in-flight poll.
     scheduler.stop();
@@ -512,6 +582,7 @@ export function createMonitor(
         if (s.trial) s.trial.seed.observations = [];
         s.enabled = false;
         delete s.owner;
+        delete s.pollTerm;
         s.observations = [];
       },
       "halted",
@@ -537,18 +608,26 @@ export function createMonitor(
     edit(
       s => {
         if (version !== s.version) throw Error("Stale");
+        if (enabled && !permitted())
+          throw Error("Unverified simulation storage");
         s.enabled = enabled;
         if (!enabled && s.trial) s.trial.seed.observations = [];
         if (!enabled) {
           delete s.owner;
+          delete s.pollTerm;
           s.observations = [];
         }
       },
       enabled ? "enabled" : "disabled",
       actor
     );
-    if (enabled) scheduler.start(clock() >= status().allowedAt);
-    else scheduler.stop();
+    if (!enabled) scheduler.stop();
+    // The intent has already committed. A busy lease is retried by the watcher.
+    try {
+      reconcile();
+    } catch {
+      scheduler.stop();
+    }
   }
   function review(
     key: string,
@@ -614,7 +693,7 @@ export function createMonitor(
     statsTrial() {
       if (!trialEnabled()) return null;
       const state = current();
-      return state.trialError ? null : state.trial ?? null;
+      return state.trialError ? null : (state.trial ?? null);
     },
     trial(actor: number, admin: boolean) {
       if (!trialEnabled()) return null;
@@ -648,8 +727,13 @@ export function createMonitor(
     ready() {
       if (draining || stopping) return false;
       const state = current();
-      return !!state.halted || state.enabled === false ||
-        (state.enabled === true && scheduler.running());
+      return (
+        !!state.halted ||
+        state.enabled === false ||
+        (state.enabled === true &&
+          permitted() &&
+          (lease.owns(lease.term()) ? scheduler.running() : lease.watching()))
+      );
     },
     beginDrain() {
       draining = true;
@@ -657,11 +741,21 @@ export function createMonitor(
     },
     resume() {
       if (draining || stopping) return;
-      if (!current().halted && current().enabled)
-        scheduler.start(clock() >= status().allowedAt);
+      reconcile();
+    },
+    watchScheduler(valid: () => boolean) {
+      if (draining || stopping) return;
+      lease.watch(() => {
+        if (!valid()) {
+          scheduler.stop();
+          throw Error("Simulation target changed");
+        }
+        reconcile();
+      });
     },
     stop: () => {
       stopping = true;
+      lease.stop();
       scheduler.stop();
     },
   };

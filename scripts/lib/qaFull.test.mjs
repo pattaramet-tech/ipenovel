@@ -11,6 +11,9 @@ const pinned = inventory("qaSettlementCases.json");
 const recovery = "server/sportsAutomation/startupRecovery.test.ts";
 const recoveryCases = inventory("qaStartupRecoveryCases.json");
 const recoverySuite = p => p.unit.report.testResults.find(s => s.name === resolve(p.root, recovery));
+const schedulerCases = inventory("qaSchedulerCases.json");
+const leaseSuite = p => p.unit.report.testResults.find(s => s.name.endsWith("simulationLease.test.ts"));
+const storageSuite = p => p.unit.report.testResults.find(s => s.name.endsWith("simulationStorage.test.ts"));
 const proxy = "server/_core/proxyWithdrawal.test.ts";
 const proxyCases = inventory("qaProxyWithdrawalCases.json");
 const proxySuite = p => p.unit.report.testResults.find(s => s.name === resolve(p.root, proxy));
@@ -48,6 +51,11 @@ function input() {
   const withdrawal = suite(proxy, proxyCases.length);
   withdrawal.assertionResults.forEach((t, i) => { t.fullName = proxyCases[i]; });
   tests.push(worker, withdrawal);
+  for (const [file, cases] of Object.entries(schedulerCases)) {
+    const scheduler = suite(file, cases.length);
+    scheduler.assertionResults.forEach((t, i) => { t.fullName = cases[i]; });
+    tests.push(scheduler);
+  }
   const total = tests.reduce((a,t) => a + t.assertionResults.length, 0);
   const unit = { exit: 0, report: {
     testResults: tests, numTotalTests: total, numPassedTests: total,
@@ -58,12 +66,15 @@ function input() {
   return { root, engine: "mysql", projects, unit, snapshotText, readSource: () => "" };
 }
 
-test("count the 649 files with all original and added cases exactly once and keep integration separate", () => {
+test("count the 651 files with all original and added cases exactly once and keep integration separate", () => {
   const r = evaluateFull(input());
-  assert.deepEqual([r.ok, r.total, r.files, r.extra], [true, 8653, 649, 229]);
+  assert.deepEqual([r.ok, r.total, r.files, r.extra], [true, 8658, 651, 229]);
   assert.deepEqual(r.recovery, { passed: 11, required: 11 });
 });
 for (const [name, mutate] of [
+  ["missing lease suite with unchanged totals", p => { leaseSuite(p).name = resolve(p.root, "server/renamed.test.ts"); }],
+  ["replaced storage case", p => { storageSuite(p).assertionResults[0].fullName = "unrelated"; }],
+  ["duplicate lease title", p => { const rows = leaseSuite(p).assertionResults; rows[1].fullName = rows[0].fullName; }],
   ["missing proxy suite with unchanged totals", p => { proxySuite(p).name = resolve(p.root, "server/other.test.ts"); }],
   ["replaced withdrawal case", p => { proxySuite(p).assertionResults[0].fullName = "other"; }],
   ["duplicate withdrawal case", p => { const rows = proxySuite(p).assertionResults; rows[1].fullName = rows[0].fullName; }],
@@ -83,6 +94,8 @@ for (const [name, mutate] of [
   ["mismatched repeated title", p => p.unit.report.testResults[0].assertionResults[0].fullName = "new"],
 ]) test(name, () => { const p = input(); mutate(p); assert.throws(() => evaluateFull(p)); });
 for (const [name, mutate] of [
+  ["skipped lease case", p => { leaseSuite(p).assertionResults[0].status = "skipped"; }],
+  ["storage case without assertions", p => { storageSuite(p).assertionResults[0].meta.qaAssertions = 0; }],
   ["skipped withdrawal case", p => { proxySuite(p).assertionResults[0].status = "skipped"; }],
   ["withdrawal with no assertions", p => { proxySuite(p).assertionResults[0].meta.qaAssertions = 0; }],
   ["skipped withdrawal SQL case", p => { p.projects.financial.report.results.find(s => s.file === shutdown).cases.at(-1).status = "skipped"; }],
